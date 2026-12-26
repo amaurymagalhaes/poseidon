@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml"><img src="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.4.0-D4AF37" alt="v0.4.0">
+  <img src="https://img.shields.io/badge/version-v0.5.0-163643" alt="v0.5.0">
   <img src="https://img.shields.io/badge/lang-Blood%20v0.0.23-22D3EE" alt="Blood v0.0.23">
 </p>
 
@@ -22,7 +22,7 @@
 
 ## Highlights
 
-- **Native Windows Desktop App (`PoseidonDesktop.exe`)**: True Win32 + WebView2 native desktop window (`desktop/`, zero Electron, dark abyssal ocean Windows 11 titlebar `#050E17`, gilded gold border, embedded Trident icon, automatic pure-Blood `poseidon.exe` sidecar lifecycle) backed by a CSRF-protected `127.0.0.1` Blood control-plane API—create/plan/start VMs, connect T3 tunnels, send prompts, export Git refs, stop/resume/extend/destroy VMs, adopt external Boat dashboard VMs, trigger live CPU/RAM/Disk probes, save/share snapshots, compose & run Batch DAG waves, tune budget/notification guardrails, and run `doctor` with one click. Install to Desktop & Start Menu via `pwsh -File scripts/install-app.ps1 -LaunchNow`.
+- **Native Windows Desktop App (`PoseidonDesktop.exe`) — Fresco Cicládico Design**: True Win32 + WebView2 native desktop window (`desktop/`, 720 KB, zero Electron, warm limestone Windows 11 titlebar `#EFECE6`, deep Aegean petrol `#163643` angular trident mark, alabaster `#F6F5F1` canvas & marble `#FFFFFF` surfaces, subtle engraved Poseidon watermark & Greek meander frieze, right-hand slide-over VM inspector, and 5 full views: Fleet, Snapshots, Batch DAGs, Activity, and Settings/Doctor). Install to Desktop & Start Menu via `pwsh -File scripts/install-app.ps1 -LaunchNow`.
 - **Isolated VM per T3 Code Worktree**: Provisions a dedicated remote sandbox (**Boat** primary, plus portable **Docker** and **OpenSSH/VPS** adapters with explicit capability gating), ships the repository (`--source remote` or `--source bundle` for repos without a remote), bootstraps a non-root loopback T3 server (`127.0.0.1`), and launches a T3 thread on a dedicated worktree branch.
 - **Snapshots & Warm-Start Provisioning (`poseidon snapshot`, `--from`)**: Save golden pre-authenticated/pre-built VM snapshots (`save`, `list`, `share`, `rm`) and launch new tasks warm-started via `poseidon plan --from <snapshot-or-share-code>` or `poseidon start --from <snap>`.
 - **Multi-Task Batch DAG Scheduler (`poseidon batch` / `poseidon queue`)**: Orchestrate dependency-ordered parallel waves of agent VMs from a JSON manifest (`init`, `plan`, `run`, `status`, `list`) with Kahn's topological sort, cycle detection (`dag_cycle`), shared base-commit anchoring, concurrency chunking, `--auto-export`, `--auto-stop`, and upstream failure blocking so doomed VMs are never provisioned.

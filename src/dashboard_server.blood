@@ -206,7 +206,7 @@ pub fn route_control_request(
     }
 
     if req.method == "GET" && req.path == "/manifest.webmanifest" {
-        let manifest = "{\"name\":\"Poseidon · Olympus Fleet Console\",\"short_name\":\"Poseidon\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#050E17\",\"theme_color\":\"#050E17\",\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
+        let manifest = "{\"name\":\"Poseidon\",\"short_name\":\"Poseidon\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#F6F5F1\",\"theme_color\":\"#EFECE6\",\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
         return RouteResult {
             response: build_http_response("200 OK", "application/manifest+json; charset=utf-8", manifest),
             should_shutdown: false,

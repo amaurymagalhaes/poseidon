@@ -5,4 +5,5 @@ target/
 *.ilk
 *.obj
 .poseidon/
+.poseidon-concepts/
 poseidon-olympus.html

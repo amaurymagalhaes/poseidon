@@ -35,59 +35,45 @@ const SPLASH_HTML: &str = r##"<!DOCTYPE html>
 <style>
   html, body {
     margin: 0; padding: 0; height: 100%; width: 100%;
-    background: radial-gradient(ellipse 80% 60% at 50% 20%, #0E344E 0%, #050E17 70%);
-    color: #F4EFE6;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: #F6F5F1;
+    color: #163643;
+    font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif;
     display: flex; align-items: center; justify-content: center;
     overflow: hidden;
   }
   .wrap { text-align: center; }
-  .crest { width: 88px; height: 88px; filter: drop-shadow(0 8px 24px rgba(34,211,238,0.35)); animation: pulse 1.8s ease-in-out infinite; }
+  .crest { width: 68px; height: 68px; margin: 0 auto; }
   h1 {
-    margin: 18px 0 6px;
-    font-family: Georgia, serif;
-    letter-spacing: 0.16em;
-    font-size: 1.8rem;
-    background: linear-gradient(90deg, #F4EFE6, #F3D98B, #D4AF37);
-    -webkit-background-clip: text; background-clip: text; color: transparent;
+    margin: 16px 0 4px;
+    font-size: 1.5rem;
+    font-weight: 650;
+    letter-spacing: -0.03em;
+    color: #163643;
   }
-  p { margin: 0; color: #7E97B0; font-size: 0.9rem; letter-spacing: 0.05em; }
+  p { margin: 0; color: #556B73; font-size: 0.88rem; }
   .bar {
-    width: 220px; height: 4px; margin: 22px auto 0; border-radius: 999px;
-    background: rgba(255,255,255,0.08); overflow: hidden;
+    width: 180px; height: 3px; margin: 18px auto 0; border-radius: 999px;
+    background: #E4E1D9; overflow: hidden;
   }
   .bar-in {
-    height: 100%; width: 45%;
-    background: linear-gradient(90deg, #14B8A6, #22D3EE, #D4AF37);
+    height: 100%; width: 42%;
+    background: #163643;
     border-radius: 999px;
-    animation: slide 1.1s ease-in-out infinite alternate;
+    animation: slide 1s ease-in-out infinite alternate;
   }
-  @keyframes slide { from { transform: translateX(-10%); } to { transform: translateX(135%); } }
-  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.04); } }
+  @keyframes slide { from { transform: translateX(-10%); } to { transform: translateX(140%); } }
 </style>
 </head>
 <body>
   <div class="wrap">
     <svg class="crest" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-      <defs>
-        <linearGradient id="gBg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stop-color="#050E17"/><stop offset="100%" stop-color="#0E4D64"/>
-        </linearGradient>
-        <linearGradient id="gGold" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stop-color="#F3D98B"/><stop offset="50%" stop-color="#D4AF37"/><stop offset="100%" stop-color="#9A7218"/>
-        </linearGradient>
-      </defs>
-      <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#gBg)" stroke="url(#gGold)" stroke-width="1.8"/>
-      <path d="M30.2 19 L33.8 19 L33.5 52.5 L30.5 52.5 Z" fill="url(#gGold)"/>
-      <path d="M32 9.5 L35.8 18.2 L33.4 17.1 L32 20.4 L30.6 17.1 L28.2 18.2 Z" fill="url(#gGold)"/>
-      <path d="M18.2 13.8 L22.1 19.8 L19.6 19.6 C19.4 26.8 23.1 32.5 31.2 33.4 L31.2 36.8 C20.8 36 16.1 28.8 16.5 19.3 L14.4 20.1 Z" fill="url(#gGold)"/>
-      <path d="M45.8 13.8 L49.6 20.1 L47.5 19.3 C47.9 28.8 43.2 36 32.8 36.8 L32.8 33.4 C40.9 32.5 44.6 26.8 44.4 19.6 L41.9 19.8 Z" fill="url(#gGold)"/>
-      <rect x="26.2" y="34.2" width="11.6" height="3.2" rx="1.4" fill="url(#gGold)"/>
-      <polygon points="32,33.6 34.1,35.8 32,38 29.9,35.8" fill="#22D3EE"/>
-      <path d="M6 48.2 C15.5 44.7 23.8 45.4 32 49.2 C40.4 53.1 48.8 52.1 55.4 46.9" fill="none" stroke="#22D3EE" stroke-width="2.2" stroke-linecap="round"/>
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#EFECE6" stroke="#163643" stroke-width="2.2"/>
+      <g fill="#163643" transform="translate(15, 9)">
+        <path d="M12 7 19 0v46h-5V7ZM0 15l7-7v29L2 26V15Zm27 0 7-7v18l-5 11V15Z"/>
+      </g>
     </svg>
-    <h1>POSEIDON</h1>
-    <p>Acordando o motor Blood no Olimpo…</p>
+    <h1>Poseidon</h1>
+    <p>Iniciando motor local…</p>
     <div class="bar"><div class="bar-in"></div></div>
   </div>
 </body>
@@ -191,7 +177,7 @@ fn webview_data_dir() -> PathBuf {
     env::temp_dir().join("poseidon-webview2-data")
 }
 
-/// Generates a crisp 64x64 RGBA Aquatic-Olympian Trident icon for the native window & taskbar.
+/// Generates a crisp 64x64 RGBA Cycladic Alabaster & Aegean Petrol geometric Trident icon.
 fn build_trident_icon() -> Option<Icon> {
     let w: i32 = 64;
     let h: i32 = 64;
@@ -208,7 +194,7 @@ fn build_trident_icon() -> Option<Icon> {
         buf[idx + 3] = a;
     };
 
-    // 1. Rounded abyssal-ocean medallion with gilded gold rim
+    // 1. Rounded warm alabaster medallion (#F4F3EF) with Aegean petrol border (#163643)
     let r_corner: f32 = 13.0;
     for y in 0..h {
         for x in 0..w {
@@ -219,71 +205,61 @@ fn build_trident_icon() -> Option<Icon> {
             let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - r_corner;
             if dist <= 0.0 {
                 if dist >= -2.4 {
-                    // Gilded gold border
-                    set_px(&mut rgba, x, y, 224, 187, 74, 255);
+                    set_px(&mut rgba, x, y, 22, 54, 67, 255);
                 } else {
-                    // Deep ocean gradient
-                    let t = (fx + fy) / 128.0;
-                    let cr = (6.0 + t * 8.0) as u8;
-                    let cg = (19.0 + t * 58.0) as u8;
-                    let cb = (31.0 + t * 69.0) as u8;
-                    set_px(&mut rgba, x, y, cr, cg, cb, 255);
+                    set_px(&mut rgba, x, y, 244, 243, 239, 255);
                 }
             }
         }
     }
 
-    // 2. Central golden shaft & spearhead
-    for y in 16..=51 {
-        for x in 30..=33 {
-            set_px(&mut rgba, x, y, 240, 206, 98, 255);
+    // 2. Razor-sharp geometric Aegean petrol (#163643) angular trident (matching Fresco Cicládico)
+    // Center shaft (x=30..34, y=10..53) with angled spearhead
+    for y in 16..=53 {
+        for x in 30..=34 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-    for y in 9..=18 {
-        let half = ((y - 9) as f32 * 0.55) as i32;
-        for x in (32 - half)..=(32 + half) {
-            set_px(&mut rgba, x, y, 246, 220, 132, 255);
+    for y in 9..=16 {
+        let start_x = 34 - (y - 9);
+        for x in start_x.max(27)..=34 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-
-    // 3. Left & right Olympian curved prongs
-    for y in 14..=35 {
-        let t = (y - 14) as f32 / 21.0;
-        let curve = (t * t) * 14.0;
-        let lx = (17.5 + curve) as i32;
-        let rx = (46.5 - curve) as i32;
-        for dx in -1..=1 {
-            set_px(&mut rgba, lx + dx, y, 232, 194, 82, 255);
-            set_px(&mut rgba, rx + dx, y, 232, 194, 82, 255);
+    // Left angular prong (x=17..22, y=17..42, chamfered top & bottom)
+    for y in 23..=36 {
+        for x in 17..=22 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-    // Prong tips
-    for y in 12..=18 {
-        let half = ((y - 12) / 2) as i32;
-        for dx in -half..=half {
-            set_px(&mut rgba, 18 + dx, y, 246, 220, 132, 255);
-            set_px(&mut rgba, 46 + dx, y, 246, 220, 132, 255);
+    for y in 17..=23 {
+        let start_x = 22 - (y - 17);
+        for x in start_x.max(15)..=22 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-    // Crossbar & Aegean cyan gem
-    for y in 33..=36 {
-        for x in 24..=39 {
-            set_px(&mut rgba, x, y, 212, 175, 55, 255);
+    for y in 37..=44 {
+        let inset = (y - 36) / 2;
+        for x in (17 + inset)..=22 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-    for dy in -2i32..=2i32 {
-        let span = 2 - dy.abs();
-        for dx in -span..=span {
-            set_px(&mut rgba, 32 + dx, 35 + dy, 34, 211, 238, 255);
+    // Right angular prong (x=42..47, y=17..42)
+    for y in 23..=36 {
+        for x in 42..=47 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
-
-    // 4. Aegean wave crest across lower medallion
-    for x in 7..=56 {
-        let phase = (x as f32 - 7.0) / 49.0 * std::f32::consts::TAU;
-        let wy = (48.5 - phase.sin() * 2.8) as i32;
-        for dy in -1..=1 {
-            set_px(&mut rgba, x, wy + dy, 34, 211, 238, 255);
+    for y in 17..=23 {
+        let start_x = 47 - (y - 17);
+        for x in start_x.max(41)..=47 {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
+        }
+    }
+    for y in 37..=44 {
+        let inset = (y - 36) / 2;
+        for x in 42..=(47 - inset) {
+            set_px(&mut rgba, x, y, 22, 54, 67, 255);
         }
     }
 
@@ -298,32 +274,32 @@ fn apply_olympian_win32_titlebar(window: &tao::window::Window) {
 
     let hwnd = window.hwnd() as HWND;
     unsafe {
-        // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-        let dark: i32 = 1;
+        // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (0 = crisp Light Fresco mode)
+        let dark: i32 = 0;
         let _ = DwmSetWindowAttribute(
             hwnd,
             20,
             &dark as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        // DWMWA_BORDER_COLOR = 34 (BGR for #D4AF37 Olympian Gold)
-        let border_bgr: u32 = 0x0037_AFD4;
+        // DWMWA_BORDER_COLOR = 34 (BGR for #E0DDD5 Hairline Limestone)
+        let border_bgr: u32 = 0x00D5_DDE0;
         let _ = DwmSetWindowAttribute(
             hwnd,
             34,
             &border_bgr as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        // DWMWA_CAPTION_COLOR = 35 (BGR for #050E17 Abyssal Ocean)
-        let caption_bgr: u32 = 0x0017_0E05;
+        // DWMWA_CAPTION_COLOR = 35 (BGR for #EFECE6 Warm Limestone matching sidebar)
+        let caption_bgr: u32 = 0x00E6_ECEF;
         let _ = DwmSetWindowAttribute(
             hwnd,
             35,
             &caption_bgr as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        // DWMWA_TEXT_COLOR = 36 (BGR for #F3D98B Gilded Marble)
-        let text_bgr: u32 = 0x008B_D9F3;
+        // DWMWA_TEXT_COLOR = 36 (BGR for #163643 Deep Aegean Petrol ink)
+        let text_bgr: u32 = 0x0043_3616;
         let _ = DwmSetWindowAttribute(
             hwnd,
             36,
@@ -390,10 +366,10 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let mut wb = WindowBuilder::new()
-        .with_title("Ψ Poseidon · Olympus Fleet Console")
-        .with_inner_size(LogicalSize::new(1380.0, 880.0))
-        .with_min_inner_size(LogicalSize::new(960.0, 620.0))
-        .with_theme(Some(Theme::Dark));
+        .with_title("Poseidon")
+        .with_inner_size(LogicalSize::new(1360.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(980.0, 640.0))
+        .with_theme(Some(Theme::Light));
 
     if let Some(icon) = build_trident_icon() {
         wb = wb.with_window_icon(Some(icon));
@@ -408,7 +384,7 @@ fn main() {
 
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_html(SPLASH_HTML)
-        .with_background_color((5, 14, 23, 255))
+        .with_background_color((246, 245, 241, 255))
         .with_new_window_req_handler(|url| {
             // Allow only http/https external previews to open in user's browser
             if url.starts_with("http://") || url.starts_with("https://") {
