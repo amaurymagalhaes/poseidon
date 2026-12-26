@@ -1,0 +1,1169 @@
+/// Aquatic-Olympian Design System for Poseidon's Terminal UI.
+/// Palette: deep pelagic sea + Olympian gilded marble with zero ANSI leakage when color is disabled.
+namespace poseidon.theme
+
+/// Color-capability switch for all Poseidon terminal renderers.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub color: bool
+}
+
+/// Detects terminal ANSI color support respecting `--no-color`, `NO_COLOR`, `FORCE_COLOR`,
+/// `TERM=dumb`, and stdout TTY status.
+pub fn Palette.detect(no_color_flag: bool) -> Palette needs { std.sys.Env, std.sys.Stdio } {
+    if no_color_flag {
+        return Palette { color: false }
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) {
+        if !v.is_empty() {
+            return Palette { color: false }
+        }
+    }
+    if std.sys.Env.var("FORCE_COLOR") is .Some(fc) {
+        if !fc.is_empty() && fc != "0" {
+            return Palette { color: true }
+        }
+    }
+    if std.sys.Env.var("TERM") is .Some(term) {
+        if term == "dumb" {
+            return Palette { color: false }
+        }
+    }
+    Palette { color: std.sys.Stdio.is_tty(1) }
+}
+
+/// Olympian Gold — RGB(212, 175, 55)
+pub fn Palette.gold(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;212;175;55", s)
+}
+
+/// Aegean Teal — RGB(14, 165, 164)
+pub fn Palette.teal(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;14;165;164", s)
+}
+
+/// Seafoam Cyan — RGB(103, 232, 249)
+pub fn Palette.cyan(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;103;232;249", s)
+}
+
+/// Marble Ivory — RGB(244, 239, 230)
+pub fn Palette.marble(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;244;239;230", s)
+}
+
+/// Slate Mist — RGB(148, 163, 184)
+pub fn Palette.mist(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;148;163;184", s)
+}
+
+/// Coral Amber (warning) — RGB(245, 158, 11)
+pub fn Palette.amber(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;245;158;11", s)
+}
+
+/// Kraken Crimson (error) — RGB(239, 68, 68)
+pub fn Palette.crimson(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;239;68;68", s)
+}
+
+/// Emerald Wave (ok) — RGB(52, 211, 153)
+pub fn Palette.emerald(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;52;211;153", s)
+}
+
+/// Abyssal Deep — RGB(8, 27, 43)
+pub fn Palette.abyssal(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("38;2;8;27;43", s)
+}
+
+/// Bold emphasis
+pub fn Palette.bold(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("1", s)
+}
+
+/// Dim emphasis
+pub fn Palette.dim(p: Palette, s: str) -> str {
+    if !p.color { return s.clone() }
+    ansi_wrap("2", s)
+}
+
+/// ANSI reset sequence (empty string when color is disabled)
+pub fn Palette.reset(p: Palette) -> str {
+    if !p.color { return "" }
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(27u8)
+    b.push_str("[0m")
+    b.to_str() ?? ""
+}
+
+/// Maps machine, task, check, and origin states to Aquatic-Olympian styled sigil badges.
+pub fn status_sigil(p: Palette, state: str) -> str {
+    let key = ascii_lower(state.trim())
+    match key {
+        "managed" => p.gold("[Ψ MANAGED]"),
+        "running" | "active" | "working" | "in_progress" => p.emerald("[🌊 RUNNING]"),
+        "idle" | "ready" | "waiting" => p.teal("[◈ IDLE]"),
+        "stopped" | "paused" | "suspended" => p.mist("[⚓ STOPPED]"),
+        "needs_auth" | "auth_required" | "intervention" => p.amber("[⚡ AUTH]"),
+        "waiting_input" | "waiting_for_input" => p.amber("[⚡ INPUT]"),
+        "delivery_unknown" => p.amber("[⚠ DELIVERY]"),
+        "completed" | "done" | "ok" | "pass" | "healthy" => p.emerald("[✓ DONE]"),
+        "merged" => p.gold("[✦ MERGED]"),
+        "merged_and_destroyed" => p.gold("[✦ MERGED·DEL]"),
+        "failed" | "error" | "critical" | "unhealthy" => p.crimson("[✕ FAILED]"),
+        "warn" | "warning" | "degraded" => p.amber("[▲ WARN]"),
+        "external" => p.amber("[👁 EXTERNAL]"),
+        "orphan" | "orphan_managed" => p.amber("[⚠ ORPHAN]"),
+        "planned" | "pending" | "queued" => p.cyan("[○ PLANNED]"),
+        "destroyed" | "deleted" => p.dim("[◌ DESTROYED]"),
+        _ => p.mist("[$state]"),
+    }
+}
+
+/// Renders the iconic Olympian Trident crest banner with gilded Doric marble framing
+/// and Aegean wave dividers.
+pub fn render_banner(p: Palette, subtitle: str) -> str {
+    let sub = if subtitle.trim().is_empty() {
+        "Olympian Remote Worktree Sandbox Orchestrator"
+    } else {
+        subtitle.trim()
+    }
+    let out = std.bytes.Bytes.with_capacity(640)
+    let top = "╔══════════════════════════════════════════════════════════════════╗"
+    let bot = "╚══════════════════════════════════════════════════════════════════╝"
+    let bar = p.gold("║")
+
+    out.push_str(p.gold(top))
+    out.push_byte('\n')
+    out.push_str(bar)
+    out.push_str("                  ")
+    out.push_str(p.bold(p.gold("Ψ  P O S E I D O N")))
+    out.push_str("                              ")
+    out.push_str(bar)
+    out.push_byte('\n')
+    out.push_str(bar)
+    out.push_str("              ")
+    out.push_str(p.teal("≈≈≈≈≈≈"))
+    out.push_str("  ")
+    out.push_str(p.cyan("◈"))
+    out.push_str("  ")
+    out.push_str(p.gold("Τ Ρ Ι Α Ι Ν Α"))
+    out.push_str("  ")
+    out.push_str(p.cyan("◈"))
+    out.push_str("  ")
+    out.push_str(p.teal("≈≈≈≈≈≈"))
+    out.push_str("              ")
+    out.push_str(bar)
+    out.push_byte('\n')
+    out.push_str(bar)
+    out.push_str("  ")
+    out.push_str(p.marble(pad_right(poseidon.util.truncate_utf8(sub, 62), 62)))
+    out.push_str("  ")
+    out.push_str(bar)
+    out.push_byte('\n')
+    out.push_str(p.gold(bot))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders the complete Aquatic-Olympian help manual covering all 22 commands,
+/// global flags, agent exit codes (`0`..`4`), and `--json` orchestration examples.
+pub fn render_help(p: Palette) -> str {
+    let out = std.bytes.Bytes.with_capacity(4608)
+    out.push_str(render_banner(p, "Remote Worktree Sandbox Orchestrator for T3 Code & AI Agents"))
+    out.push_byte('\n')
+
+    // Usage
+    out.push_str(section_title(p, "USAGE"))
+    out.push_str("  ")
+    out.push_str(p.gold("poseidon"))
+    out.push_str(" ")
+    out.push_str(p.cyan("<command>"))
+    out.push_str(" ")
+    out.push_str(p.mist("[arguments] [flags]"))
+    out.push_str("\n\n")
+
+    // Core Voyage Lifecycle (12 commands)
+    out.push_str(section_title(p, "VOYAGE LIFECYCLE COMMANDS (12)"))
+    push_cmd_row(mut out, p, "doctor", "Inspect Boat, Git, T3, provider readiness & account limits")
+    push_cmd_row(mut out, p, "plan <name>", "Resolve Git base, cost estimate & exclusions (no VM billed)")
+    push_cmd_row(mut out, p, "start", "Provision VM from plan, sync code, start T3 worktree thread")
+    push_cmd_row(mut out, p, "status <target>", "Query machine + T3 thread state, TTL countdown & telemetry")
+    push_cmd_row(mut out, p, "wait <target>", "Wait until turn finishes, needs auth, fails, or times out")
+    push_cmd_row(mut out, p, "send <target>", "Send a follow-up prompt to an active session's T3 thread")
+    push_cmd_row(mut out, p, "connect <target>", "Open private loopback tunnel to the remote T3 server")
+    push_cmd_row(mut out, p, "export <target>", "Export commits, binary patch & untracked files with receipt")
+    push_cmd_row(mut out, p, "stop <target>", "Preserve VM disk and stop compute billing")
+    push_cmd_row(mut out, p, "resume <target>", "Wake stopped VM, re-verify T3 server identity & extend TTL")
+    push_cmd_row(mut out, p, "extend <target>", "Extend a running VM's auto-stop TTL deadline")
+    push_cmd_row(mut out, p, "destroy <target>", "Explicitly delete VM (requires confirm + fresh export receipt)")
+    out.push_byte('\n')
+
+    // Fleet, Telemetry & Sanctuary Operations (10 commands -> 22 total)
+    out.push_str(section_title(p, "FLEET, TELEMETRY & SANCTUARY COMMANDS (10)"))
+    push_cmd_row(mut out, p, "list", "Fleet ledger of managed sessions + orphan/external VMs")
+    push_cmd_row(mut out, p, "discover", "Scan provider for managed, orphan & external dashboard VMs")
+    push_cmd_row(mut out, p, "adopt <vm-id>", "Adopt an orphan or dashboard-created external VM")
+    push_cmd_row(mut out, p, "reconcile (merge-watch)", "Detect merged branches/PRs & run auto-destroy reconciliation")
+    push_cmd_row(mut out, p, "metrics [target] (top)", "Live CPU/RAM/Disk meters, burn rate, alerts & sparklines")
+    push_cmd_row(mut out, p, "preview <target>", "Expose or inspect private/public preview port endpoints")
+    push_cmd_row(mut out, p, "profile (profiles)", "List, inspect, or create reusable Olympian sanctuary profiles")
+    push_cmd_row(mut out, p, "budget (limits)", "Inspect or update VM concurrency, TTL & spend guardrails")
+    push_cmd_row(mut out, p, "notify", "Inspect notification channels, history, or fire test alert")
+    push_cmd_row(mut out, p, "dashboard", "Generate or serve the Aquatic-Olympian visual Fleet Console")
+    out.push_byte('\n')
+
+    // Global & Orchestration Flags
+    out.push_str(section_title(p, "KEY FLAGS"))
+    push_flag_row(mut out, p, "--json", "Emit single JSON envelope (schemaVersion: 1) on stdout; logs on stderr")
+    push_flag_row(mut out, p, "--no-color", "Disable ANSI escape colors (also honors NO_COLOR env var)")
+    push_flag_row(mut out, p, "--provider <name>", "Select sandbox provider (default: boat | docker)")
+    push_flag_row(mut out, p, "--source <mode>", "Source transfer mode for plan: bundle | remote")
+    push_flag_row(mut out, p, "--size <tier>", "VM size tier: small | default | large | xlarge")
+    push_flag_row(mut out, p, "--ttl <duration>", "Provider auto-stop deadline (e.g. 2h, 45m, 1h30m)")
+    push_flag_row(mut out, p, "--profile <name>", "Apply a reusable sanctuary profile recipe")
+    push_flag_row(mut out, p, "--request-id <id>", "Idempotency key preventing duplicate VMs or turns")
+    push_flag_row(mut out, p, "--stdin", "Read prompt text safely from standard input")
+    push_flag_row(mut out, p, "--auto-destroy-on-merge", "Tear down VM automatically once PR/branch merge is detected")
+    out.push_byte('\n')
+
+    // Exit Codes
+    out.push_str(section_title(p, "AGENT EXIT CODES"))
+    out.push_str("  ")
+    out.push_str(p.emerald("0"))
+    out.push_str("  ")
+    out.push_str(p.marble("OK"))
+    out.push_str(p.mist("           Operation completed cleanly\n"))
+    out.push_str("  ")
+    out.push_str(p.crimson("1"))
+    out.push_str("  ")
+    out.push_str(p.marble("ERROR"))
+    out.push_str(p.mist("        Operational, provider, or validation failure\n"))
+    out.push_str("  ")
+    out.push_str(p.amber("2"))
+    out.push_str("  ")
+    out.push_str(p.marble("INTERVENTION"))
+    out.push_str(p.mist(" Human action required (e.g. needs_auth -> run connect)\n"))
+    out.push_str("  ")
+    out.push_str(p.amber("3"))
+    out.push_str("  ")
+    out.push_str(p.marble("CONFLICT"))
+    out.push_str(p.mist("     State, capability, budget, or idempotency conflict\n"))
+    out.push_str("  ")
+    out.push_str(p.cyan("4"))
+    out.push_str("  ")
+    out.push_str(p.marble("TIMEOUT"))
+    out.push_str(p.mist("      Local wait timed out (remote agent work keeps running)\n\n"))
+
+    // Agent JSON contract examples
+    out.push_str(section_title(p, "AGENT --json CONTRACT EXAMPLES"))
+    out.push_str("  ")
+    out.push_str(p.mist("# 1. Plan without allocating a VM\n"))
+    out.push_str("  ")
+    out.push_str(p.cyan("$$plan = poseidon plan login --source bundle --base HEAD --ttl 2h --json | ConvertFrom-Json\n"))
+    out.push_str("  ")
+    out.push_str(p.mist("# 2. Start idempotently via stdin\n"))
+    out.push_str("  ")
+    out.push_str(p.cyan("\"Fix OAuth2 login and run tests.\" | poseidon start --plan $$plan.data.planId --stdin --request-id login-01 --json\n"))
+    out.push_str("  ")
+    out.push_str(p.mist("# 3. Wait, export verified receipt, and halt compute\n"))
+    out.push_str("  ")
+    out.push_str(p.cyan("poseidon wait login --timeout 5m --json && poseidon export login --json && poseidon stop login --json\n"))
+    out.to_str() ?? ""
+}
+
+/// Renders a styled diagnostic sanctuary checklist for `poseidon doctor`.
+pub fn render_doctor(p: Palette, checks: Vec<poseidon.types.DoctorCheck>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str(header_strip(p, "Ψ SANCTUARY DIAGNOSTICS", "Doctor Pre-Flight Checklist"))
+    out.push_byte('\n')
+
+    if checks.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No diagnostic checks were reported.\n"))
+        return out.to_str() ?? ""
+    }
+
+    let passed: u64 = 0
+    let warned: u64 = 0
+    let failed: u64 = 0
+
+    for c in checks {
+        let low = ascii_lower(c.status.trim())
+        let badge = match low {
+            "ok" | "pass" | "ready" => {
+                passed += 1
+                p.emerald("[✓ OK]  ")
+            },
+            "warn" | "warning" => {
+                warned += 1
+                p.amber("[▲ WARN]")
+            },
+            "fail" | "error" | "missing" => {
+                failed += 1
+                p.crimson("[✕ FAIL]")
+            },
+            _ => status_sigil(p, c.status),
+        }
+
+        out.push_str("  ")
+        out.push_str(badge)
+        out.push_str("  ")
+        out.push_str(p.bold(p.marble(pad_right(c.name, 18))))
+        if !c.version.is_empty() {
+            out.push_str(" ")
+            out.push_str(p.cyan("(${c.version})"))
+        }
+        out.push_str("  ")
+        out.push_str(p.mist(c.detail))
+        out.push_byte('\n')
+
+        if !c.hint.is_empty() {
+            out.push_str("            ")
+            out.push_str(p.teal("↳ "))
+            out.push_str(p.amber(c.hint))
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("\n  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.emerald("${passed} passed"))
+    out.push_str(p.mist(" · "))
+    out.push_str(if warned > 0 { p.amber("${warned} warning(s)") } else { p.mist("0 warnings") })
+    out.push_str(p.mist(" · "))
+    out.push_str(if failed > 0 { p.crimson("${failed} failed") } else { p.mist("0 failed") })
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders a detailed voyage plan card before any VM is provisioned.
+pub fn render_plan(p: Palette, plan: poseidon.types.PlanRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str(header_strip(p, "Ψ VOYAGE PLAN", "${plan.name} (${plan.plan_id})"))
+    out.push_byte('\n')
+
+    push_kv(mut out, p, "Plan ID", p.gold(plan.plan_id))
+    push_kv(mut out, p, "Session Name", p.bold(p.marble(plan.name)))
+    push_kv(mut out, p, "Provider", p.cyan(plan.provider))
+    push_kv(mut out, p, "Source Mode", p.teal(plan.source_mode))
+    push_kv(mut out, p, "Repository", "${p.marble(plan.repo_name)} ${p.mist("(${plan.repo_root})")}")
+    push_kv(mut out, p, "Base Ref", "${p.marble(plan.base_ref)} @ ${p.cyan(poseidon.util.truncate_utf8(plan.base_commit, 12))}")
+    push_kv(mut out, p, "Target Branch", p.marble(plan.target_branch))
+    if !plan.remote_url.is_empty() {
+        push_kv(mut out, p, "Remote URL", p.mist(plan.remote_url))
+    }
+    if !plan.profile.is_empty() {
+        push_kv(mut out, p, "Profile", p.gold(plan.profile))
+    }
+
+    let ttl_text = poseidon.util.format_duration(plan.ttl_seconds)
+    let hourly = poseidon.util.format_usd_cents(plan.estimated_hourly_cents)
+    let max_cost = poseidon.util.format_usd_cents(plan.estimated_max_cents)
+    push_kv(mut out, p, "VM Tier & TTL", "${p.marble(plan.vm_size)} · ${p.cyan(ttl_text)}")
+    push_kv(mut out, p, "Cost Estimate", "${p.gold(hourly)}/hr · max ${p.gold(max_cost)} for full TTL")
+
+    let auto_badge = if plan.auto_destroy_on_merge {
+        p.gold("[✦ ENABLED — destroys VM when merged]")
+    } else {
+        p.mist("disabled (manual stop/destroy)")
+    }
+    push_kv(mut out, p, "Auto-Destroy", auto_badge)
+
+    if !plan.dirty_excluded.is_empty() {
+        out.push_byte('\n')
+        out.push_str("  ")
+        out.push_str(p.amber("Excluded Dirty Files (${plan.dirty_excluded.len()}):"))
+        out.push_byte('\n')
+        let shown: u64 = 0
+        for f in plan.dirty_excluded {
+            if shown < 8 {
+                out.push_str("    ")
+                out.push_str(p.mist("· $f\n"))
+            }
+            shown += 1
+        }
+        if plan.dirty_excluded.len() > 8 {
+            let extra = plan.dirty_excluded.len() - 8
+            out.push_str("    ")
+            out.push_str(p.mist("... +${extra} more dirty file(s)\n"))
+        }
+    }
+
+    if !plan.untracked_excluded.is_empty() {
+        out.push_byte('\n')
+        out.push_str("  ")
+        out.push_str(p.amber("Excluded Untracked Files (${plan.untracked_excluded.len()}):"))
+        out.push_byte('\n')
+        let shown: u64 = 0
+        for f in plan.untracked_excluded {
+            if shown < 8 {
+                out.push_str("    ")
+                out.push_str(p.mist("· $f\n"))
+            }
+            shown += 1
+        }
+        if plan.untracked_excluded.len() > 8 {
+            let extra = plan.untracked_excluded.len() - 8
+            out.push_str("    ")
+            out.push_str(p.mist("... +${extra} more untracked file(s)\n"))
+        }
+    }
+
+    if !plan.warnings.is_empty() {
+        out.push_byte('\n')
+        out.push_str("  ")
+        out.push_str(p.amber("▲ Warnings:"))
+        out.push_byte('\n')
+        for w in plan.warnings {
+            out.push_str("    ")
+            out.push_str(p.amber("• $w\n"))
+        }
+    }
+
+    out.push_byte('\n')
+    out.push_str("  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.teal("Next Command: "))
+    out.push_str(p.cyan("poseidon start --plan ${plan.plan_id} --stdin --request-id ${plan.name}-01"))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders a rich Olympian session detail card including states, thread, tunnel port,
+/// TTL countdown, auto-destroy badge, export receipt status, and optional telemetry bars.
+pub fn render_session_card(
+    p: Palette,
+    s: poseidon.types.SessionRecord,
+    metrics: Option<poseidon.types.VmMetrics>,
+    age_secs: u64,
+    rem_secs: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let title = "Ψ SESSION · ${s.name}"
+    out.push_str(header_strip(p, title, s.session_id))
+    out.push_byte('\n')
+
+    let origin_badge = origin_sigil(p, s.origin)
+    let machine_badge = status_sigil(p, s.machine)
+    let task_badge = status_sigil(p, s.task)
+
+    out.push_str("  ")
+    out.push_str(origin_badge)
+    out.push_str("  ")
+    out.push_str(p.mist("Machine: "))
+    out.push_str(machine_badge)
+    out.push_str("  ")
+    out.push_str(p.mist("Task: "))
+    out.push_str(task_badge)
+    out.push_str("\n\n")
+
+    let vm_text = if s.vm_id is .Some(vid) {
+        p.cyan(vid)
+    } else {
+        p.mist("(unassigned)")
+    }
+    let thread_text = if s.thread_id is .Some(tid) {
+        p.gold(tid)
+    } else {
+        p.mist("(not started)")
+    }
+    let ttl_str = if rem_secs == 0 {
+        if s.machine == "running" {
+            p.crimson("EXPIRED (0s)")
+        } else {
+            p.mist("stopped")
+        }
+    } else if rem_secs < 900 {
+        p.amber("${poseidon.util.format_duration(rem_secs)} remaining")
+    } else {
+        p.emerald("${poseidon.util.format_duration(rem_secs)} remaining")
+    }
+
+    push_kv(mut out, p, "Provider / VM", "${p.marble(s.provider)} (${p.mist(s.vm_size)}) · $vm_text")
+    push_kv(mut out, p, "T3 Thread", thread_text)
+    push_kv(mut out, p, "Repo / Branch", "${p.marble(s.repo_name)} · ${p.teal(s.branch)} @ ${p.mist(poseidon.util.truncate_utf8(s.base_commit, 12))}")
+    push_kv(mut out, p, "Source Mode", "${p.mist(s.source_mode)} · remote ${p.mist(s.remote_repo_path)}")
+    push_kv(mut out, p, "Private Tunnel", p.cyan("127.0.0.1:${s.local_port} -> :${s.remote_t3_port}"))
+    push_kv(mut out, p, "Age / TTL", "${p.marble(poseidon.util.format_duration(age_secs))} · $ttl_str")
+    if !s.profile.is_empty() {
+        push_kv(mut out, p, "Profile", p.gold(s.profile))
+    }
+
+    let auto_text = if !s.merged_detected_at.is_empty() {
+        "${status_sigil(p, "merged")} ${p.mist("detected at ${s.merged_detected_at}")}"
+    } else if s.auto_destroy_on_merge {
+        p.gold("[✦ AUTO-DESTROY ON MERGE]")
+    } else {
+        p.mist("off")
+    }
+    push_kv(mut out, p, "Merge Policy", auto_text)
+
+    if s.last_export is .Some(rec) {
+        let ver = if rec.verified { p.emerald("[✓ VERIFIED]") } else { p.amber("[▲ UNVERIFIED]") }
+        push_kv(
+            mut out,
+            p,
+            "Export Receipt",
+            "$ver ${p.marble(rec.receipt_id)} · ${rec.commit_count} commit(s) -> ${p.cyan(rec.local_ref)}",
+        )
+    } else {
+        push_kv(mut out, p, "Export Receipt", p.mist("none (run `poseidon export ${s.name}` before destroy)"))
+    }
+
+    if !s.preview_urls.is_empty() {
+        push_kv(mut out, p, "Previews", p.cyan(std.text.join(s.preview_urls, ", ")))
+    }
+
+    if metrics is .Some(m) {
+        out.push_byte('\n')
+        out.push_str("  ")
+        out.push_str(p.gold("◈ LIVE TELEMETRY"))
+        out.push_str("  ")
+        out.push_str(p.mist("${m.vcpu} vCPU · ${m.memory_gb} GB · load ${m.load_1m}/${m.load_5m}/${m.load_15m} · ${m.process_count} procs"))
+        out.push_byte('\n')
+        push_meter_row(mut out, p, "CPU ", m.cpu_pct, "${m.cpu_pct}%")
+        push_meter_row(mut out, p, "RAM ", m.mem_pct, "${m.mem_pct}% (${m.mem_used_mb}/${m.mem_total_mb} MB)")
+        push_meter_row(mut out, p, "Disk", m.disk_pct, "${m.disk_pct}% (${m.disk_used_mb}/${m.disk_total_mb} MB)")
+        out.push_str("    ")
+        out.push_str(p.mist("Burn: "))
+        out.push_str(p.gold("${poseidon.util.format_usd_cents(m.hourly_rate_cents)}/hr"))
+        out.push_str(p.mist(" · Accrued: "))
+        out.push_str(p.gold(poseidon.util.format_usd_cents(m.estimated_cost_cents)))
+        out.push_byte('\n')
+        for al in m.alerts {
+            out.push_str("    ")
+            out.push_str(p.crimson("▲ ALERT: $al\n"))
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Renders the Olympian Fleet Ledger separating Trident-managed sessions from
+/// Orphan / External VMs discovered on the provider, complete with `poseidon adopt` commands.
+pub fn render_fleet_table(
+    p: Palette,
+    sessions: Vec<poseidon.types.SessionRecord>,
+    discovered: Vec<poseidon.types.DiscoveredVm>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str(header_strip(p, "Ψ POSEIDON FLEET LEDGER", "${sessions.len()} managed · ${discovered.len()} discovered"))
+    out.push_byte('\n')
+
+    out.push_str(section_title(p, "TRIDENT-MANAGED SESSIONS"))
+    if sessions.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No managed sessions in the local ledger. Start one with `poseidon plan <name>`.\n"))
+    } else {
+        out.push_str("  ")
+        out.push_str(p.mist(pad_right("NAME", 16)))
+        out.push_str(" ")
+        out.push_str(p.mist(pad_right("SESSION", 12)))
+        out.push_str(" ")
+        out.push_str(p.mist(pad_right("MACHINE", 14)))
+        out.push_str(" ")
+        out.push_str(p.mist(pad_right("TASK", 14)))
+        out.push_str(" ")
+        out.push_str(p.mist(pad_right("VM / TIER", 18)))
+        out.push_str(" ")
+        out.push_str(p.mist("PORT / POLICY\n"))
+        out.push_str("  ")
+        out.push_str(p.teal("────────────────────────────────────────────────────────────────────────────────────\n"))
+
+        for s in sessions {
+            let vm_col = if s.vm_id is .Some(vid) {
+                poseidon.util.truncate_utf8("${vid} (${s.vm_size})", 18)
+            } else {
+                "(${s.vm_size})"
+            }
+            let merge_tag = if s.auto_destroy_on_merge { p.gold(" [✦ auto-destroy]") } else { "" }
+            out.push_str("  ")
+            out.push_str(p.bold(p.marble(pad_right(poseidon.util.truncate_utf8(s.name, 16), 16))))
+            out.push_str(" ")
+            out.push_str(p.gold(pad_right(poseidon.util.truncate_utf8(s.session_id, 12), 12)))
+            out.push_str(" ")
+            out.push_str(status_sigil(p, s.machine))
+            out.push_str("  ")
+            out.push_str(status_sigil(p, s.task))
+            out.push_str("  ")
+            out.push_str(p.cyan(pad_right(vm_col, 18)))
+            out.push_str(" ")
+            out.push_str(p.mist(":${s.local_port}"))
+            out.push_str(merge_tag)
+            out.push_byte('\n')
+        }
+    }
+
+    let orphan_count: u64 = 0
+    let external_count: u64 = 0
+    for d in discovered {
+        match d.origin {
+            .OrphanManaged => orphan_count += 1,
+            .External => external_count += 1,
+            .Managed => {},
+        }
+    }
+
+    out.push_byte('\n')
+    out.push_str(section_title(p, "ORPHAN & EXTERNAL VMs DISCOVERED ON PROVIDER"))
+    if orphan_count == 0 && external_count == 0 {
+        out.push_str("  ")
+        out.push_str(p.emerald("✓ No unmanaged, orphan, or external VMs detected.\n"))
+    } else {
+        for d in discovered {
+            match d.origin {
+                .Managed => {},
+                .OrphanManaged | .External => {
+                    let badge = origin_sigil(p, d.origin)
+                    let state_badge = status_sigil(p, d.vm.state)
+                    let suggested = if d.vm.name.trim().is_empty() {
+                        poseidon.util.slugify(d.vm.id)
+                    } else {
+                        poseidon.util.slugify(d.vm.name)
+                    }
+                    out.push_str("  ")
+                    out.push_str(badge)
+                    out.push_str("  ")
+                    out.push_str(state_badge)
+                    out.push_str("  ")
+                    out.push_str(p.bold(p.marble(d.vm.id)))
+                    if !d.vm.name.is_empty() {
+                        out.push_str("  ")
+                        out.push_str(p.cyan("(${d.vm.name})"))
+                    }
+                    out.push_str("  ")
+                    out.push_str(p.mist("${d.vm.provider} · ${d.vm.vcpu} vCPU / ${d.vm.memory_gb} GB"))
+                    out.push_byte('\n')
+                    if !d.note.is_empty() {
+                        out.push_str("      ")
+                        out.push_str(p.mist("Note: ${d.note}\n"))
+                    }
+                    out.push_str("      ")
+                    out.push_str(p.teal("↳ Adopt: "))
+                    out.push_str(p.gold("poseidon adopt ${d.vm.id} --name $suggested"))
+                    out.push_byte('\n')
+                },
+            }
+        }
+    }
+
+    out.push_str("\n  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.gold("Managed: ${sessions.len()}"))
+    out.push_str(p.mist(" · "))
+    out.push_str(if orphan_count > 0 { p.amber("Orphan: $orphan_count") } else { p.mist("Orphan: 0") })
+    out.push_str(p.mist(" · "))
+    out.push_str(if external_count > 0 { p.amber("External: $external_count") } else { p.mist("External: 0") })
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders the live Olympian telemetry board with colored CPU/RAM/Disk meter bars,
+/// load averages, process counts, burn rate, alerts, and Unicode sparklines (`▁▂▃▄▅▆▇█`).
+pub fn render_metrics_board(
+    p: Palette,
+    items: Vec<poseidon.types.VmMetrics>,
+    history: Map<str, Vec<poseidon.types.MetricSample>>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str(header_strip(p, "Ψ OLYMPIAN TELEMETRY BOARD", "${items.len()} sandbox(es) sampled"))
+    out.push_byte('\n')
+
+    if items.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No active VM telemetry available.\n"))
+        return out.to_str() ?? ""
+    }
+
+    let total_hourly_cents: u64 = 0
+    let total_accrued_cents: u64 = 0
+
+    for m in items {
+        let vm_state = ascii_lower(m.state.trim())
+        if vm_state != "stopped" && vm_state != "destroyed" {
+            total_hourly_cents += m.hourly_rate_cents
+        }
+        total_accrued_cents += m.estimated_cost_cents
+
+        out.push_str("  ")
+        out.push_str(p.gold("┌─ "))
+        out.push_str(p.bold(p.marble(m.name)))
+        out.push_str("  ")
+        out.push_str(p.cyan(m.vm_id))
+        if !m.session_id.is_empty() {
+            out.push_str("  ")
+            out.push_str(p.mist("[${m.session_id}]"))
+        }
+        out.push_str("  ")
+        out.push_str(status_sigil(p, m.state))
+        out.push_byte('\n')
+
+        out.push_str("  ")
+        out.push_str(p.teal("│  "))
+        out.push_str(p.mist("${m.provider} · ${m.vcpu} vCPU · ${m.memory_gb} GB · uptime ${poseidon.util.format_duration(m.uptime_seconds)} · ${m.process_count} procs"))
+        out.push_byte('\n')
+
+        out.push_str("  ")
+        out.push_str(p.teal("│  "))
+        out.push_str(p.marble("CPU  "))
+        out.push_str(meter_bar(p, m.cpu_pct, 20))
+        out.push_str(" ")
+        out.push_str(pct_color(p, m.cpu_pct, "${m.cpu_pct}%"))
+        out.push_str(p.mist("  load ${m.load_1m} / ${m.load_5m} / ${m.load_15m}"))
+        out.push_byte('\n')
+
+        out.push_str("  ")
+        out.push_str(p.teal("│  "))
+        out.push_str(p.marble("RAM  "))
+        out.push_str(meter_bar(p, m.mem_pct, 20))
+        out.push_str(" ")
+        out.push_str(pct_color(p, m.mem_pct, "${m.mem_pct}%"))
+        out.push_str(p.mist("  ${m.mem_used_mb}/${m.mem_total_mb} MB"))
+        out.push_byte('\n')
+
+        out.push_str("  ")
+        out.push_str(p.teal("│  "))
+        out.push_str(p.marble("Disk "))
+        out.push_str(meter_bar(p, m.disk_pct, 20))
+        out.push_str(" ")
+        out.push_str(pct_color(p, m.disk_pct, "${m.disk_pct}%"))
+        out.push_str(p.mist("  ${m.disk_used_mb}/${m.disk_total_mb} MB"))
+        out.push_byte('\n')
+
+        // Sparkline history lookup by vm_id, falling back to session_id
+        let hist_opt = history.get_view_str(m.vm_id)
+        if hist_opt is .Some(samples) {
+            push_sparkline_row(mut out, p, samples)
+        } else if !m.session_id.is_empty() {
+            if history.get_view_str(m.session_id) is .Some(samples) {
+                push_sparkline_row(mut out, p, samples)
+            }
+        }
+
+        out.push_str("  ")
+        out.push_str(p.teal("│  "))
+        out.push_str(p.mist("Burn Rate: "))
+        out.push_str(p.gold("${poseidon.util.format_usd_cents(m.hourly_rate_cents)}/hr"))
+        out.push_str(p.mist(" · Accrued: "))
+        out.push_str(p.gold(poseidon.util.format_usd_cents(m.estimated_cost_cents)))
+        out.push_str(p.mist(" · Sampled: ${m.sampled_at}"))
+        out.push_byte('\n')
+
+        for al in m.alerts {
+            out.push_str("  ")
+            out.push_str(p.teal("│  "))
+            out.push_str(p.crimson("▲ ALERT: $al"))
+            out.push_byte('\n')
+        }
+
+        out.push_str("  ")
+        out.push_str(p.teal("└──────────────────────────────────────────────────────────────────────────"))
+        out.push_str("\n\n")
+    }
+
+    out.push_str("  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.marble("Fleet Burn Rate: "))
+    out.push_str(p.bold(p.gold("${poseidon.util.format_usd_cents(total_hourly_cents)}/hr")))
+    out.push_str(p.mist(" · Total Accrued: "))
+    out.push_str(p.bold(p.gold(poseidon.util.format_usd_cents(total_accrued_cents))))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders the notification herald configuration and recent dispatch log.
+pub fn render_notifications(
+    p: Palette,
+    records: Vec<poseidon.types.NotifyRecord>,
+    cfg: poseidon.types.NotifyConfig,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str(header_strip(p, "Ψ HERALD NOTIFICATIONS", "${records.len()} recent event(s)"))
+    out.push_byte('\n')
+
+    out.push_str(section_title(p, "CHANNEL STATUS"))
+    push_kv(mut out, p, "Engine", on_off_badge(p, cfg.enabled))
+    push_kv(mut out, p, "Desktop Toast", on_off_badge(p, cfg.desktop_toast))
+    push_kv(mut out, p, "Terminal Bell", on_off_badge(p, cfg.terminal_bell))
+    push_kv(
+        mut out,
+        p,
+        "Webhook",
+        if cfg.webhook_url.trim().is_empty() { p.mist("not configured") } else { p.emerald("configured") },
+    )
+    push_kv(
+        mut out,
+        p,
+        "Command Hook",
+        if cfg.command_hook.trim().is_empty() { p.mist("not configured") } else { p.emerald("configured") },
+    )
+    push_kv(mut out, p, "Cooldown", p.cyan(poseidon.util.format_duration(cfg.cooldown_seconds)))
+    if !cfg.muted_events.is_empty() {
+        push_kv(mut out, p, "Muted Events", p.amber(std.text.join(cfg.muted_events, ", ")))
+    }
+    out.push_byte('\n')
+
+    out.push_str(section_title(p, "DISPATCH LOG"))
+    if records.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No notifications recorded yet.\n"))
+    } else {
+        for r in records {
+            let sev_badge = severity_badge(p, r.event.severity)
+            out.push_str("  ")
+            out.push_str(sev_badge)
+            out.push_str("  ")
+            out.push_str(p.gold(r.id))
+            out.push_str("  ")
+            out.push_str(p.bold(p.marble(r.event.title)))
+            out.push_str("  ")
+            out.push_str(p.mist("[${r.event.event_type}]"))
+            if !r.event.timestamp.is_empty() {
+                out.push_str("  ")
+                out.push_str(p.dim(r.event.timestamp))
+            }
+            out.push_byte('\n')
+            if !r.event.body.is_empty() {
+                out.push_str("      ")
+                out.push_str(p.mist(r.event.body))
+                out.push_byte('\n')
+            }
+            out.push_str("      ")
+            out.push_str(p.mist("Delivered: "))
+            if r.channels_delivered.is_empty() {
+                out.push_str(p.mist("none"))
+            } else {
+                out.push_str(p.emerald(std.text.join(r.channels_delivered, ", ")))
+            }
+            if !r.channels_failed.is_empty() {
+                out.push_str(p.mist(" · Failed: "))
+                out.push_str(p.crimson(std.text.join(r.channels_failed, ", ")))
+            }
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders the Olympian sanctuary profiles catalog.
+pub fn render_profiles(p: Palette, profiles: Vec<poseidon.types.ProfileSpec>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str(header_strip(p, "Ψ SANCTUARY PROFILES", "${profiles.len()} profile(s) available"))
+    out.push_byte('\n')
+
+    if profiles.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No environment profiles registered.\n"))
+        return out.to_str() ?? ""
+    }
+
+    for prof in profiles {
+        let kind_badge = if prof.builtin {
+            p.gold("[Ψ BUILTIN]")
+        } else {
+            p.cyan("[◈ CUSTOM]")
+        }
+        out.push_str("  ")
+        out.push_str(kind_badge)
+        out.push_str("  ")
+        out.push_str(p.bold(p.marble(prof.name)))
+        if !prof.title.is_empty() {
+            out.push_str(p.mist(" — ${prof.title}"))
+        }
+        out.push_byte('\n')
+        if !prof.description.is_empty() {
+            out.push_str("      ")
+            out.push_str(p.mist(prof.description))
+            out.push_byte('\n')
+        }
+        out.push_str("      ")
+        out.push_str(p.teal("Tier: "))
+        out.push_str(p.marble(prof.vm_size))
+        out.push_str(p.mist(" · TTL: "))
+        out.push_str(p.cyan(poseidon.util.format_duration(prof.ttl_seconds)))
+        out.push_str(p.mist(" · Setup steps: ${prof.setup_commands.len()}"))
+        if !prof.default_ports.is_empty() {
+            let port_strs: Vec<str> = []
+            for pt in prof.default_ports {
+                port_strs.push("${pt}")
+            }
+            out.push_str(p.mist(" · Ports: "))
+            out.push_str(p.cyan(std.text.join(port_strs, ", ")))
+        }
+        if prof.auto_destroy_on_merge {
+            out.push_str(" ")
+            out.push_str(p.gold("[✦ auto-destroy]"))
+        }
+        out.push_str("\n\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a clean Kraken alert box displaying error code, exit code, retryability,
+/// message, and actionable `nextAction` hint.
+pub fn render_error(p: Palette, err: poseidon.types.PoseidonError) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let exit_label = match err.exit_code {
+        0 => "OK",
+        2 => "INTERVENTION",
+        3 => "CONFLICT",
+        4 => "TIMEOUT",
+        _ => "ERROR",
+    }
+    let retry_badge = if err.retryable {
+        p.amber("[↻ RETRYABLE]")
+    } else {
+        p.mist("[NON-RETRYABLE]")
+    }
+
+    let top = "╔══════════════════════════════════════════════════════════════════╗"
+    let bot = "╚══════════════════════════════════════════════════════════════════╝"
+    let edge = p.crimson("║")
+
+    out.push_str(p.crimson(top))
+    out.push_byte('\n')
+    out.push_str(edge)
+    out.push_str("  ")
+    out.push_str(p.bold(p.crimson("✕ KRAKEN ALERT")))
+    out.push_str("  ")
+    out.push_str(p.gold(err.code))
+    out.push_str("  ")
+    out.push_str(p.mist("exit=${err.exit_code} ($exit_label)"))
+    out.push_str("  ")
+    out.push_str(retry_badge)
+    out.push_byte('\n')
+    out.push_str(edge)
+    out.push_str("  ")
+    out.push_str(p.marble(err.message))
+    out.push_byte('\n')
+    if !err.next_action.is_empty() {
+        out.push_str(edge)
+        out.push_str("  ")
+        out.push_str(p.teal("↳ Next Action: "))
+        out.push_str(p.cyan(err.next_action))
+        out.push_byte('\n')
+    }
+    out.push_str(p.crimson(bot))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+// ── Private Helpers ──────────────────────────────────────────────────────────
+
+priv fn ansi_wrap(code: str, text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(code.len() + text.len() + 10)
+    b.push_byte(27u8)
+    b.push_byte('[')
+    b.push_str(code)
+    b.push_byte('m')
+    b.push_str(text)
+    b.push_byte(27u8)
+    b.push_str("[0m")
+    b.to_str() ?? text.clone()
+}
+
+priv fn origin_sigil(p: Palette, origin: poseidon.types.VmOrigin) -> str {
+    match origin {
+        .Managed => status_sigil(p, "managed"),
+        .OrphanManaged => status_sigil(p, "orphan_managed"),
+        .External => status_sigil(p, "external"),
+    }
+}
+
+priv fn header_strip(p: Palette, title: str, right: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(p.gold("═══ "))
+    out.push_str(p.bold(p.gold(title)))
+    out.push_str(p.teal("  ≈≈≈ ◈ ≈≈≈  "))
+    out.push_str(p.cyan(right))
+    out.push_str(p.gold(" ═══"))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn section_title(p: Palette, title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("  ")
+    out.push_str(p.bold(p.gold("◈ $title")))
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn wave_divider(p: Palette) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str(p.teal("≈≈≈≈≈≈≈≈≈≈≈≈≈≈≈≈ "))
+    out.push_str(p.gold("◈"))
+    out.push_str(p.teal(" ≈≈≈≈≈≈≈≈≈≈≈≈≈≈≈≈"))
+    out.to_str() ?? ""
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, p: Palette, label: str, value: str) {
+    out.push_str("  ")
+    out.push_str(p.mist(pad_right(label, 16)))
+    out.push_str("  ")
+    out.push_str(value)
+    out.push_byte('\n')
+}
+
+priv fn push_cmd_row(mut out: std.bytes.Bytes, p: Palette, cmd: str, desc: str) {
+    out.push_str("  ")
+    out.push_str(p.cyan(pad_right(cmd, 25)))
+    out.push_str(" ")
+    out.push_str(p.marble(desc))
+    out.push_byte('\n')
+}
+
+priv fn push_flag_row(mut out: std.bytes.Bytes, p: Palette, flag: str, desc: str) {
+    out.push_str("  ")
+    out.push_str(p.teal(pad_right(flag, 26)))
+    out.push_str(" ")
+    out.push_str(p.mist(desc))
+    out.push_byte('\n')
+}
+
+priv fn push_meter_row(mut out: std.bytes.Bytes, p: Palette, label: str, pct: u64, detail: str) {
+    out.push_str("    ")
+    out.push_str(p.marble(label))
+    out.push_str(" ")
+    out.push_str(meter_bar(p, pct, 20))
+    out.push_str(" ")
+    out.push_str(pct_color(p, pct, detail))
+    out.push_byte('\n')
+}
+
+priv fn push_sparkline_row(mut out: std.bytes.Bytes, p: Palette, samples: Vec<poseidon.types.MetricSample>) {
+    if samples.is_empty() { return }
+    let cpu_vals: Vec<u64> = []
+    let mem_vals: Vec<u64> = []
+    for s in samples {
+        cpu_vals.push(s.cpu_pct)
+        mem_vals.push(s.mem_pct)
+    }
+    let cpu_spark = build_sparkline(cpu_vals)
+    let mem_spark = build_sparkline(mem_vals)
+    out.push_str("  ")
+    out.push_str(p.teal("│  "))
+    out.push_str(p.mist("Trend CPU: "))
+    out.push_str(p.cyan(cpu_spark))
+    out.push_str(p.mist("  RAM: "))
+    out.push_str(p.gold(mem_spark))
+    out.push_byte('\n')
+}
+
+priv fn build_sparkline(values: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 3)
+    for v in values {
+        let clamped = if v > 100 { 100 } else { v }
+        let idx = (clamped * 7 + 50) / 100
+        let ch = match idx {
+            0 => "▁",
+            1 => "▂",
+            2 => "▃",
+            3 => "▄",
+            4 => "▅",
+            5 => "▆",
+            6 => "▇",
+            _ => "█",
+        }
+        out.push_str(ch)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn meter_bar(p: Palette, pct: u64, width: u64) -> str {
+    let clamped = if pct > 100 { 100 } else { pct }
+    let filled = (clamped * width) / 100
+    let empty = width - filled
+
+    let fill_buf = std.bytes.Bytes.with_capacity(filled * 3)
+    for _ in 0..filled {
+        fill_buf.push_str("█")
+    }
+    let empty_buf = std.bytes.Bytes.with_capacity(empty * 3)
+    for _ in 0..empty {
+        empty_buf.push_str("░")
+    }
+    let fill_str = fill_buf.to_str() ?? ""
+    let empty_str = empty_buf.to_str() ?? ""
+
+    let colored_fill = pct_color(p, clamped, fill_str)
+    let colored_empty = p.dim(empty_str)
+
+    let out = std.bytes.Bytes.with_capacity(colored_fill.len() + colored_empty.len() + 8)
+    out.push_str(p.mist("["))
+    out.push_str(colored_fill)
+    out.push_str(colored_empty)
+    out.push_str(p.mist("]"))
+    out.to_str() ?? ""
+}
+
+priv fn pct_color(p: Palette, pct: u64, text: str) -> str {
+    if pct >= 85 {
+        p.crimson(text)
+    } else if pct >= 70 {
+        p.amber(text)
+    } else if pct >= 50 {
+        p.teal(text)
+    } else {
+        p.emerald(text)
+    }
+}
+
+priv fn on_off_badge(p: Palette, on: bool) -> str {
+    if on {
+        p.emerald("[✓ ON]")
+    } else {
+        p.mist("[○ OFF]")
+    }
+}
+
+priv fn severity_badge(p: Palette, sev: str) -> str {
+    let low = ascii_lower(sev.trim())
+    match low {
+        "error" | "critical" | "failed" => p.crimson("[✕ ERROR]"),
+        "warn" | "warning" | "attention" => p.amber("[▲ WARN] "),
+        _ => p.teal("[◈ INFO] "),
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let len = s.len()
+    if len >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in len..width {
+        out.push_byte(' ')
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

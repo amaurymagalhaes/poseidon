@@ -1,0 +1,1126 @@
+/// Remote T3 Code lifecycle management over `poseidon.services.ProviderService`.
+/// Strictly binds remote T3 servers to loopback `127.0.0.1`, passes prompts via
+/// single-quoted stdin heredocs without leaking tokens, and distinguishes
+/// `needs_auth` and `delivery_unknown` outcomes cleanly for agent orchestration.
+namespace poseidon.t3
+
+/// Minimum supported T3 Code CLI major version.
+pub const MIN_T3_MAJOR: u64 = 0
+
+/// Extracts a clean semver `X.Y.Z` (with optional pre-release/build suffix)
+/// from `t3 --version` output such as `"t3 0.14.2"` or `"0.15.0-beta.1"`.
+pub fn parse_t3_version(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let len = trimmed.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break .None
+        }
+        let start = skip_ascii_ws(trimmed, i)
+        if start >= len {
+            break .None
+        }
+        let end = scan_non_ws(trimmed, start)
+        let tok_view: view str = trimmed[start..end]
+        let tok = tok_view.to_owned()
+        if extract_semver_token(tok) is .Some(ver) {
+            break .Some(ver)
+        }
+        continue(end)
+    }
+}
+
+priv fn run_local_t3_version() -> Option<(std.sys.Output, bool)> needs { std.sys.Process } {
+    let cmd = std.sys.command("t3")
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let first: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if first is .Some(out) {
+        return .Some((out, false))
+    }
+    if std.os.target() is .Windows {
+        let win_cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut win_cmd, "/d")
+        std.sys.arg(mut win_cmd, "/c")
+        std.sys.arg(mut win_cmd, "t3")
+        std.sys.arg(mut win_cmd, "--version")
+        std.sys.timeout(mut win_cmd, 10_000_000_000)
+        let win_res: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run_status(win_cmd)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if win_res is .Some(out) {
+            return .Some((out, true))
+        }
+    }
+    .None
+}
+
+priv fn windows_t3_on_path() -> bool needs { std.sys.Process } {
+    let where_cmd = std.sys.command("where.exe")
+    std.sys.arg(mut where_cmd, "t3")
+    std.sys.timeout(mut where_cmd, 5_000_000_000)
+    let where_res: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(where_cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(wout) = where_res else { return true }
+    if wout.timed_out { return true }
+    match wout.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Checks whether the local `t3` CLI is installed and reports a compatible version.
+pub fn check_local_t3() -> poseidon.types.DoctorCheck needs { std.sys.Process } {
+    let .Some(res) = run_local_t3_version() else {
+        return poseidon.types.DoctorCheck {
+            name: "t3",
+            status: "missing",
+            detail: "t3 CLI not found on PATH",
+            version: "",
+            hint: "install T3 Code CLI and ensure `t3` is available on PATH",
+        }
+    }
+    let (out, via_win_cmd) = res
+    if out.timed_out {
+        return poseidon.types.DoctorCheck {
+            name: "t3",
+            status: "warn",
+            detail: "local `t3 --version` timed out",
+            version: "",
+            hint: "verify the local T3 Code CLI responds without blocking",
+        }
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    let combined = if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
+    if !ok {
+        if via_win_cmd {
+            let lower_err = to_ascii_lower(out.stderr)
+            let lower_out = to_ascii_lower(out.stdout)
+            if lower_err.contains("not recognized")
+                || lower_out.contains("not recognized")
+                || !windows_t3_on_path()
+            {
+                return poseidon.types.DoctorCheck {
+                    name: "t3",
+                    status: "missing",
+                    detail: "t3 CLI not found on PATH",
+                    version: "",
+                    hint: "install T3 Code CLI and ensure `t3` is available on PATH",
+                }
+            }
+        }
+        let snippet = poseidon.util.truncate_utf8(combined.trim(), 120)
+        return poseidon.types.DoctorCheck {
+            name: "t3",
+            status: "error",
+            detail: "local `t3 --version` failed: $snippet",
+            version: "",
+            hint: "reinstall or repair the local T3 Code CLI",
+        }
+    }
+    if parse_t3_version(combined) is .Some(ver) {
+        return poseidon.types.DoctorCheck {
+            name: "t3",
+            status: "ok",
+            detail: "t3 CLI $ver available",
+            version: ver,
+            hint: "",
+        }
+    }
+    let snippet = poseidon.util.truncate_utf8(combined.trim(), 120)
+    poseidon.types.DoctorCheck {
+        name: "t3",
+        status: "warn",
+        detail: "local t3 responded with unrecognized version output: $snippet",
+        version: "",
+        hint: "upgrade T3 Code CLI to a compatible semver release",
+    }
+}
+
+/// Verifies that `t3 --version` succeeds on the remote VM and meets compatibility requirements.
+pub fn check_remote_t3_compat(
+    vm_id: str,
+) -> str needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    let res = poseidon.services.ProviderService.exec_vm(
+        vm_id,
+        "PATH=\"$$HOME/.t3/bin:$$HOME/.local/bin:$$HOME/.bun/bin:$$PATH\" t3 --version",
+        "",
+        20,
+    )?
+    if res.timed_out {
+        fail poseidon.types.err_timeout(
+            "t3_version_timeout",
+            "timed out checking remote t3 CLI version on VM '$vm_id'",
+            "retry or check VM health before starting a thread",
+        )
+    }
+    let combined = if !res.stdout.trim().is_empty() { res.stdout } else { res.stderr }
+    if res.exit_code != 0 {
+        let snippet = poseidon.util.truncate_utf8(combined.trim(), 160)
+        fail poseidon.types.err_conflict(
+            "t3_missing_or_incompatible",
+            "remote t3 CLI is missing or exited ${res.exit_code} on VM '$vm_id': $snippet",
+            "install a compatible T3 Code CLI in the VM image or environment profile",
+        )
+    }
+    let .Some(ver) = parse_t3_version(combined) else {
+        let snippet = poseidon.util.truncate_utf8(combined.trim(), 160)
+        fail poseidon.types.err_conflict(
+            "t3_missing_or_incompatible",
+            "remote t3 CLI version on VM '$vm_id' is missing or incompatible: $snippet",
+            "upgrade T3 Code CLI in the VM to a compatible semver release (>= ${MIN_T3_MAJOR}.0.0)",
+        )
+    }
+    ver
+}
+
+/// Ensures a non-root remote `t3 serve` process is listening strictly on loopback
+/// `127.0.0.1:<remote_port>` for `repo_path`. Never publishes ports publicly.
+pub fn ensure_remote_t3_server(
+    vm_id: str,
+    remote_port: u64,
+    repo_path: str,
+) needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    if remote_port == 0 || remote_port > 65535 {
+        fail poseidon.types.err_fail(
+            "invalid_port",
+            "remote T3 port must be between 1 and 65535 (got $remote_port)",
+        )
+    }
+    let q_repo = poseidon.util.sh_quote(repo_path)
+    // POSIX sh probe + loopback-only background startup (strictly 127.0.0.1).
+    let script = "is_ready() {\n"
+    script.push("  if command -v curl >/dev/null 2>&1; then\n")
+    script.push("    curl -sS --max-time 2 -o /dev/null \"http://127.0.0.1:${remote_port}/\" >/dev/null 2>&1 && return 0\n")
+    script.push("  fi\n")
+    script.push("  if command -v nc >/dev/null 2>&1; then\n")
+    script.push("    nc -z 127.0.0.1 ${remote_port} >/dev/null 2>&1 && return 0\n")
+    script.push("  fi\n")
+    script.push("  if command -v ss >/dev/null 2>&1; then\n")
+    script.push("    ss -tln 2>/dev/null | grep -E \"127\\.0\\.0\\.1:${remote_port}([^0-9]|$$)\" >/dev/null 2>&1 && return 0\n")
+    script.push("  fi\n")
+    script.push("  return 1\n")
+    script.push("}\n")
+    script.push("if is_ready; then\n")
+    script.push("  echo \"READY\"\n")
+    script.push("  exit 0\n")
+    script.push("fi\n")
+    script.push("nohup t3 serve --host 127.0.0.1 --port ${remote_port} --no-browser ${q_repo} >/tmp/poseidon-t3.log 2>&1 </dev/null &\n")
+    script.push("i=0\n")
+    script.push("while [ \"$$i\" -lt 12 ]; do\n")
+    script.push("  if is_ready; then\n")
+    script.push("    echo \"STARTED\"\n")
+    script.push("    exit 0\n")
+    script.push("  fi\n")
+    script.push("  sleep 0.5 2>/dev/null || sleep 1\n")
+    script.push("  i=$$((i + 1))\n")
+    script.push("done\n")
+    script.push("echo \"t3 server did not become ready on 127.0.0.1:${remote_port}\" >&2\n")
+    script.push("exit 1\n")
+
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, script, repo_path, 30)?
+    if res.timed_out {
+        fail poseidon.types.err_timeout(
+            "t3_server_start_timeout",
+            "timed out waiting for remote T3 server on 127.0.0.1:${remote_port}",
+            "inspect VM status or retry starting the remote T3 server",
+        )
+    }
+    if res.exit_code != 0 {
+        let err_text = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let detail = poseidon.util.truncate_utf8(err_text.trim(), 180)
+        fail poseidon.types.err_fail(
+            "t3_server_start_failed",
+            "failed to ensure remote T3 server on VM '$vm_id' (127.0.0.1:${remote_port}): $detail",
+        )
+    }
+}
+
+/// Registers `repo_path` as a T3 project inside the remote VM and returns the
+/// project identifier or path.
+pub fn register_remote_project(
+    vm_id: str,
+    repo_path: str,
+    title: str,
+) -> str needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    let q_title = poseidon.util.sh_quote(title)
+    let q_repo = poseidon.util.sh_quote(repo_path)
+    let cmd = "t3 project add --title $q_title $q_repo"
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, repo_path, 30)?
+    if res.timed_out {
+        fail poseidon.types.err_timeout(
+            "t3_project_timeout",
+            "timed out registering remote T3 project '$title' on VM '$vm_id'",
+            "retry registering the remote project",
+        )
+    }
+    if res.exit_code != 0 {
+        if res.exit_code == poseidon.types.EXIT_INTERVENTION || detect_needs_auth_text(res.stdout, res.stderr) {
+            fail poseidon.types.err_intervention(
+                "t3_needs_auth",
+                "remote T3 requires authentication before adding project '$title'",
+                "connect",
+            )
+        }
+        let lower_err = to_ascii_lower(res.stderr)
+        let lower_out = to_ascii_lower(res.stdout)
+        if lower_err.contains("already exists")
+            || lower_err.contains("already registered")
+            || lower_out.contains("already exists")
+            || lower_out.contains("already registered")
+        {
+            return repo_path.clone()
+        }
+        let raw_err = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let detail = poseidon.util.truncate_utf8(raw_err.trim(), 180)
+        fail poseidon.types.err_fail(
+            "t3_project_add_failed",
+            "failed to register remote T3 project '$title' on VM '$vm_id': $detail",
+        )
+    }
+    extract_project_id(res.stdout, repo_path)
+}
+
+/// Starts a remote T3 worktree thread by piping `prompt` through a single-quoted
+/// stdin heredoc. Returns `RemoteThreadState { status: "needs_auth", needs_auth: true, .. }`
+/// cleanly when the remote agent requires human authentication instead of failing.
+pub fn start_remote_thread(
+    vm_id: str,
+    repo_path: str,
+    base_commit: str,
+    branch: str,
+    title: str,
+    prompt: str,
+) -> poseidon.types.RemoteThreadState needs { poseidon.services.ProviderService, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let q_repo = poseidon.util.sh_quote(repo_path)
+    let q_commit = poseidon.util.sh_quote(base_commit)
+    let q_branch = poseidon.util.sh_quote(branch)
+    let q_title = poseidon.util.sh_quote(title)
+    let base_cmd = "t3 thread start $q_repo - --worktree $q_commit --branch $q_branch --title $q_title --json"
+    let cmd = build_heredoc_command(base_cmd, prompt)
+
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, repo_path, 60)?
+    let now = poseidon.util.now_rfc3339()
+
+    if res.timed_out {
+        fail poseidon.types.err_timeout(
+            "t3_thread_start_timeout",
+            "timed out starting remote T3 thread '$title' on VM '$vm_id'",
+            "run `poseidon status` to inspect whether the thread was created before retrying",
+        )
+    }
+
+    if res.exit_code == poseidon.types.EXIT_INTERVENTION || detect_needs_auth_text(res.stdout, res.stderr) {
+        let parsed = parse_t3_thread_json(res.stdout, "", now)
+        let msg = if !parsed.last_message.is_empty() {
+            parsed.last_message
+        } else {
+            "remote T3 agent requires authentication before starting the thread"
+        }
+        return poseidon.types.RemoteThreadState {
+            thread_id: parsed.thread_id,
+            status: "needs_auth",
+            needs_auth: true,
+            waiting_for_input: false,
+            last_message: msg,
+            observed_at: now,
+            t3_version: parsed.t3_version,
+            worktree_path: parsed.worktree_path,
+        }
+    }
+
+    if res.exit_code != 0 {
+        let parsed = parse_t3_thread_json(res.stdout, "", now)
+        if parsed.needs_auth || parsed.status == "needs_auth" {
+            return poseidon.types.RemoteThreadState {
+                thread_id: parsed.thread_id,
+                status: "needs_auth",
+                needs_auth: true,
+                waiting_for_input: false,
+                last_message: parsed.last_message,
+                observed_at: now,
+                t3_version: parsed.t3_version,
+                worktree_path: parsed.worktree_path,
+            }
+        }
+        let err_raw = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let detail = poseidon.util.truncate_utf8(err_raw.trim(), 180)
+        fail poseidon.types.err_fail(
+            "t3_thread_start_failed",
+            "remote `t3 thread start` failed (exit ${res.exit_code}) on VM '$vm_id': $detail",
+        )
+    }
+
+    let parsed = parse_t3_thread_json(res.stdout, "", now)
+    if parsed.status == "unknown" && !parsed.thread_id.is_empty() && !parsed.needs_auth {
+        return poseidon.types.RemoteThreadState {
+            thread_id: parsed.thread_id,
+            status: "running",
+            needs_auth: false,
+            waiting_for_input: parsed.waiting_for_input,
+            last_message: parsed.last_message,
+            observed_at: parsed.observed_at,
+            t3_version: parsed.t3_version,
+            worktree_path: parsed.worktree_path,
+        }
+    }
+    parsed
+}
+
+/// Inspects an existing remote T3 thread via `t3 thread show <thread_id> --messages 3 --json`.
+pub fn inspect_remote_thread(
+    vm_id: str,
+    thread_id: str,
+) -> poseidon.types.RemoteThreadState needs { poseidon.services.ProviderService, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let q_tid = poseidon.util.sh_quote(thread_id)
+    let cmd = "t3 thread show $q_tid --messages 3 --json"
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, "", 30)?
+    let now = poseidon.util.now_rfc3339()
+
+    if res.timed_out {
+        fail poseidon.types.err_timeout(
+            "t3_inspect_timeout",
+            "timed out inspecting remote T3 thread '$thread_id' on VM '$vm_id'",
+            "retry `poseidon status`",
+        )
+    }
+
+    if res.exit_code == poseidon.types.EXIT_INTERVENTION || detect_needs_auth_text(res.stdout, res.stderr) {
+        let parsed = parse_t3_thread_json(res.stdout, thread_id, now)
+        let msg = if !parsed.last_message.is_empty() {
+            parsed.last_message
+        } else {
+            "remote T3 requires authentication"
+        }
+        return poseidon.types.RemoteThreadState {
+            thread_id: if parsed.thread_id.is_empty() { thread_id.clone() } else { parsed.thread_id },
+            status: "needs_auth",
+            needs_auth: true,
+            waiting_for_input: false,
+            last_message: msg,
+            observed_at: now,
+            t3_version: parsed.t3_version,
+            worktree_path: parsed.worktree_path,
+        }
+    }
+
+    if res.exit_code != 0 {
+        let err_raw = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let detail = poseidon.util.truncate_utf8(err_raw.trim(), 180)
+        fail poseidon.types.err_fail(
+            "t3_inspect_failed",
+            "failed to inspect remote T3 thread '$thread_id' (exit ${res.exit_code}): $detail",
+        )
+    }
+
+    parse_t3_thread_json(res.stdout, thread_id, now)
+}
+
+/// Sends a follow-up message to an existing remote T3 thread via stdin heredoc.
+/// Guarantees that transport drops or timeouts return `status: "delivery_unknown"`
+/// so orchestrators inspect the thread before resending.
+pub fn send_remote_message(
+    vm_id: str,
+    thread_id: str,
+    prompt: str,
+) -> poseidon.types.RemoteThreadState needs { poseidon.services.ProviderService, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let q_tid = poseidon.util.sh_quote(thread_id)
+    let base_cmd = "t3 thread send $q_tid - --json"
+    let cmd = build_heredoc_command(base_cmd, prompt)
+
+    let now = poseidon.util.now_rfc3339()
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, "", 60) catch {
+        poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+            if is_transport_or_timeout_error(code, message, exit_code, retryable) {
+                return poseidon.types.RemoteThreadState {
+                    thread_id: thread_id.clone(),
+                    status: "delivery_unknown",
+                    needs_auth: false,
+                    waiting_for_input: false,
+                    last_message: "transport drop while sending message ($code): inspect thread before resending",
+                    observed_at: now,
+                    t3_version: "",
+                }
+            }
+            fail poseidon.types.PoseidonError {
+                code: code,
+                message: message,
+                exit_code: exit_code,
+                retryable: retryable,
+                next_action: next_action,
+            }
+        }
+    }
+
+    let observed = poseidon.util.now_rfc3339()
+    if res.timed_out {
+        return poseidon.types.RemoteThreadState {
+            thread_id: thread_id.clone(),
+            status: "delivery_unknown",
+            needs_auth: false,
+            waiting_for_input: false,
+            last_message: "timed out sending message to thread '$thread_id': inspect thread before resending",
+            observed_at: observed,
+            t3_version: "",
+        }
+    }
+
+    if res.exit_code == poseidon.types.EXIT_INTERVENTION || detect_needs_auth_text(res.stdout, res.stderr) {
+        let parsed = parse_t3_thread_json(res.stdout, thread_id, observed)
+        let msg = if !parsed.last_message.is_empty() {
+            parsed.last_message
+        } else {
+            "remote T3 requires authentication before accepting messages"
+        }
+        return poseidon.types.RemoteThreadState {
+            thread_id: if parsed.thread_id.is_empty() { thread_id.clone() } else { parsed.thread_id },
+            status: "needs_auth",
+            needs_auth: true,
+            waiting_for_input: false,
+            last_message: msg,
+            observed_at: observed,
+            t3_version: parsed.t3_version,
+            worktree_path: parsed.worktree_path,
+        }
+    }
+
+    if res.exit_code != 0 {
+        if res.exit_code == 255 || is_transport_text(res.stderr) {
+            return poseidon.types.RemoteThreadState {
+                thread_id: thread_id.clone(),
+                status: "delivery_unknown",
+                needs_auth: false,
+                waiting_for_input: false,
+                last_message: "connection interrupted while sending message: inspect thread before resending",
+                observed_at: observed,
+                t3_version: "",
+            }
+        }
+        let err_raw = if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }
+        let detail = poseidon.util.truncate_utf8(err_raw.trim(), 180)
+        fail poseidon.types.err_fail(
+            "t3_send_failed",
+            "failed to send message to remote T3 thread '$thread_id' (exit ${res.exit_code}): $detail",
+        )
+    }
+
+    let parsed = parse_t3_thread_json(res.stdout, thread_id, observed)
+    if parsed.status == "unknown" && !parsed.needs_auth {
+        return poseidon.types.RemoteThreadState {
+            thread_id: if parsed.thread_id.is_empty() { thread_id.clone() } else { parsed.thread_id },
+            status: "running",
+            needs_auth: false,
+            waiting_for_input: parsed.waiting_for_input,
+            last_message: parsed.last_message,
+            observed_at: parsed.observed_at,
+            t3_version: parsed.t3_version,
+            worktree_path: parsed.worktree_path,
+        }
+    }
+    parsed
+}
+
+/// Produces safe human guidance for interactive pairing over a private loopback
+/// tunnel without ever placing bearer or pairing tokens in logs or JSON payloads.
+pub fn mint_pairing_hint(vm_id: str, local_port: u64) -> str {
+    let port = if local_port == 0 { poseidon.types.DEFAULT_PORT_START } else { local_port }
+    "Open a private tunnel with `poseidon connect <session>` (forwarding 127.0.0.1:${port} to VM ${vm_id} loopback), then run `t3 pair` interactively in your terminal or connect T3 Code to http://127.0.0.1:${port}. Pairing and bearer tokens remain strictly interactive and are never written to Poseidon logs or JSON."
+}
+
+/// Parses JSON output from `t3 thread start|show|send --json` into a normalized
+/// `RemoteThreadState`, safely handling nested envelopes, trailing logs, and missing fields.
+pub fn parse_t3_thread_json(
+    json_text: str,
+    fallback_thread_id: str,
+    observed_at: str,
+) -> poseidon.types.RemoteThreadState {
+    let .Some(root) = parse_json_object_tolerant(json_text) else {
+        let auth_needed = detect_needs_auth_text(json_text, "")
+        let status = if auth_needed { "needs_auth" } else { "unknown" }
+        return poseidon.types.RemoteThreadState {
+            thread_id: fallback_thread_id.clone(),
+            status: status,
+            needs_auth: auth_needed,
+            waiting_for_input: false,
+            last_message: poseidon.util.truncate_utf8(json_text.trim(), 240),
+            observed_at: observed_at.clone(),
+            t3_version: "",
+        }
+    }
+
+    let tid = extract_first_str(root, ["threadId", "thread_id", "id"]) ?? fallback_thread_id.clone()
+    let raw_status = extract_first_str(root, ["status", "state", "phase", "turnStatus", "turn_status"]) ?? ""
+    let flag_needs_auth = extract_first_bool(root, ["needsAuth", "needs_auth", "requiresAuth", "requires_auth"]) ?? false
+    let flag_waiting = extract_first_bool(
+        root,
+        ["waitingForInput", "waiting_for_input", "needsInput", "needs_input", "awaitingApproval", "awaiting_approval"],
+    ) ?? false
+    let last_msg = extract_last_message(root)
+    let version = extract_first_str(root, ["t3Version", "t3_version", "version"]) ?? ""
+    let worktree_path = extract_worktree_path(root)
+    let obs = if !observed_at.is_empty() {
+        observed_at.clone()
+    } else {
+        extract_first_str(root, ["observedAt", "observed_at", "updatedAt", "updated_at", "timestamp"]) ?? ""
+    }
+
+    let (norm_status, status_auth, status_waiting) = normalize_thread_status(raw_status)
+    let err_field = extract_first_str(root, ["error", "errorCode", "error_code"]) ?? ""
+    let needs_auth = flag_needs_auth || status_auth || detect_needs_auth_text(err_field, last_msg)
+    let waiting = flag_waiting || status_waiting
+
+    let final_status = if needs_auth {
+        "needs_auth"
+    } else if waiting && (norm_status == "unknown" || norm_status == "running") {
+        "waiting_input"
+    } else {
+        norm_status
+    }
+
+    poseidon.types.RemoteThreadState {
+        thread_id: tid,
+        status: final_status,
+        needs_auth: needs_auth,
+        waiting_for_input: if needs_auth { false } else { waiting },
+        last_message: poseidon.util.truncate_utf8(last_msg.trim(), 240),
+        observed_at: obs,
+        t3_version: version,
+        worktree_path: worktree_path,
+    }
+}
+
+/// Detects authentication or login requirement signals in command stdout/stderr
+/// while avoiding false positives on JSON booleans like `"needsAuth": false`.
+pub fn detect_needs_auth_text(stdout: str, stderr: str) -> bool {
+    has_auth_signal(to_ascii_lower(stdout)) || has_auth_signal(to_ascii_lower(stderr))
+}
+
+priv fn has_auth_signal(lower: str) -> bool {
+    if lower.is_empty() {
+        return false
+    }
+    if lower.contains("not authenticated")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication required")
+        || lower.contains("auth required")
+        || lower.contains("sign in")
+        || lower.contains("login required")
+        || lower.contains("not logged in")
+        || lower.contains("please log in")
+        || lower.contains("please login")
+        || lower.contains("must log in")
+        || lower.contains("unauthorized")
+        || lower.contains("pairing required")
+        || lower.contains("t3 login")
+        || lower.contains("\"needsauth\":true")
+        || lower.contains("\"needsauth\": true")
+        || lower.contains("\"needs_auth\":true")
+        || lower.contains("\"needs_auth\": true")
+        || lower.contains("\"status\":\"needs_auth\"")
+        || lower.contains("\"status\": \"needs_auth\"")
+    {
+        return true
+    }
+    if lower.contains("needs_auth")
+        && !lower.contains("\"needs_auth\":false")
+        && !lower.contains("\"needs_auth\": false")
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_transport_or_timeout_error(code: str, message: str, exit_code: u8, retryable: bool) -> bool {
+    if exit_code == poseidon.types.EXIT_TIMEOUT || retryable {
+        return true
+    }
+    let lc = to_ascii_lower(code)
+    if lc.contains("timeout")
+        || lc.contains("timed_out")
+        || lc.contains("exec_io")
+        || lc.contains("transport")
+        || lc.contains("network")
+        || lc.contains("connection")
+        || lc.contains("disconnect")
+        || lc.contains("broken_pipe")
+        || lc.contains("io_error")
+    {
+        return true
+    }
+    is_transport_text(message)
+}
+
+priv fn is_transport_text(text: str) -> bool {
+    let lm = to_ascii_lower(text)
+    lm.contains("timed out")
+        || lm.contains("timeout")
+        || lm.contains("connection reset")
+        || lm.contains("connection closed")
+        || lm.contains("broken pipe")
+        || lm.contains("transport")
+        || lm.contains("unexpected eof")
+        || lm.contains("network is unreachable")
+        || lm.contains("ssh_exchange_identification")
+}
+
+priv fn build_heredoc_command(base_cmd: str, stdin_body: str) -> str {
+    let delim = choose_heredoc_delimiter(stdin_body)
+    let out = std.bytes.Bytes.with_capacity(base_cmd.len() + stdin_body.len() + delim.len() * 2 + 16)
+    out.push_str(base_cmd)
+    out.push_str(" <<'")
+    out.push_str(delim)
+    out.push_str("'\n")
+    out.push_str(stdin_body)
+    if !stdin_body.is_empty() && !stdin_body.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    out.push_str(delim)
+    out.to_str() ?? ""
+}
+
+priv fn choose_heredoc_delimiter(body: str) -> str {
+    let base = "POSEIDON_PROMPT_EOF"
+    if !body.contains(base) {
+        return base
+    }
+    let fp = poseidon.util.fingerprint(body)
+    let seed = "${base}_${fp}"
+    loop (cand: str = seed) {
+        if !body.contains(cand) {
+            break cand
+        }
+        let next = cand.clone()
+        next.push("X")
+        continue(next)
+    }
+}
+
+priv fn extract_project_id(stdout: str, fallback_path: str) -> str {
+    if parse_json_object_tolerant(stdout) is .Some(val) {
+        if extract_first_str(val, ["projectId", "project_id", "id", "path"]) is .Some(pid) {
+            return pid
+        }
+    }
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.contains(" ") && !t.contains("\t") {
+            return t
+        }
+    }
+    fallback_path.clone()
+}
+
+priv fn parse_json_object_tolerant(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let direct: Option<std.json.Value> = try {
+        let v = std.json.Value.parse(trimmed)?
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if direct is .Some(v) {
+        return .Some(v)
+    }
+    let first_brace = find_first_byte(trimmed, '{')
+    let last_brace = find_last_byte(trimmed, '}')
+    if first_brace is .Some(a) && last_brace is .Some(b) {
+        if b > a {
+            let sub_view: view str = trimmed[a..b + 1]
+            let sub = sub_view.to_owned()
+            return try {
+                let v = std.json.Value.parse(sub)?
+                .Some(v)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_first_str(root: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if root.get_view(k) is .Some(child) {
+            if child.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    let wrappers: Vec<str> = ["thread", "data"]
+    for w in wrappers {
+        if root.get_view(w) is .Some(sub) {
+            if sub.is_object() {
+                for k in keys {
+                    if sub.get_view(k) is .Some(child) {
+                        if child.as_str() is .Some(s) {
+                            let t = s.trim()
+                            if !t.is_empty() {
+                                return .Some(t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_first_bool(root: std.json.Value, keys: Vec<str>) -> Option<bool> {
+    for k in keys {
+        if root.get_view(k) is .Some(child) {
+            if child.as_bool() is .Some(b) {
+                return .Some(b)
+            }
+        }
+    }
+    let wrappers: Vec<str> = ["thread", "data"]
+    for w in wrappers {
+        if root.get_view(w) is .Some(sub) {
+            if sub.is_object() {
+                for k in keys {
+                    if sub.get_view(k) is .Some(child) {
+                        if child.as_bool() is .Some(b) {
+                            return .Some(b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_worktree_path(root: std.json.Value) -> str {
+    if extract_first_str(root, ["worktreePath", "worktree_path", "worktree"]) is .Some(p) {
+        return p
+    }
+    if extract_nested_worktree_obj(root) is .Some(p) {
+        return p
+    }
+    let wrappers: Vec<str> = ["thread", "data"]
+    for w in wrappers {
+        if root.get_view(w) is .Some(sub) {
+            if sub.is_object() {
+                if extract_nested_worktree_obj(sub) is .Some(p) {
+                    return p
+                }
+            }
+        }
+    }
+    extract_first_str(root, ["cwd"]) ?? ""
+}
+
+priv fn extract_nested_worktree_obj(obj: std.json.Value) -> Option<str> {
+    if obj.get_view("worktree") is .Some(wt) {
+        if wt.is_object() {
+            let path_keys: Vec<str> = ["path", "worktreePath", "worktree_path", "dir", "cwd"]
+            for k in path_keys {
+                if wt.get_view(k) is .Some(field) {
+                    if field.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() {
+                            return .Some(t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_last_message(root: std.json.Value) -> str {
+    let direct_keys: Vec<str> = ["lastMessage", "last_message", "summary", "lastSummary", "last_summary", "message", "error"]
+    if extract_first_str(root, direct_keys) is .Some(s) {
+        return s
+    }
+    if extract_nested_msg_obj(root, "lastMessage") is .Some(s) {
+        return s
+    }
+    if extract_nested_msg_obj(root, "last_message") is .Some(s) {
+        return s
+    }
+    if extract_last_from_messages_array(root) is .Some(s) {
+        return s
+    }
+    let wrappers: Vec<str> = ["thread", "data"]
+    for w in wrappers {
+        if root.get_view(w) is .Some(sub) {
+            if sub.is_object() {
+                if extract_nested_msg_obj(sub, "lastMessage") is .Some(s) {
+                    return s
+                }
+                if extract_nested_msg_obj(sub, "last_message") is .Some(s) {
+                    return s
+                }
+                if extract_last_from_messages_array(sub) is .Some(s) {
+                    return s
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_nested_msg_obj(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(child) {
+        if child.is_object() {
+            return extract_text_from_message_value(child)
+        }
+    }
+    .None
+}
+
+priv fn extract_last_from_messages_array(obj: std.json.Value) -> Option<str> {
+    if obj.get_view("messages") is .Some(arr) {
+        if arr.is_array() && arr.len() > 0 {
+            let last_idx = arr.len() - 1
+            if arr.at_view(last_idx) is .Some(item) {
+                return extract_text_from_message_value(item)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_text_from_message_value(item: std.json.Value) -> Option<str> {
+    if item.as_str() is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if item.is_object() {
+        let msg_keys: Vec<str> = ["text", "content", "body", "summary", "message"]
+        for k in msg_keys {
+            if item.get_view(k) is .Some(field) {
+                if field.as_str() is .Some(s) {
+                    let t = s.trim()
+                    if !t.is_empty() {
+                        return .Some(t)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn normalize_thread_status(raw: str) -> (str, bool, bool) {
+    let s = to_ascii_lower(raw.trim())
+    match s {
+        "needs_auth" | "needsauth" | "auth_required" | "login_required" | "unauthenticated" => ("needs_auth", true, false),
+        "waiting_input" | "waiting_for_input" | "waiting" | "needs_input" | "awaiting_input" | "awaiting_approval" | "approval_required" | "question" => ("waiting_input", false, true),
+        "completed" | "complete" | "done" | "finished" | "idle" | "succeeded" | "success" => ("completed", false, false),
+        "running" | "in_progress" | "inprogress" | "active" | "working" | "started" | "streaming" | "pending" | "queued" => ("running", false, false),
+        "failed" | "error" | "errored" | "crashed" | "cancelled" | "canceled" | "aborted" => ("failed", false, false),
+        "delivery_unknown" => ("delivery_unknown", false, false),
+        "" => ("unknown", false, false),
+        _ => (s, false, false),
+    }
+}
+
+priv fn extract_semver_token(tok: str) -> Option<str> {
+    let stripped = strip_surrounding_punct(tok)
+    if stripped.is_empty() {
+        return .None
+    }
+    let cand = if (stripped.byte(0) == 'v' || stripped.byte(0) == 'V') && stripped.len() >= 2 && is_ascii_digit(stripped.byte(1)) {
+        let sub: view str = stripped[1..stripped.len()]
+        sub.to_owned()
+    } else {
+        stripped
+    }
+    if !is_valid_semver(cand) {
+        return .None
+    }
+    .Some(cand)
+}
+
+priv fn is_valid_semver(s: str) -> bool {
+    let len = s.len()
+    if len < 5 {
+        return false
+    }
+    let i0: u64 = 0
+    let i1 = scan_digits(s, i0)
+    if i1 == i0 || i1 >= len || s.byte(i1) != '.' {
+        return false
+    }
+    let major_view: view str = s[i0..i1]
+    let major_ok = try {
+        let m = std.num.parse_u64(major_view.to_owned())?
+        m >= MIN_T3_MAJOR
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false
+    }
+    if !major_ok {
+        return false
+    }
+    let i2_start = i1 + 1
+    let i2 = scan_digits(s, i2_start)
+    if i2 == i2_start || i2 >= len || s.byte(i2) != '.' {
+        return false
+    }
+    let minor_view: view str = s[i2_start..i2]
+    let minor_ok = try {
+        let _m = std.num.parse_u64(minor_view.to_owned())?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false
+    }
+    if !minor_ok {
+        return false
+    }
+    let i3_start = i2 + 1
+    let i3 = scan_digits(s, i3_start)
+    if i3 == i3_start {
+        return false
+    }
+    let patch_view: view str = s[i3_start..i3]
+    let patch_ok = try {
+        let _p = std.num.parse_u64(patch_view.to_owned())?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false
+    }
+    if !patch_ok {
+        return false
+    }
+    if i3 == len {
+        return true
+    }
+    let sep = s.byte(i3)
+    if sep != '-' && sep != '+' {
+        return false
+    }
+    if i3 + 1 >= len {
+        return false
+    }
+    for k in (i3 + 1)..len {
+        let b = s.byte(k)
+        let ok = is_ascii_digit(b)
+            || (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '.' || b == '-' || b == '+'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_surrounding_punct(tok: str) -> str {
+    let start = loop (s: u64 = 0) {
+        if s >= tok.len() { break s }
+        let b = tok.byte(s)
+        if b == '(' || b == '[' || b == '"' || b == '\'' {
+            continue(s + 1)
+        }
+        break s
+    }
+    let end = loop (e: u64 = tok.len()) {
+        if e <= start { break start }
+        let b = tok.byte(e - 1)
+        if b == ',' || b == ';' || b == ')' || b == ']' || b == ':' || b == '"' || b == '\'' {
+            continue(e - 1)
+        }
+        break e
+    }
+    if start >= end {
+        return ""
+    }
+    let sub: view str = tok[start..end]
+    sub.to_owned()
+}
+
+priv fn scan_digits(s: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= s.len() || !is_ascii_digit(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn skip_ascii_ws(s: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= s.len() || !is_ascii_ws(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_non_ws(s: str, from: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= s.len() || is_ascii_ws(s.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn find_first_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    loop (i: u64 = s.len()) {
+        if i == 0 {
+            break .None
+        }
+        if s.byte(i - 1) == needle {
+            break .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

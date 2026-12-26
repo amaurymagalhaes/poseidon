@@ -1,0 +1,8 @@
+target/
+.blood/
+*.exe
+*.pdb
+*.ilk
+*.obj
+.poseidon/
+poseidon-olympus.html

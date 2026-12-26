@@ -1,0 +1,867 @@
+/// Auto-Destroy-on-Merge detection engine and deterministic mock Git layer for Poseidon.
+namespace poseidon.merge
+
+priv const GIT_TIMEOUT_NS: u64 = 60_000_000_000
+priv const GH_TIMEOUT_NS: u64 = 30_000_000_000
+
+priv fn strip_trailing_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        let sub: view str = line[0..line.len() - 1]
+        return sub.to_owned()
+    }
+    line.clone()
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code { code } => .Some(code),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+    }
+}
+
+priv fn run_proc(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ns: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let cmd = std.sys.command(program)
+    if program == "git" {
+        if !cwd.is_empty() {
+            std.sys.arg(mut cmd, "-C")
+            std.sys.arg(mut cmd, cwd)
+        }
+        if std.os.target() is .Windows {
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "core.longpaths=true")
+        }
+    } else if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            let reason = io_kind_label(kind)
+            if kind is .TimedOut {
+                fail poseidon.types.err_timeout(
+                    "process_timeout",
+                    "command '$program' timed out ($reason): $path",
+                    "retry",
+                )
+            }
+            fail poseidon.types.err_fail(
+                "process_spawn_failed",
+                "failed to execute '$program' ($reason): $path",
+            )
+        }
+    }
+    if out.timed_out {
+        fail poseidon.types.err_timeout(
+            "process_timeout",
+            "command '$program' timed out",
+            "retry",
+        )
+    }
+    out
+}
+
+priv fn validate_branch_arg(name: str, field_label: str) -> str fails { poseidon.types.PoseidonError } {
+    let trimmed = name.trim()
+    if trimmed.starts_with("-") {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "$field_label cannot start with '-': '$trimmed'",
+        )
+    }
+    if trimmed.contains(" ") || trimmed.contains("\t") || trimmed.contains("\n") || trimmed.contains("\r") {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "$field_label contains invalid whitespace: '$trimmed'",
+        )
+    }
+    trimmed
+}
+
+priv fn strip_branch_prefix(name: str) -> str {
+    if name.starts_with("refs/remotes/origin/") {
+        let tail: view str = name[20..name.len()]
+        return tail.to_owned()
+    }
+    if name.starts_with("refs/heads/") {
+        let tail: view str = name[11..name.len()]
+        return tail.to_owned()
+    }
+    if name.starts_with("origin/") {
+        let tail: view str = name[7..name.len()]
+        return tail.to_owned()
+    }
+    name.clone()
+}
+
+priv fn git_resolve_commit(repo_root: str, rev: str) -> Option<str> needs { std.sys.Process } {
+    let trimmed = rev.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") {
+        return .None
+    }
+    let out = try {
+        run_proc(
+            "git",
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", "${trimmed}^{commit}"],
+            repo_root,
+            GIT_TIMEOUT_NS,
+        )?
+    } catch {
+        poseidon.types.PoseidonError { .. } => return .None
+    }
+    if exit_code_of(out.status) is .Some(0) {
+        let sha = out.stdout.trim()
+        if !sha.is_empty() {
+            return .Some(sha)
+        }
+    }
+    .None
+}
+
+priv fn git_commit_exists(repo_root: str, rev: str) -> bool needs { std.sys.Process } {
+    git_resolve_commit(repo_root, rev) is .Some(_)
+}
+
+/// Returns true iff `base_commit` is non-empty and `branch` resolves to the exact
+/// same commit SHA as `base_commit` (0 commits added on the branch).
+pub fn is_zero_commit_branch(
+    repo_root: str,
+    branch: str,
+    base_commit: str,
+) -> bool needs { std.sys.Process } {
+    let base_trim = base_commit.trim()
+    if base_trim.is_empty() || base_trim.starts_with("-") {
+        return false
+    }
+    let .Some(branch_sha) = git_resolve_commit(repo_root, branch) else {
+        return false
+    }
+    if branch_sha == base_trim {
+        return true
+    }
+    if git_resolve_commit(repo_root, base_trim) is .Some(base_sha) {
+        return branch_sha == base_sha
+    }
+    false
+}
+
+priv fn git_is_ancestor(repo_root: str, ancestor: str, descendant: str) -> bool needs { std.sys.Process } {
+    if ancestor.starts_with("-") || descendant.starts_with("-") {
+        return false
+    }
+    let out = try {
+        run_proc(
+            "git",
+            ["merge-base", "--is-ancestor", "--end-of-options", ancestor.clone(), descendant.clone()],
+            repo_root,
+            GIT_TIMEOUT_NS,
+        )?
+    } catch {
+        poseidon.types.PoseidonError { .. } => return false
+    }
+    match exit_code_of(out.status) {
+        .Some(c) => c == 0,
+        .None => false,
+    }
+}
+
+priv fn git_commit_iso_time(repo_root: str, rev: str, fallback: str) -> str needs { std.sys.Process } {
+    if rev.starts_with("-") {
+        return fallback.clone()
+    }
+    let out = try {
+        run_proc(
+            "git",
+            ["show", "-s", "--format=%cI", "--end-of-options", rev.clone(), "--"],
+            repo_root,
+            GIT_TIMEOUT_NS,
+        )?
+    } catch {
+        poseidon.types.PoseidonError { .. } => return fallback.clone()
+    }
+    if exit_code_of(out.status) is .Some(0) {
+        let ts = out.stdout.trim()
+        if !ts.is_empty() {
+            return ts
+        }
+    }
+    fallback.clone()
+}
+
+priv fn list_refs_with_prefix(repo_root: str, prefix: str) -> Vec<str> needs { std.sys.Process } {
+    let found: Vec<str> = []
+    if prefix.starts_with("-") {
+        return found
+    }
+    let out = try {
+        run_proc(
+            "git",
+            ["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "--", prefix.clone()],
+            repo_root,
+            GIT_TIMEOUT_NS,
+        )?
+    } catch {
+        poseidon.types.PoseidonError { .. } => return found
+    }
+    if exit_code_of(out.status) is .Some(0) {
+        let lines = out.stdout.lines()
+        for i in 0..lines.len() {
+            let line = strip_trailing_cr(lines[i]).trim()
+            if !line.is_empty() {
+                found.push(line)
+            }
+        }
+    }
+    found
+}
+
+priv fn push_unique(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn to_origin_ref(name: str) -> str {
+    if name.starts_with("origin/") || name.starts_with("refs/remotes/") {
+        return name.clone()
+    }
+    if name.starts_with("refs/heads/") {
+        let tail: view str = name[11..name.len()]
+        return "origin/${tail}"
+    }
+    "origin/$name"
+}
+
+/// Parses JSON output from `gh pr list --head <branch> --state merged --json number,mergedAt,mergeCommit --limit 1`.
+pub fn parse_gh_pr_merged_json(
+    json_text: str,
+    branch: str,
+    target_branch: str,
+) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("gh_json_parse_failed", "empty JSON output from gh pr list")
+    }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => {
+            fail poseidon.types.err_fail("gh_json_parse_failed", "invalid JSON output from gh pr list")
+        }
+    }
+    if !val.is_array() {
+        fail poseidon.types.err_fail("gh_json_parse_failed", "expected JSON array from gh pr list")
+    }
+    if val.len() == 0 {
+        return poseidon.types.MergeCheckResult {
+            session_id: "",
+            branch: branch.clone(),
+            target_branch: target_branch.clone(),
+            merged: false,
+            source: "none",
+            pr_number: .None,
+            merged_at: "",
+            detail: "no merged pull request found for branch '$branch'",
+        }
+    }
+    let .Some(first) = val.at_view(0) else {
+        fail poseidon.types.err_fail("gh_json_parse_failed", "failed to read first element from gh pr list")
+    }
+    if !first.is_object() {
+        fail poseidon.types.err_fail("gh_json_parse_failed", "expected PR object in gh pr list output")
+    }
+
+    let pr_number: Option<u64> = if first.get_view("number") is .Some(num_val) {
+        num_val.as_u64()
+    } else {
+        .None
+    }
+    let merged_at: str = if first.get_view("mergedAt") is .Some(ts_val) {
+        ts_val.as_str() ?? ""
+    } else {
+        ""
+    }
+    let merge_oid: str = if first.get_view("mergeCommit") is .Some(mc_val) {
+        if mc_val.get_view("oid") is .Some(oid_val) {
+            oid_val.as_str() ?? ""
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
+    if pr_number.is_none() && merged_at.is_empty() && merge_oid.is_empty() {
+        fail poseidon.types.err_fail(
+            "gh_json_parse_failed",
+            "merged PR object is missing number, mergedAt, and mergeCommit fields",
+        )
+    }
+
+    let detail: str = match pr_number {
+        .Some(n) => {
+            if !merge_oid.is_empty() {
+                "merged via GitHub PR #$n (commit $merge_oid)"
+            } else {
+                "merged via GitHub PR #$n"
+            }
+        },
+        .None => {
+            if !merge_oid.is_empty() {
+                "merged via GitHub PR (commit $merge_oid)"
+            } else {
+                "merged via GitHub PR"
+            }
+        },
+    }
+
+    poseidon.types.MergeCheckResult {
+        session_id: "",
+        branch: branch.clone(),
+        target_branch: target_branch.clone(),
+        merged: true,
+        source: "github_pr",
+        pr_number,
+        merged_at,
+        detail,
+    }
+}
+
+/// Filters out stale historical GitHub PR merges whose `mergedAt` timestamp
+/// predates `session_created_at`, preventing reused branch names from falsely
+/// triggering auto-destroy on a newly created session.
+pub fn filter_merged_pr_by_session_age(
+    res: poseidon.types.MergeCheckResult,
+    session_created_at: str,
+) -> poseidon.types.MergeCheckResult {
+    if !res.merged || res.source != "github_pr" {
+        return res.clone()
+    }
+    let merged_raw = res.merged_at.trim()
+    let created_raw = session_created_at.trim()
+    if merged_raw.is_empty() || created_raw.is_empty() {
+        return res.clone()
+    }
+    let merged_ts = std.time.parse_rfc3339(merged_raw) catch {
+        std.Malformed { .. } => return res.clone()
+    }
+    let created_ts = std.time.parse_rfc3339(created_raw) catch {
+        std.Malformed { .. } => return res.clone()
+    }
+    let delta = std.time.between(merged_ts, created_ts)
+    if delta.ns > 0 {
+        let pr_desc = match res.pr_number {
+            .Some(n) => "GitHub PR #$n",
+            .None => "GitHub PR",
+        }
+        return poseidon.types.MergeCheckResult {
+            merged: false,
+            source: "none",
+            pr_number: .None,
+            merged_at: "",
+            detail: "ignoring historical merged $pr_desc (mergedAt $merged_raw predates session createdAt $created_raw)",
+            ..res.clone()
+        }
+    }
+    res.clone()
+}
+
+/// Checks whether `branch` has been merged into `target_branch` using priority order:
+/// 1. Local Git ancestry (`git merge-base --is-ancestor`, including exported `refs/poseidon/*` refs)
+/// 2. Remote tracking branch ancestry (`origin/<branch>` into `origin/<target_branch>`)
+/// 3. Optional GitHub PR status via `gh pr list --head <branch> --base <target> --state merged` when `check_pr == true`.
+/// When `base_commit` is non-empty, branches resolving to `base_commit` (0 commits added)
+/// are skipped to prevent false-positive merges.
+pub fn check_branch_merged_with_base(
+    repo_root: str,
+    branch: str,
+    target_branch: str,
+    base_commit: str,
+    check_pr: bool,
+) -> poseidon.types.MergeCheckResult needs { std.sys.Process, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let root = repo_root.trim()
+    let br_raw = branch.trim()
+    let tgt_raw = target_branch.trim()
+    if root.is_empty() || br_raw.is_empty() || tgt_raw.is_empty() {
+        fail poseidon.types.err_fail(
+            "invalid_merge_check",
+            "repo_root, branch, and target_branch must all be non-empty",
+        )
+    }
+    let br = validate_branch_arg(br_raw, "branch")?
+    let tgt = validate_branch_arg(tgt_raw, "target_branch")?
+    if tgt == "HEAD" {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "target_branch cannot be 'HEAD'; specify an explicit target branch such as 'main'",
+        )
+    }
+    if br == "HEAD" {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "branch cannot be 'HEAD'; specify an explicit feature branch or ref",
+        )
+    }
+    if strip_branch_prefix(br) == strip_branch_prefix(tgt) {
+        return poseidon.types.MergeCheckResult {
+            session_id: "",
+            branch: br.clone(),
+            target_branch: tgt.clone(),
+            merged: false,
+            source: "none",
+            pr_number: .None,
+            merged_at: "",
+            detail: "branch '$br' matches target branch '$tgt'; refusing self-merge",
+        }
+    }
+
+    let now_ts = poseidon.util.now_rfc3339()
+
+    // Confirm repo_root is a valid Git repository before inspecting ancestry.
+    let git_dir_out = run_proc("git", ["rev-parse", "--git-dir"], root, GIT_TIMEOUT_NS)?
+    if !(exit_code_of(git_dir_out.status) is .Some(0)) {
+        let err_msg = git_dir_out.stderr.trim()
+        fail poseidon.types.err_fail(
+            "not_a_git_repo",
+            "directory '$root' is not a valid Git repository: $err_msg",
+        )
+    }
+
+    let skipped_zero_commit: bool = false
+
+    // Priority 1: Local Git ancestry (including refs/poseidon/<branch> and exported refs).
+    if git_commit_exists(root, tgt) {
+        let candidates: Vec<str> = []
+        push_unique(mut candidates, br)
+        if !br.starts_with("refs/") {
+            push_unique(mut candidates, "refs/heads/$br")
+            push_unique(mut candidates, "refs/poseidon/$br")
+            let exported_exact = list_refs_with_prefix(root, "refs/poseidon/$br")
+            for i in 0..exported_exact.len() {
+                push_unique(mut candidates, exported_exact[i])
+            }
+            let slug = poseidon.util.slugify(br)
+            let exported_slug = list_refs_with_prefix(root, "refs/poseidon/$slug")
+            for i in 0..exported_slug.len() {
+                push_unique(mut candidates, exported_slug[i])
+            }
+        }
+
+        for i in 0..candidates.len() {
+            let cand = candidates[i].clone()
+            if !git_commit_exists(root, cand) {
+                continue
+            }
+            if is_zero_commit_branch(root, cand, base_commit) {
+                skipped_zero_commit = true
+                continue
+            }
+            if git_is_ancestor(root, cand, tgt) {
+                let merged_at = git_commit_iso_time(root, cand, now_ts)
+                return poseidon.types.MergeCheckResult {
+                    session_id: "",
+                    branch: br,
+                    target_branch: tgt,
+                    merged: true,
+                    source: "git_local",
+                    pr_number: .None,
+                    merged_at,
+                    detail: "local ref '$cand' is an ancestor of '$tgt'",
+                }
+            }
+        }
+    }
+
+    // Priority 2: Remote tracking branch ancestry (origin/<branch> -> origin/<target_branch>).
+    let remote_br = to_origin_ref(br)
+    let remote_tgt = to_origin_ref(tgt)
+    if git_commit_exists(root, remote_br) && git_commit_exists(root, remote_tgt) {
+        if is_zero_commit_branch(root, remote_br, base_commit) {
+            skipped_zero_commit = true
+        } else if git_is_ancestor(root, remote_br, remote_tgt) {
+            let merged_at = git_commit_iso_time(root, remote_br, now_ts)
+            return poseidon.types.MergeCheckResult {
+                session_id: "",
+                branch: br,
+                target_branch: tgt,
+                merged: true,
+                source: "git_remote",
+                pr_number: .None,
+                merged_at,
+                detail: "remote tracking ref '$remote_br' is an ancestor of '$remote_tgt'",
+            }
+        }
+    }
+
+    // Priority 3: Optional GitHub CLI merged PR lookup scoped to both --head and --base.
+    let detail: str = if skipped_zero_commit {
+        "branch '$br' is still at base commit (0 new commits); refusing false-positive merge into '$tgt'"
+    } else {
+        "branch '$br' is not yet merged into '$tgt' locally or on origin"
+    }
+    if check_pr {
+        let gh_head = strip_branch_prefix(br)
+        let gh_base = strip_branch_prefix(tgt)
+        let gh_res = try {
+            run_proc(
+                "gh",
+                [
+                    "pr",
+                    "list",
+                    "--head",
+                    gh_head,
+                    "--base",
+                    gh_base,
+                    "--state",
+                    "merged",
+                    "--json",
+                    "number,mergedAt,mergeCommit",
+                    "--limit",
+                    "1",
+                ],
+                root,
+                GH_TIMEOUT_NS,
+            )?
+        } catch {
+            poseidon.types.PoseidonError { message, .. } => {
+                return poseidon.types.MergeCheckResult {
+                    session_id: "",
+                    branch: br,
+                    target_branch: tgt,
+                    merged: false,
+                    source: "none",
+                    pr_number: .None,
+                    merged_at: "",
+                    detail: "$detail; gh pr check unavailable ($message)",
+                }
+            }
+        }
+
+        if exit_code_of(gh_res.status) is .Some(0) {
+            let parsed = parse_gh_pr_merged_json(gh_res.stdout, br, tgt)?
+            if parsed.merged {
+                return parsed
+            }
+            detail = "branch '$br' is not merged locally, on origin, or in GitHub pull requests"
+        } else {
+            let stderr_snip = poseidon.util.truncate_utf8(gh_res.stderr.trim(), 160)
+            detail = "$detail; gh pr check failed ($stderr_snip)"
+        }
+    }
+
+    poseidon.types.MergeCheckResult {
+        session_id: "",
+        branch: br,
+        target_branch: tgt,
+        merged: false,
+        source: "none",
+        pr_number: .None,
+        merged_at: "",
+        detail,
+    }
+}
+
+/// Checks whether `branch` has been merged into `target_branch`.
+pub fn check_branch_merged(
+    repo_root: str,
+    branch: str,
+    target_branch: str,
+    check_pr: bool,
+) -> poseidon.types.MergeCheckResult needs { std.sys.Process, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    check_branch_merged_with_base(repo_root, branch, target_branch, "", check_pr)?
+}
+
+/// Convenience helper that checks merge status for a session via `GitService`,
+/// guards against flag injection, `HEAD` targets, historical merged PRs predating
+/// `session.created_at`, and falls back to `session.last_export.local_ref` when
+/// the session branch does not exist locally yet.
+pub fn check_session_merged(
+    session: poseidon.types.SessionRecord,
+    target_branch: str,
+    check_pr: bool,
+) -> poseidon.types.MergeCheckResult needs { poseidon.services.GitService } fails { poseidon.types.PoseidonError } {
+    let br_raw = session.branch.trim()
+    let tgt_raw = if target_branch.trim().is_empty() {
+        session.base_ref.trim()
+    } else {
+        target_branch.trim()
+    }
+    if br_raw.is_empty() || tgt_raw.is_empty() {
+        fail poseidon.types.err_fail(
+            "invalid_merge_check",
+            "session branch and target_branch must be non-empty",
+        )
+    }
+    let br = validate_branch_arg(br_raw, "branch")?
+    let tgt = validate_branch_arg(tgt_raw, "target_branch")?
+    if tgt == "HEAD" {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "target_branch cannot be 'HEAD'; specify an explicit target branch such as 'main'",
+        )
+    }
+    if br == "HEAD" {
+        fail poseidon.types.err_fail(
+            "invalid_branch_name",
+            "branch cannot be 'HEAD'; specify an explicit feature branch or ref",
+        )
+    }
+
+    let raw_res = poseidon.services.GitService.check_merged(
+        session.repo_root,
+        br,
+        tgt,
+        check_pr,
+    )?
+    let res = filter_merged_pr_by_session_age(raw_res, session.created_at)
+
+    // Fallback: if session.branch isn't locally merged/present yet, check exported local_ref
+    // (skipping 0-commit exports where remote_head == base_commit).
+    if !res.merged {
+        if session.last_export is .Some(receipt) {
+            let exp_ref = receipt.local_ref.trim()
+            let is_zero_export = !session.base_commit.trim().is_empty()
+                && receipt.remote_head.trim() == session.base_commit.trim()
+                && receipt.commit_count == 0
+            if !exp_ref.is_empty()
+                && exp_ref != br
+                && !exp_ref.starts_with("-")
+                && !is_zero_export
+            {
+                let exp_res = poseidon.services.GitService.check_merged(
+                    session.repo_root,
+                    exp_ref,
+                    tgt,
+                    false,
+                )?
+                if exp_res.merged {
+                    return poseidon.types.MergeCheckResult {
+                        session_id: session.session_id.clone(),
+                        branch: br,
+                        ..exp_res
+                    }
+                }
+            }
+        }
+    }
+
+    poseidon.types.MergeCheckResult {
+        session_id: session.session_id.clone(),
+        ..res
+    }
+}
+
+/// Full session merge check including `session.last_export` ref fallback,
+/// `mergedAt >= session.created_at` PR filtering, and wall-clock timestamp normalization.
+pub fn check_session_merged_full(
+    session: poseidon.types.SessionRecord,
+    target_branch: str,
+    check_pr: bool,
+) -> poseidon.types.MergeCheckResult needs { poseidon.services.GitService, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let res = check_session_merged(session, target_branch, check_pr)?
+    if res.merged && res.merged_at.trim().is_empty() {
+        return poseidon.types.MergeCheckResult {
+            merged_at: poseidon.util.now_rfc3339(),
+            ..res
+        }
+    }
+    res
+}
+
+/// Decides whether a session should be automatically destroyed upon merge detection.
+pub fn should_auto_destroy(
+    session: poseidon.types.SessionRecord,
+    merge_res: poseidon.types.MergeCheckResult,
+    explicit_auto_destroy: bool,
+) -> bool {
+    merge_res.merged
+        && (session.auto_destroy_on_merge || explicit_auto_destroy)
+        && session.machine != "destroyed"
+}
+
+/// Mutable state backing `GitMock` for deterministic unit and orchestration tests.
+pub struct MockGitState {
+    pub plan_info: poseidon.types.GitPlanInfo
+    pub verify_patch_ok: bool = true
+    pub merged_branches: Map<str, poseidon.types.MergeCheckResult> = Map.new()
+    pub fail_inspect: Option<poseidon.types.PoseidonError> = .None
+    pub fail_bundle: Option<poseidon.types.PoseidonError> = .None
+    pub fail_import: Option<poseidon.types.PoseidonError> = .None
+    pub fail_verify: Option<poseidon.types.PoseidonError> = .None
+    pub fail_merge_check: Option<poseidon.types.PoseidonError> = .None
+    pub inspect_calls: Vec<str> = []
+    pub bundles_created: Vec<str> = []
+    pub refs_imported: Vec<str> = []
+    pub patches_verified: Vec<str> = []
+    pub merge_checks: Vec<str> = []
+}
+
+/// Builds a ready-to-use `MockGitState` with sensible defaults for tests.
+pub fn MockGitState.with_defaults(
+    repo_root: str,
+    repo_name: str,
+    base_commit: str,
+) -> MockGitState {
+    MockGitState {
+        plan_info: poseidon.types.GitPlanInfo {
+            repo_root: repo_root.clone(),
+            repo_name: repo_name.clone(),
+            base_ref: "main",
+            base_commit: base_commit.clone(),
+            current_branch: "main",
+            remote_url: "",
+            has_remote: false,
+            dirty_files: [],
+            untracked_files: [],
+        },
+    }
+}
+
+pub fn mock_inspect_repo(
+    state: Shared<Mutex<MockGitState>>,
+    cwd: str,
+    base_ref: str,
+) -> poseidon.types.GitPlanInfo fails { poseidon.types.PoseidonError } {
+    Shared.with_mutex(state) { mut st =>
+        st.inspect_calls.push("$cwd::$base_ref")
+        if st.fail_inspect is .Some(err) {
+            fail err.clone()
+        }
+        let info = st.plan_info.clone()
+        if info.base_ref.is_empty() {
+            poseidon.types.GitPlanInfo { base_ref: base_ref.clone(), ..info }
+        } else {
+            info
+        }
+    }
+}
+
+pub fn mock_create_bundle(
+    state: Shared<Mutex<MockGitState>>,
+    repo_root: str,
+    base_commit: str,
+    out_bundle_path: str,
+) fails { poseidon.types.PoseidonError } {
+    Shared.with_mutex(state) { mut st =>
+        st.bundles_created.push("$repo_root::$base_commit::$out_bundle_path")
+        if st.fail_bundle is .Some(err) {
+            fail err.clone()
+        }
+    }
+}
+
+pub fn mock_import_bundle_ref(
+    state: Shared<Mutex<MockGitState>>,
+    repo_root: str,
+    bundle_path: str,
+    local_ref: str,
+) fails { poseidon.types.PoseidonError } {
+    Shared.with_mutex(state) { mut st =>
+        st.refs_imported.push("$repo_root::$bundle_path::$local_ref")
+        if st.fail_import is .Some(err) {
+            fail err.clone()
+        }
+    }
+}
+
+pub fn mock_verify_restore_patch(
+    state: Shared<Mutex<MockGitState>>,
+    repo_root: str,
+    base_commit: str,
+    patch_path: str,
+    scratch_dir: str,
+) -> bool fails { poseidon.types.PoseidonError } {
+    Shared.with_mutex(state) { mut st =>
+        st.patches_verified.push("$repo_root::$base_commit::$patch_path::$scratch_dir")
+        if st.fail_verify is .Some(err) {
+            fail err.clone()
+        }
+        st.verify_patch_ok
+    }
+}
+
+pub fn mock_check_merged(
+    state: Shared<Mutex<MockGitState>>,
+    repo_root: str,
+    branch: str,
+    target_branch: str,
+    check_pr: bool,
+) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError } {
+    let pr_tag = if check_pr { "pr" } else { "nopr" }
+    Shared.with_mutex(state) { mut st =>
+        st.merge_checks.push("$repo_root::$branch::$target_branch::$pr_tag")
+        if st.fail_merge_check is .Some(err) {
+            fail err.clone()
+        }
+        if st.merged_branches.get_view(branch) is .Some(found) {
+            return found.to_owned()
+        }
+        poseidon.types.MergeCheckResult {
+            session_id: "",
+            branch: branch.clone(),
+            target_branch: target_branch.clone(),
+            merged: false,
+            source: "none",
+            pr_number: .None,
+            merged_at: "",
+            detail: "branch '$branch' is not merged into '$target_branch' (mock)",
+        }
+    }
+}
+
+/// Deterministic stateful `GitService` mock layer backed by `Shared<Mutex<MockGitState>>`.
+pub layer GitMock(state: Shared<Mutex<MockGitState>>): poseidon.services.GitService {
+    fn inspect_repo(cwd: str, base_ref: str) -> poseidon.types.GitPlanInfo fails { poseidon.types.PoseidonError } {
+        mock_inspect_repo(state, cwd, base_ref)?
+    }
+
+    fn create_bundle(repo_root: str, base_commit: str, out_bundle_path: str) fails { poseidon.types.PoseidonError } {
+        mock_create_bundle(state, repo_root, base_commit, out_bundle_path)?
+    }
+
+    fn import_bundle_ref(repo_root: str, bundle_path: str, local_ref: str) fails { poseidon.types.PoseidonError } {
+        mock_import_bundle_ref(state, repo_root, bundle_path, local_ref)?
+    }
+
+    fn verify_restore_patch(
+        repo_root: str,
+        base_commit: str,
+        patch_path: str,
+        scratch_dir: str,
+    ) -> bool fails { poseidon.types.PoseidonError } {
+        mock_verify_restore_patch(state, repo_root, base_commit, patch_path, scratch_dir)?
+    }
+
+    fn check_merged(
+        repo_root: str,
+        branch: str,
+        target_branch: str,
+        check_pr: bool,
+    ) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError } {
+        mock_check_merged(state, repo_root, branch, target_branch, check_pr)?
+    }
+}

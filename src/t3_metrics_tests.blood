@@ -1,0 +1,589 @@
+/// Unit tests for `poseidon.t3` (remote T3 Code lifecycle & JSON/auth parsing)
+/// and `poseidon.metrics` (VM CPU/RAM/Disk probe parsing, stopped-VM safety,
+/// alert thresholds, sparklines, and meter bars).
+namespace poseidon.t3_metrics_tests
+
+priv fn sample_vm(state: str, vm_type: str) -> poseidon.types.RemoteVm {
+    poseidon.types.RemoteVm {
+        id: "vm_test_01",
+        provider: "boat",
+        name: "poseidon-login",
+        state: state.clone(),
+        vm_type: vm_type.clone(),
+        vcpu: 4,
+        memory_gb: 8,
+        billing_multiplier: 1,
+    }
+}
+
+priv fn default_caps() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: true,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: true,
+        supports_metrics_exec: true,
+        supports_preview_host: true,
+        supports_no_env: true,
+    }
+}
+
+/// Mock provider that fails loudly if `exec_vm` is ever invoked — proves stopped
+/// VMs are inspected purely from metadata/billing without being woken.
+priv layer StoppedVmGuardProvider: poseidon.services.ProviderService {
+    fn provider_name() -> str { "mock" }
+    fn capabilities() -> poseidon.types.ProviderCapabilities { default_caps() }
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        poseidon.types.DoctorCheck { name: "mock", status: "ok", detail: "ready" }
+    }
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        poseidon.types.AccountLimits { provider: "mock" }
+    }
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { [] }
+    fn find_by_label(_key: str, _val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { .None }
+    fn get_vm(_vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("stopped", "default") }
+    fn create_vm(_req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("stopped", "default") }
+    fn exec_vm(_vm_id: str, _command: str, _cwd: str, _timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        assert false
+        poseidon.types.ExecResult { exit_code: 1, stdout: "", stderr: "must not wake stopped vm" }
+    }
+    fn upload_file(_vm_id: str, _local_path: str, _remote_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn download_file(_vm_id: str, _remote_path: str, _local_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn stop_vm(_vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("stopped", "default") }
+    fn resume_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn extend_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn delete_vm(_vm_id: str) fails { poseidon.types.PoseidonError } { () }
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (5400, 6) }
+    fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
+    fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+}
+
+/// Mock provider simulating a running Linux VM with T3 CLI and live probe output.
+priv layer LiveMockProvider: poseidon.services.ProviderService {
+    fn provider_name() -> str { "mock" }
+    fn capabilities() -> poseidon.types.ProviderCapabilities { default_caps() }
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        poseidon.types.DoctorCheck { name: "mock", status: "ok", detail: "ready" }
+    }
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        poseidon.types.AccountLimits { provider: "mock" }
+    }
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { [sample_vm("running", "large")] }
+    fn find_by_label(_key: str, _val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { .None }
+    fn get_vm(_vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "large") }
+    fn create_vm(_req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "large") }
+    fn exec_vm(vm_id: str, command: str, _cwd: str, _timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        if command.contains("t3 --version") {
+            if vm_id == "vm_missing_t3" {
+                return poseidon.types.ExecResult { exit_code: 127, stdout: "", stderr: "sh: t3: not found" }
+            }
+            return poseidon.types.ExecResult { exit_code: 0, stdout: "t3 0.14.2\n", stderr: "" }
+        }
+        if command.contains("t3 serve") {
+            assert command.contains("--host 127.0.0.1")
+            assert !command.contains("0.0.0.0")
+            return poseidon.types.ExecResult { exit_code: 0, stdout: "STARTED\n", stderr: "" }
+        }
+        if command.contains("t3 project add") {
+            return poseidon.types.ExecResult {
+                exit_code: 0,
+                stdout: "{\"projectId\":\"proj_login_01\"}\n",
+                stderr: "",
+            }
+        }
+        if command.contains("t3 thread show") {
+            return poseidon.types.ExecResult {
+                exit_code: 0,
+                stdout: "{\"threadId\":\"th_live_01\",\"status\":\"completed\",\"lastMessage\":\"Done!\"}\n",
+                stderr: "",
+            }
+        }
+        if command.contains("t3 thread start") {
+            // Simulate exit code 2 auth intervention requirement
+            return poseidon.types.ExecResult {
+                exit_code: 2,
+                stdout: "",
+                stderr: "Error: not authenticated. Please sign in first.",
+            }
+        }
+        if command.contains("/proc/stat") {
+            let probe = "CPU_PCT=48\nLOAD=0.65 0.50 0.40\nMEM_TOTAL_KB=8388608\nMEM_AVAIL_KB=4194304\nDISK_TOTAL_KB=20971520\nDISK_USED_KB=10485760\nUPTIME_SECS=1800\nPROCS=64\n"
+            return poseidon.types.ExecResult { exit_code: 0, stdout: probe, stderr: "" }
+        }
+        poseidon.types.ExecResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn upload_file(_vm_id: str, _local_path: str, _remote_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn download_file(_vm_id: str, _remote_path: str, _local_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn stop_vm(_vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("stopped", "large") }
+    fn resume_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "large") }
+    fn extend_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "large") }
+    fn delete_vm(_vm_id: str) fails { poseidon.types.PoseidonError } { () }
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (3600, 8) }
+    fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
+    fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+}
+
+/// Mock provider simulating transport errors / timeouts during `send_remote_message`.
+priv layer TransportDropProvider: poseidon.services.ProviderService {
+    fn provider_name() -> str { "mock" }
+    fn capabilities() -> poseidon.types.ProviderCapabilities { default_caps() }
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        poseidon.types.DoctorCheck { name: "mock", status: "ok", detail: "ready" }
+    }
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        poseidon.types.AccountLimits { provider: "mock" }
+    }
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { [] }
+    fn find_by_label(_key: str, _val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { .None }
+    fn get_vm(_vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn create_vm(_req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn exec_vm(vm_id: str, _command: str, _cwd: str, _timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        if vm_id == "vm_timeout" {
+            return poseidon.types.ExecResult { exit_code: 124, stdout: "", stderr: "", timed_out: true }
+        }
+        fail poseidon.types.err_retryable("exec_io", "ssh connection reset by peer", "inspect thread status")
+    }
+    fn upload_file(_vm_id: str, _local_path: str, _remote_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn download_file(_vm_id: str, _remote_path: str, _local_path: str) fails { poseidon.types.PoseidonError } { () }
+    fn stop_vm(_vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("stopped", "default") }
+    fn resume_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn extend_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } { sample_vm("running", "default") }
+    fn delete_vm(_vm_id: str) fails { poseidon.types.PoseidonError } { () }
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (0, 0) }
+    fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
+    fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+}
+
+test "parse_t3_version extracts semver variants and rejects empty or invalid strings" {
+    assert poseidon.t3.parse_t3_version("t3 0.14.2") == .Some("0.14.2")
+    assert poseidon.t3.parse_t3_version("0.15.0-beta.1") == .Some("0.15.0-beta.1")
+    assert poseidon.t3.parse_t3_version("t3 version v1.2.3 (abc123)\n") == .Some("1.2.3")
+    assert poseidon.t3.parse_t3_version("") == .None
+    assert poseidon.t3.parse_t3_version("   \n\t  ") == .None
+    assert poseidon.t3.parse_t3_version("t3: command not found") == .None
+    assert poseidon.t3.parse_t3_version("t3 0.14") == .None
+}
+
+test "parse_t3_thread_json normalizes running, completed, waiting_for_input, needs_auth, and failed" {
+    let ts = "2026-12-25T23:00:00Z"
+
+    let running = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_01\",\"status\":\"running\",\"needsAuth\":false,\"lastMessage\":\"Running cargo test\",\"t3Version\":\"0.14.2\"}",
+        "fallback",
+        ts,
+    )
+    assert running.thread_id == "th_01"
+    assert running.status == "running"
+    assert !running.needs_auth
+    assert !running.waiting_for_input
+    assert running.last_message == "Running cargo test"
+    assert running.observed_at == ts
+    assert running.t3_version == "0.14.2"
+
+    let completed = poseidon.t3.parse_t3_thread_json(
+        "{\"id\":\"th_02\",\"status\":\"completed\",\"messages\":[{\"role\":\"user\",\"content\":\"fix login\"},{\"role\":\"assistant\",\"content\":\"All 42 login tests pass.\"}]}",
+        "fallback",
+        ts,
+    )
+    assert completed.thread_id == "th_02"
+    assert completed.status == "completed"
+    assert !completed.needs_auth
+    assert !completed.waiting_for_input
+    assert completed.last_message == "All 42 login tests pass."
+
+    let waiting = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_03\",\"status\":\"waiting_for_input\",\"waitingForInput\":true,\"lastMessage\":\"Approve database migration?\"}",
+        "fallback",
+        ts,
+    )
+    assert waiting.thread_id == "th_03"
+    assert waiting.status == "waiting_input"
+    assert !waiting.needs_auth
+    assert waiting.waiting_for_input
+    assert waiting.last_message == "Approve database migration?"
+
+    let auth = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_04\",\"status\":\"needs_auth\",\"needsAuth\":true,\"lastMessage\":\"Please sign in\"}",
+        "fallback",
+        ts,
+    )
+    assert auth.thread_id == "th_04"
+    assert auth.status == "needs_auth"
+    assert auth.needs_auth
+    assert !auth.waiting_for_input
+
+    let failed = poseidon.t3.parse_t3_thread_json(
+        "warning: noisy prelude\n{\"thread\":{\"id\":\"th_05\",\"status\":\"failed\",\"error\":\"compiler exited with code 1\"}}",
+        "fallback",
+        ts,
+    )
+    assert failed.thread_id == "th_05"
+    assert failed.status == "failed"
+    assert !failed.needs_auth
+    assert failed.last_message == "compiler exited with code 1"
+}
+
+test "parse_t3_thread_json extracts worktreePath, worktree_path, worktree, and cwd into worktree_path" {
+    let ts = "2026-12-25T23:00:00Z"
+
+    let camel = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_wt1\",\"status\":\"running\",\"worktreePath\":\"/home/user/.t3/worktrees/app/wt-camel\"}",
+        "fallback",
+        ts,
+    )
+    assert camel.thread_id == "th_wt1"
+    assert camel.worktree_path == "/home/user/.t3/worktrees/app/wt-camel"
+
+    let snake = poseidon.t3.parse_t3_thread_json(
+        "{\"thread_id\":\"th_wt2\",\"status\":\"running\",\"worktree_path\":\"/home/user/.t3/worktrees/app/wt-snake\"}",
+        "fallback",
+        ts,
+    )
+    assert snake.worktree_path == "/home/user/.t3/worktrees/app/wt-snake"
+
+    let nested = poseidon.t3.parse_t3_thread_json(
+        "{\"thread\":{\"id\":\"th_wt3\",\"status\":\"running\",\"worktreePath\":\"/home/user/.t3/worktrees/app/wt-nested\"}}",
+        "fallback",
+        ts,
+    )
+    assert nested.thread_id == "th_wt3"
+    assert nested.worktree_path == "/home/user/.t3/worktrees/app/wt-nested"
+
+    let nested_wt_str = poseidon.t3.parse_t3_thread_json(
+        "{\"thread\":{\"id\":\"th_wt4\",\"status\":\"running\",\"worktree\":\"/home/user/.t3/worktrees/app/wt-str\"}}",
+        "fallback",
+        ts,
+    )
+    assert nested_wt_str.worktree_path == "/home/user/.t3/worktrees/app/wt-str"
+
+    let nested_wt_obj = poseidon.t3.parse_t3_thread_json(
+        "{\"thread\":{\"id\":\"th_wt5\",\"status\":\"running\",\"worktree\":{\"path\":\"/home/user/.t3/worktrees/app/wt-obj\"}}}",
+        "fallback",
+        ts,
+    )
+    assert nested_wt_obj.worktree_path == "/home/user/.t3/worktrees/app/wt-obj"
+
+    let cwd_fb = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_wt6\",\"status\":\"running\",\"cwd\":\"/home/user/.t3/worktrees/app/wt-cwd\"}",
+        "fallback",
+        ts,
+    )
+    assert cwd_fb.worktree_path == "/home/user/.t3/worktrees/app/wt-cwd"
+
+    let none_wt = poseidon.t3.parse_t3_thread_json(
+        "{\"threadId\":\"th_wt7\",\"status\":\"running\"}",
+        "fallback",
+        ts,
+    )
+    assert none_wt.worktree_path == ""
+}
+
+test "detect_needs_auth_text identifies auth prompts without false positives" {
+    assert poseidon.t3.detect_needs_auth_text("", "Error: not authenticated")
+    assert poseidon.t3.detect_needs_auth_text("Login required to run remote thread", "")
+    assert poseidon.t3.detect_needs_auth_text("", "Please sign in with `t3 login`")
+    assert poseidon.t3.detect_needs_auth_text("needs_auth", "")
+    assert poseidon.t3.detect_needs_auth_text("{\"status\":\"needs_auth\",\"needsAuth\":true}", "")
+
+    // Must NOT false-positive on healthy JSON containing `"needsAuth": false`
+    assert !poseidon.t3.detect_needs_auth_text("{\"threadId\":\"th_1\",\"status\":\"running\",\"needsAuth\":false}", "")
+    assert !poseidon.t3.detect_needs_auth_text("{\"threadId\":\"th_1\",\"status\":\"running\",\"needs_auth\": false}", "")
+    assert !poseidon.t3.detect_needs_auth_text("thread started ok", "")
+}
+
+test "mint_pairing_hint references loopback tunnel and interactive pairing without tokens" {
+    let hint = poseidon.t3.mint_pairing_hint("vm_abc", 19105)
+    assert hint.contains("poseidon connect")
+    assert hint.contains("t3 pair")
+    assert hint.contains("127.0.0.1:19105")
+    assert hint.contains("vm_abc")
+}
+
+test "remote T3 lifecycle handles compat, loopback server, project add, inspect, needs_auth, and delivery_unknown" {
+    provide { LiveMockProvider, std.sys.Clock.Fixed } {
+        let ver = poseidon.t3.check_remote_t3_compat("vm_test_01")?
+        assert ver == "0.14.2"
+
+        let missing_failed = try {
+            let _v = poseidon.t3.check_remote_t3_compat("vm_missing_t3")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "t3_missing_or_incompatible"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert missing_failed
+
+        poseidon.t3.ensure_remote_t3_server("vm_test_01", 3773, "/home/user/workspace")?
+
+        let proj_id = poseidon.t3.register_remote_project("vm_test_01", "/home/user/workspace", "login")?
+        assert proj_id == "proj_login_01"
+
+        let shown = poseidon.t3.inspect_remote_thread("vm_test_01", "th_live_01")?
+        assert shown.thread_id == "th_live_01"
+        assert shown.status == "completed"
+        assert shown.last_message == "Done!"
+
+        let started = poseidon.t3.start_remote_thread(
+            "vm_test_01",
+            "/home/user/workspace",
+            "deadbeef",
+            "poseidon/login",
+            "login",
+            "Fix OAuth callback",
+        )?
+        assert started.status == "needs_auth"
+        assert started.needs_auth
+    }
+
+    provide { TransportDropProvider, std.sys.Clock.Fixed } {
+        let timed = poseidon.t3.send_remote_message("vm_timeout", "th_99", "Add unit test")?
+        assert timed.thread_id == "th_99"
+        assert timed.status == "delivery_unknown"
+
+        let io_drop = poseidon.t3.send_remote_message("vm_reset", "th_99", "Add unit test")?
+        assert io_drop.thread_id == "th_99"
+        assert io_drop.status == "delivery_unknown"
+    }
+}
+
+test "parse_metrics_probe falls back to load average when CPU_PCT is omitted" {
+    let probe = "LOAD=2.00 1.50 1.00\nMEM_TOTAL_KB=4194304\nMEM_AVAIL_KB=2097152\n"
+    let vm = sample_vm("running", "default")
+    let m = poseidon.metrics.parse_metrics_probe(
+        probe,
+        vm,
+        "ps_load_fb",
+        "2026-12-25T23:07:00Z",
+        120,
+        1,
+        poseidon.types.ResourceThresholds {},
+    )
+    assert m.cpu_pct == 50
+    assert m.mem_pct == 50
+    assert m.alerts.is_empty()
+}
+
+test "parse_metrics_probe parses full Linux probe output and fires threshold alerts" {
+    let probe = "CPU_PCT=94\nLOAD=1.42 0.88 0.54\nMEM_TOTAL_KB=8388608\nMEM_AVAIL_KB=838860\nDISK_TOTAL_KB=41943040\nDISK_USED_KB=37748736\nUPTIME_SECS=7245\nPROCS=87\n"
+    let vm = sample_vm("running", "default")
+    let thresholds = poseidon.types.ResourceThresholds {
+        cpu_warn_pct: 90,
+        mem_warn_pct: 85,
+        disk_warn_pct: 85,
+    }
+    let m = poseidon.metrics.parse_metrics_probe(
+        probe,
+        vm,
+        "ps_01",
+        "2026-12-25T23:05:00Z",
+        3600,
+        4,
+        thresholds,
+    )
+    assert m.session_id == "ps_01"
+    assert m.vm_id == "vm_test_01"
+    assert m.cpu_pct == 94
+    assert m.load_1m == "1.42"
+    assert m.load_5m == "0.88"
+    assert m.load_15m == "0.54"
+    assert m.mem_total_mb == 8192
+    assert m.mem_used_mb == 7372
+    assert m.mem_pct == 90
+    assert m.disk_total_mb == 40960
+    assert m.disk_used_mb == 36864
+    assert m.disk_pct == 90
+    assert m.uptime_seconds == 7245
+    assert m.process_count == 87
+    assert m.usage_seconds == 3600
+    assert m.estimated_cost_cents == 4
+    assert m.hourly_rate_cents == 4
+    assert m.alerts.len() == 3
+    assert m.alerts.contains("cpu_high")
+    assert m.alerts.contains("mem_high")
+    assert m.alerts.contains("disk_high")
+
+    let sample = poseidon.metrics.to_metric_sample(m)
+    assert sample.sampled_at == "2026-12-25T23:05:00Z"
+    assert sample.cpu_pct == 94
+    assert sample.mem_pct == 90
+    assert sample.disk_pct == 90
+}
+
+test "parse_metrics_probe handles partial and malformed output gracefully without panic" {
+    let malformed = "not a kv line\nCPU_PCT=notanumber\nLOAD=bad_token\nMEM_TOTAL_KB=4194304\nMEM_AVAIL_KB=oops\nDISK_TOTAL_KB=0\nDISK_USED_KB=99999\nUPTIME_SECS=123.75\nPROCS=-5\n"
+    let vm = sample_vm("running", "small")
+    let m = poseidon.metrics.parse_metrics_probe(
+        malformed,
+        vm,
+        "ps_02",
+        "2026-12-25T23:06:00Z",
+        600,
+        1,
+        poseidon.types.ResourceThresholds {},
+    )
+    assert m.cpu_pct == 0
+    assert m.load_1m == "0.00"
+    assert m.mem_total_mb == 4096
+    assert m.mem_used_mb == 0
+    assert m.mem_pct == 0
+    assert m.disk_total_mb == 0
+    assert m.disk_used_mb == 0
+    assert m.disk_pct == 0
+    assert m.uptime_seconds == 123
+    assert m.process_count == 0
+    assert m.hourly_rate_cents == 2
+    assert m.alerts.is_empty()
+}
+
+test "collect_vm_metrics inspects stopped VMs without waking them and probes running VMs" {
+    provide { StoppedVmGuardProvider, std.sys.Clock.Fixed } {
+        let stopped = sample_vm("stopped", "default")
+        let m = poseidon.metrics.collect_vm_metrics(
+            stopped,
+            "ps_stopped",
+            poseidon.types.ResourceThresholds {},
+        )
+        assert m.state == "stopped"
+        assert m.vcpu == 4
+        assert m.memory_gb == 8
+        assert m.cpu_pct == 0
+        assert m.mem_pct == 0
+        assert m.disk_pct == 0
+        assert m.usage_seconds == 5400
+        assert m.estimated_cost_cents == 6
+        assert m.alerts.is_empty()
+    }
+
+    provide { LiveMockProvider, std.sys.Clock.Fixed } {
+        let running = sample_vm("running", "large")
+        let m = poseidon.metrics.collect_vm_metrics(
+            running,
+            "ps_live",
+            poseidon.types.ResourceThresholds {},
+        )
+        assert m.state == "running"
+        assert m.cpu_pct == 48
+        assert m.mem_pct == 50
+        assert m.disk_pct == 50
+        assert m.uptime_seconds == 1800
+        assert m.process_count == 64
+        assert m.hourly_rate_cents == 8
+        assert m.usage_seconds == 3600
+        assert m.estimated_cost_cents == 8
+        assert m.alerts.is_empty()
+    }
+}
+
+test "make_sparkline and make_meter_bar render exact Unicode glyphs" {
+    assert poseidon.metrics.make_sparkline([]) == ""
+    assert poseidon.metrics.make_sparkline([0, 15, 30, 45, 60, 75, 90, 100]) == "▁▂▃▄▅▆▇█"
+    assert poseidon.metrics.make_sparkline([0, 100, 150]) == "▁██"
+
+    assert poseidon.metrics.make_meter_bar(0, 10) == "░░░░░░░░░░"
+    assert poseidon.metrics.make_meter_bar(60, 10) == "██████░░░░"
+    assert poseidon.metrics.make_meter_bar(100, 10) == "██████████"
+    assert poseidon.metrics.make_meter_bar(140, 4) == "████"
+    assert poseidon.metrics.make_meter_bar(50, 0) == ""
+}
+
+test "METRICS_PROBE_SH contains POSIX proc/df collectors with valid shell variable expansion" {
+    let sh = poseidon.metrics.METRICS_PROBE_SH
+    assert sh.contains("/proc/stat")
+    assert sh.contains("/proc/loadavg")
+    assert sh.contains("/proc/meminfo")
+    assert sh.contains("df -Pk /home/user")
+    assert sh.contains("/proc/uptime")
+    assert sh.contains("CPU_PCT=$$CPU_PCT")
+    assert sh.contains("MEM_TOTAL_KB=$$mt")
+    assert sh.contains("DISK_TOTAL_KB=$$2")
+    assert sh.contains("PROCS=$${procs:-0}")
+}
+
+test "Docker and non-Boat zero-multiplier VMs compute zero hourly rate in metrics" {
+    let docker_vm = poseidon.types.RemoteVm {
+        id: "ctr_local_01",
+        provider: "docker",
+        name: "poseidon-local",
+        state: "running",
+        vm_type: "container",
+        vcpu: 0,
+        memory_gb: 0,
+        billing_multiplier: 0,
+    }
+    let probe = "CPU_PCT=25\nLOAD=0.20 0.15 0.10\nMEM_TOTAL_KB=4194304\nMEM_AVAIL_KB=2097152\nDISK_TOTAL_KB=10485760\nDISK_USED_KB=2097152\nUPTIME_SECS=300\nPROCS=12\n"
+    let m_running = poseidon.metrics.parse_metrics_probe(
+        probe,
+        docker_vm,
+        "ps_docker_1",
+        "2026-12-25T23:10:00Z",
+        300,
+        0,
+        poseidon.types.ResourceThresholds {},
+    )
+    assert m_running.provider == "docker"
+    assert m_running.hourly_rate_cents == 0
+    assert m_running.estimated_cost_cents == 0
+
+    let docker_default_type = poseidon.types.RemoteVm {
+        id: "ctr_local_02",
+        provider: "docker",
+        name: "poseidon-local-2",
+        state: "running",
+        vm_type: "default",
+        vcpu: 4,
+        memory_gb: 8,
+        billing_multiplier: 1,
+    }
+    let m_default_type = poseidon.metrics.parse_metrics_probe(
+        probe,
+        docker_default_type,
+        "ps_docker_2",
+        "2026-12-25T23:10:00Z",
+        300,
+        0,
+        poseidon.types.ResourceThresholds {},
+    )
+    assert m_default_type.hourly_rate_cents == 0
+
+    let non_boat_zero = poseidon.types.RemoteVm {
+        id: "local_vm_03",
+        provider: "local",
+        name: "free-box",
+        state: "running",
+        vm_type: "default",
+        vcpu: 2,
+        memory_gb: 4,
+        billing_multiplier: 0,
+    }
+    let m_non_boat = poseidon.metrics.parse_metrics_probe(
+        probe,
+        non_boat_zero,
+        "ps_local_3",
+        "2026-12-25T23:10:00Z",
+        300,
+        0,
+        poseidon.types.ResourceThresholds {},
+    )
+    assert m_non_boat.hourly_rate_cents == 0
+
+    provide { StoppedVmGuardProvider, std.sys.Clock.Fixed } {
+        let stopped_docker = poseidon.types.RemoteVm {
+            id: "ctr_stopped_01",
+            provider: "docker",
+            name: "poseidon-stopped",
+            state: "stopped",
+            vm_type: "container",
+            billing_multiplier: 0,
+        }
+        let m_stopped = poseidon.metrics.collect_vm_metrics(
+            stopped_docker,
+            "ps_docker_stopped",
+            poseidon.types.ResourceThresholds {},
+        )
+        assert m_stopped.hourly_rate_cents == 0
+    }
+}

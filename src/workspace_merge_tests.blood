@@ -1,0 +1,956 @@
+/// Unit and real-Git integration tests for `poseidon.workspace` and `poseidon.merge`.
+namespace poseidon.workspace_merge_tests
+
+priv struct ProbeProviderState {
+    pub vm_state: str = "running"
+    pub worktree_list_stdout: str = ""
+    pub probe_outputs: Vec<str> = []
+    pub probe_index: u64 = 0
+    pub fail_exec: bool = false
+    pub commit_count_stdout: str = "0\n"
+    pub patch_content: str = ""
+    pub untracked_content: str = "hello untracked\n"
+    pub exec_commands: Vec<str> = []
+    pub exec_cwds: Vec<str> = []
+    pub uploaded_files: Vec<str> = []
+    pub downloaded_files: Vec<str> = []
+}
+
+priv layer StubProvider(
+    state: Shared<Mutex<ProbeProviderState>>,
+): poseidon.services.ProviderService needs { std.sys.Fs } {
+    fn provider_name() -> str { "stub" }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        poseidon.types.ProviderCapabilities {
+            preserves_disk: true,
+            supports_ttl: true,
+            supports_private_tunnel: true,
+            supports_labels: true,
+            supports_snapshots: false,
+            supports_metrics_exec: true,
+            supports_preview_host: false,
+            supports_no_env: true,
+        }
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        poseidon.types.DoctorCheck { name: "stub", status: "ok", detail: "ready" }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        poseidon.types.AccountLimits { provider: "stub" }
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { [] }
+
+    fn find_by_label(_key: str, _val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        .None
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let vm_state = Shared.with_mutex(state) { st => st.vm_state.clone() }
+        poseidon.types.RemoteVm { id: vm_id.clone(), provider: "stub", name: "vm", state: vm_state }
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        poseidon.types.RemoteVm { id: "vm_stub", provider: "stub", name: req.name.clone(), state: "running" }
+    }
+
+    fn exec_vm(
+        _vm_id: str,
+        command: str,
+        cwd: str,
+        _timeout_secs: u64,
+    ) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        Shared.with_mutex(state) { mut st =>
+            st.exec_commands.push(command.clone())
+            st.exec_cwds.push(cwd.clone())
+            if st.fail_exec {
+                fail poseidon.types.err_retryable("provider_unreachable", "vm unreachable", "status")
+            }
+            if command.contains("worktree list --porcelain") {
+                return poseidon.types.ExecResult {
+                    exit_code: 0,
+                    stdout: st.worktree_list_stdout.clone(),
+                    stderr: "",
+                }
+            }
+            if command.contains("POSEIDON_HEAD=") {
+                if st.probe_outputs.is_empty() {
+                    fail poseidon.types.err_fail("no_probe_stub", "no stubbed probe output")
+                }
+                let idx = if st.probe_index < st.probe_outputs.len() {
+                    st.probe_index
+                } else {
+                    st.probe_outputs.len() - 1
+                }
+                st.probe_index += 1
+                return poseidon.types.ExecResult {
+                    exit_code: 0,
+                    stdout: st.probe_outputs[idx].clone(),
+                    stderr: "",
+                }
+            }
+            if command.contains("git rev-list --count") {
+                return poseidon.types.ExecResult {
+                    exit_code: 0,
+                    stdout: st.commit_count_stdout.clone(),
+                    stderr: "",
+                }
+            }
+            poseidon.types.ExecResult { exit_code: 0, stdout: "", stderr: "" }
+        }
+    }
+
+    fn upload_file(
+        _vm_id: str,
+        local_path: str,
+        remote_path: str,
+    ) fails { poseidon.types.PoseidonError } {
+        Shared.with_mutex(state) { mut st =>
+            st.uploaded_files.push("$local_path->$remote_path")
+        }
+    }
+
+    fn download_file(
+        _vm_id: str,
+        remote_path: str,
+        local_path: str,
+    ) fails { poseidon.types.PoseidonError } {
+        let body: str = Shared.with_mutex(state) { mut st =>
+            st.downloaded_files.push("$remote_path->$local_path")
+            if remote_path.ends_with(".patch") {
+                st.patch_content.clone()
+            } else if remote_path.ends_with(".bundle") {
+                "BUNDLE-BYTES"
+            } else {
+                st.untracked_content.clone()
+            }
+        }
+        std.sys.write_text(local_path, body) catch {
+            std.sys.IoError { path, .. } => {
+                fail poseidon.types.err_fail("stub_write_failed", "stub download write failed: $path")
+            }
+        }
+    }
+
+    fn stop_vm(vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        poseidon.types.RemoteVm { id: vm_id.clone(), provider: "stub", name: "vm", state: "stopped" }
+    }
+
+    fn resume_vm(vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        poseidon.types.RemoteVm { id: vm_id.clone(), provider: "stub", name: "vm", state: "running" }
+    }
+
+    fn extend_vm(vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        poseidon.types.RemoteVm { id: vm_id.clone(), provider: "stub", name: "vm", state: "running" }
+    }
+
+    fn delete_vm(_vm_id: str) fails { poseidon.types.PoseidonError } { () }
+
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (0, 0) }
+
+    fn host_port(_vm_id: str, port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } {
+        "http://127.0.0.1:$port"
+    }
+
+    fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+}
+
+priv fn git_exec_raw_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+    assert ok
+    out.stdout
+}
+
+priv fn git_exec_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    git_exec_raw_in(dir, args)?.trim()
+}
+
+priv fn init_test_repo(repo_dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo_dir)?
+    let _ = git_exec_in(repo_dir, ["init", "-b", "main"])?
+    let _ = git_exec_in(repo_dir, ["config", "user.email", "test@poseidon.local"])?
+    let _ = git_exec_in(repo_dir, ["config", "user.name", "Poseidon Test"])?
+    let _ = git_exec_in(repo_dir, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(repo_dir, "README.md"), "# Poseidon Test\nline2\n")?
+    let _ = git_exec_in(repo_dir, ["add", "README.md"])?
+    let _ = git_exec_in(repo_dir, ["commit", "-m", "initial commit"])?
+    git_exec_in(repo_dir, ["rev-parse", "HEAD"])?
+}
+
+priv fn sample_session(
+    machine: str,
+    task: str,
+    auto_destroy: bool,
+    last_export: Option<poseidon.types.ExportReceipt>,
+) -> poseidon.types.SessionRecord {
+    poseidon.types.SessionRecord {
+        session_id: "ps_test01",
+        name: "auth-fix",
+        provider: "stub",
+        vm_id: .Some("vm_100"),
+        machine: machine.clone(),
+        task: task.clone(),
+        repo_root: "/repo/demo",
+        repo_name: "demo",
+        source_mode: "bundle",
+        base_ref: "main",
+        base_commit: "1111111111111111111111111111111111111111",
+        branch: "poseidon/auth-fix",
+        remote_repo_path: "/home/user/workspace",
+        created_at: "2026-12-25T00:00:00Z",
+        updated_at: "2026-12-25T00:00:00Z",
+        auto_destroy_on_merge: auto_destroy,
+        last_export: last_export.clone(),
+    }
+}
+
+priv fn sample_receipt(head: str, digest: str) -> poseidon.types.ExportReceipt {
+    poseidon.types.ExportReceipt {
+        receipt_id: "exp_001",
+        session_id: "ps_test01",
+        exported_at: "2026-12-25T01:00:00Z",
+        remote_head: head.clone(),
+        worktree_digest: digest.clone(),
+        local_ref: "refs/poseidon/auth-fix/ps_test01",
+        export_dir: "/tmp/exports/ps_test01",
+        commit_count: 1,
+        patch_bytes: 0,
+        untracked_files: [],
+        verified: true,
+    }
+}
+
+test "GitLive inspects repo, creates bundle, imports into isolated ref, and verifies patch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("poseidon-gitlive")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("myrepo")?
+        let base_sha = init_test_repo(repo_dir)?
+
+        // Create a feature commit on a separate branch, then switch back to main.
+        let _ = git_exec_in(repo_dir, ["checkout", "-b", "feat/isolated"])?
+        std.sys.write_text(std.path.join(repo_dir, "feature.txt"), "new feature\n")?
+        let _ = git_exec_in(repo_dir, ["add", "feature.txt"])?
+        let _ = git_exec_in(repo_dir, ["commit", "-m", "add feature"])?
+        let feat_sha = git_exec_in(repo_dir, ["rev-parse", "HEAD"])?
+        let _ = git_exec_in(repo_dir, ["checkout", "main"])?
+
+        // Create a dirty tracked modification and an untracked file on main.
+        std.sys.write_text(std.path.join(repo_dir, "README.md"), "# Poseidon Test\nline2\nlocal edit\n")?
+        std.sys.write_text(std.path.join(repo_dir, "untracked.log"), "temp log\n")?
+
+        // Capture a valid binary diff patch (text + real binary file) before running GitLive tests.
+        std.sys.Fs.write(std.path.join(repo_dir, "blob.bin"), [0, 1, 2, 255, 254, 0, 42])?
+        let _ = git_exec_in(repo_dir, ["add", "blob.bin"])?
+        let valid_patch_text = git_exec_raw_in(repo_dir, ["diff", "HEAD", "--binary"])?
+        let _ = git_exec_in(repo_dir, ["reset", "HEAD", "blob.bin"])?
+        std.sys.Fs.remove(std.path.join(repo_dir, "blob.bin"))?
+        let valid_patch_path = tmp.join("valid.patch")?
+        std.sys.write_text(valid_patch_path, valid_patch_text)?
+
+        let bad_patch_path = tmp.join("bad.patch")?
+        std.sys.write_text(
+            bad_patch_path,
+            "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n-nonexistent line\n+replacement\n",
+        )?
+
+        let bundle_path = tmp.join("out/feat.bundle")?
+        let scratch_dir = tmp.join("verify-scratch")?
+
+        provide { poseidon.workspace.GitLive } {
+            let info = poseidon.services.GitService.inspect_repo(repo_dir, "HEAD")?
+            assert info.repo_name == "myrepo"
+            assert info.base_commit == base_sha
+            assert info.current_branch == "main"
+            assert !info.has_remote
+            assert info.remote_url == ""
+            assert info.dirty_files.contains("README.md")
+            assert info.untracked_files.contains("untracked.log")
+
+            // Verify plan warnings and remote source mode rejection.
+            let warnings = poseidon.workspace.build_plan_warnings(info, "bundle")
+            assert warnings.len() == 3
+
+            let remote_err_code = try {
+                poseidon.workspace.validate_source_mode(info, "remote")?
+                ""
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    code
+                }
+            }
+            assert remote_err_code == "no_git_remote"
+
+            // Create bundle from feat_sha (not currently checked out) and import into isolated ref.
+            poseidon.services.GitService.create_bundle(repo_dir, feat_sha, bundle_path)?
+            assert std.sys.Fs.exists(bundle_path)?
+
+            let isolated_ref = "refs/poseidon/feat-isolated/ps_01"
+            poseidon.services.GitService.import_bundle_ref(repo_dir, bundle_path, isolated_ref)?
+
+            let imported_sha = git_exec_in(repo_dir, ["rev-parse", isolated_ref])?
+            let main_sha_after = git_exec_in(repo_dir, ["rev-parse", "refs/heads/main"])?
+            assert imported_sha == feat_sha
+            assert main_sha_after == base_sha
+
+            // Ensure active checked-out branch cannot be overwritten by import_bundle_ref.
+            let protected_code = try {
+                poseidon.services.GitService.import_bundle_ref(repo_dir, bundle_path, "refs/heads/main")?
+                ""
+            } catch {
+                poseidon.types.PoseidonError { code, .. } => code
+            }
+            assert protected_code == "active_branch_protected"
+
+            // Verify clean patch restoration in isolated scratch dir and rejection of bad patch.
+            let ok_valid = poseidon.services.GitService.verify_restore_patch(
+                repo_dir,
+                base_sha,
+                valid_patch_path,
+                scratch_dir,
+            )?
+            assert ok_valid
+
+            let ok_bad = poseidon.services.GitService.verify_restore_patch(
+                repo_dir,
+                base_sha,
+                bad_patch_path,
+                scratch_dir,
+            )?
+            assert !ok_bad
+        }
+    }
+}
+
+test "check_branch_merged detects merged local branch and rejects unmerged branch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("poseidon-merge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("mergerepo")?
+        let _ = init_test_repo(repo_dir)?
+
+        // Create feat/x with a commit (not yet merged).
+        let _ = git_exec_in(repo_dir, ["checkout", "-b", "feat/x"])?
+        std.sys.write_text(std.path.join(repo_dir, "x.txt"), "feature x\n")?
+        let _ = git_exec_in(repo_dir, ["add", "x.txt"])?
+        let _ = git_exec_in(repo_dir, ["commit", "-m", "feat x"])?
+
+        // Create an unmerged branch feat/pending off main.
+        let _ = git_exec_in(repo_dir, ["checkout", "main"])?
+        let _ = git_exec_in(repo_dir, ["checkout", "-b", "feat/pending"])?
+        std.sys.write_text(std.path.join(repo_dir, "pending.txt"), "still wip\n")?
+        let _ = git_exec_in(repo_dir, ["add", "pending.txt"])?
+        let _ = git_exec_in(repo_dir, ["commit", "-m", "wip"])?
+        let _ = git_exec_in(repo_dir, ["checkout", "main"])?
+
+        // Before merging feat/x: must report unmerged.
+        let before = poseidon.merge.check_branch_merged(repo_dir, "feat/x", "main", false)?
+        assert !before.merged
+        assert before.source == "none"
+
+        // Merge feat/x into main.
+        let _ = git_exec_in(repo_dir, ["merge", "--no-ff", "feat/x", "-m", "merge feat/x"])?
+
+        let after = poseidon.merge.check_branch_merged(repo_dir, "feat/x", "main", false)?
+        assert after.merged
+        assert after.source == "git_local"
+        assert after.branch == "feat/x"
+        assert after.target_branch == "main"
+        assert !after.merged_at.is_empty()
+
+        // Unmerged branch remains false.
+        let pending = poseidon.merge.check_branch_merged(repo_dir, "feat/pending", "main", false)?
+        assert !pending.merged
+        assert pending.source == "none"
+
+        // Exported ref refs/poseidon/<name> is also detected after local branch deletion.
+        let feat_sha = git_exec_in(repo_dir, ["rev-parse", "feat/x"])?
+        let _ = git_exec_in(repo_dir, ["update-ref", "refs/poseidon/exported-x", feat_sha.clone()])?
+        let via_exported = poseidon.merge.check_branch_merged(repo_dir, "exported-x", "main", false)?
+        assert via_exported.merged
+        assert via_exported.source == "git_local"
+
+        // Remote tracking ref ancestry (origin/<branch> -> origin/<target>) returns source == "git_remote".
+        let main_sha = git_exec_in(repo_dir, ["rev-parse", "main"])?
+        let _ = git_exec_in(repo_dir, ["update-ref", "refs/remotes/origin/main", main_sha])?
+        let _ = git_exec_in(repo_dir, ["update-ref", "refs/remotes/origin/feat/remote-only", feat_sha])?
+        let via_remote = poseidon.merge.check_branch_merged(repo_dir, "feat/remote-only", "main", false)?
+        assert via_remote.merged
+        assert via_remote.source == "git_remote"
+    }
+}
+
+test "parse_gh_pr_merged_json parses merged PR array and empty array" {
+    let merged_json = """
+    [
+      {
+        "number": 142,
+        "mergedAt": "2026-12-25T20:15:00Z",
+        "mergeCommit": { "oid": "abcdef1234567890" }
+      }
+    ]
+    """
+    let res = poseidon.merge.parse_gh_pr_merged_json(merged_json, "feat/oauth", "main")?
+    assert res.merged
+    assert res.source == "github_pr"
+    assert res.pr_number == .Some(142)
+    assert res.merged_at == "2026-12-25T20:15:00Z"
+    assert res.detail.contains("#142")
+    assert res.detail.contains("abcdef1234567890")
+
+    let empty = poseidon.merge.parse_gh_pr_merged_json("[]", "feat/open", "main")?
+    assert !empty.merged
+    assert empty.source == "none"
+    assert empty.pr_number == .None
+
+    let bad_code = try {
+        let _ = poseidon.merge.parse_gh_pr_merged_json("{not-an-array}", "feat/bad", "main")?
+        ""
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code
+    }
+    assert bad_code == "gh_json_parse_failed"
+}
+
+test "parse_worktree_probe parses HEAD, digest, and untracked files" {
+    let raw = "POSEIDON_HEAD=deadbeef1234\r\nPOSEIDON_DIGEST=0123456789abcdef\r\nPOSEIDON_UNTRACKED_BEGIN\r\nsrc/new_file.blood\r\nnotes/todo.md\r\nPOSEIDON_UNTRACKED_END\r\n"
+    let (head, digest, untracked) = poseidon.workspace.parse_worktree_probe(raw)?
+    assert head == "deadbeef1234"
+    assert digest == "0123456789abcdef"
+    assert untracked.len() == 2
+    assert untracked[0] == "src/new_file.blood"
+    assert untracked[1] == "notes/todo.md"
+
+    let clean = "POSEIDON_HEAD=aaaa1111\nPOSEIDON_DIGEST=bbbb2222\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n"
+    let (h2, d2, u2) = poseidon.workspace.parse_worktree_probe(clean)?
+    assert h2 == "aaaa1111"
+    assert d2 == "bbbb2222"
+    assert u2.is_empty()
+
+    let missing_code = try {
+        let _ = poseidon.workspace.parse_worktree_probe("POSEIDON_HEAD=only_head\n")?
+        ""
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code
+    }
+    assert missing_code == "probe_parse_failed"
+}
+
+test "verify_clean_for_destroy guards against missing receipt, drift, and unreachable VM" {
+    let probe_match = "POSEIDON_HEAD=head_abc\nPOSEIDON_DIGEST=dig_111\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n"
+    let probe_drifted = "POSEIDON_HEAD=head_abc\nPOSEIDON_DIGEST=dig_999\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n"
+
+    let st = Shared.new_mutex(ProbeProviderState {
+        probe_outputs: [probe_match.clone()],
+    })
+    defer Shared.release_mutex(move st)
+
+    provide { std.sys.MemFs, StubProvider(st) } {
+        // 1. Missing export receipt blocks destroy.
+        let s_no_export = sample_session("running", "idle", false, .None)
+        let code_missing = try {
+            poseidon.workspace.verify_clean_for_destroy(s_no_export, false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, next_action, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert next_action == "export"
+                code
+            }
+        }
+        assert code_missing == "export_required"
+
+        // 2. Force bypasses missing receipt.
+        poseidon.workspace.verify_clean_for_destroy(s_no_export, true)?
+
+        // 3. Matching receipt allows destroy.
+        let s_clean = sample_session("running", "idle", false, .Some(sample_receipt("head_abc", "dig_111")))
+        poseidon.workspace.verify_clean_for_destroy(s_clean, false)?
+
+        // 4. Drifted digest blocks destroy with dirty_since_export.
+        Shared.with_mutex(st) { mut p =>
+            p.probe_outputs = [probe_drifted.clone()]
+            p.probe_index = 0
+        }
+        let code_drifted = try {
+            poseidon.workspace.verify_clean_for_destroy(s_clean, false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, next_action, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert next_action == "export"
+                code
+            }
+        }
+        assert code_drifted == "dirty_since_export"
+
+        // 5. Unreachable provider blocks destroy with remote_unconfirmed (unless --force).
+        Shared.with_mutex(st) { mut p =>
+            p.fail_exec = true
+        }
+        let code_unconfirmed = try {
+            poseidon.workspace.verify_clean_for_destroy(s_clean, false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, next_action, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert next_action == "status"
+                code
+            }
+        }
+        assert code_unconfirmed == "remote_unconfirmed"
+
+        poseidon.workspace.verify_clean_for_destroy(s_clean, true)?
+    }
+}
+
+test "export_session_work enforces idle task, stability check, manifest, and verification" {
+    let probe_ok = "POSEIDON_HEAD=2222222222222222222222222222222222222222\nPOSEIDON_DIGEST=dig_stable\nPOSEIDON_UNTRACKED_BEGIN\nnotes/new.txt\nPOSEIDON_UNTRACKED_END\n"
+    let probe_mutated = "POSEIDON_HEAD=2222222222222222222222222222222222222222\nPOSEIDON_DIGEST=dig_changed\nPOSEIDON_UNTRACKED_BEGIN\nnotes/new.txt\nPOSEIDON_UNTRACKED_END\n"
+
+    let prov_st = Shared.new_mutex(ProbeProviderState {
+        probe_outputs: [probe_ok.clone(), probe_ok.clone()],
+        commit_count_stdout: "2\n",
+        patch_content: "diff --git a/a.txt b/a.txt\n",
+        untracked_content: "new note\n",
+    })
+    defer Shared.release_mutex(move prov_st)
+
+    let git_st = Shared.new_mutex(poseidon.merge.MockGitState.with_defaults(
+        "/repo/demo",
+        "demo",
+        "1111111111111111111111111111111111111111",
+    ))
+    defer Shared.release_mutex(move git_st)
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubProvider(prov_st), poseidon.merge.GitMock(git_st) } {
+        // Busy session refused.
+        let s_running = sample_session("running", "running", false, .None)
+        let busy_code = try {
+            let _ = poseidon.workspace.export_session_work(s_running, "/home/poseidon", "", true)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                code
+            }
+        }
+        assert busy_code == "agent_busy"
+
+        // Stable export succeeds and records receipt, manifest, isolated ref, and verification.
+        let s_idle = sample_session("running", "idle", false, .None)
+        let receipt = poseidon.workspace.export_session_work(s_idle, "/home/poseidon", "", true)?
+        assert receipt.verified
+        assert receipt.commit_count == 2
+        assert receipt.patch_bytes > 0
+        assert receipt.local_ref == "refs/poseidon/auth-fix/ps_test01"
+        assert receipt.remote_head == "2222222222222222222222222222222222222222"
+        assert receipt.worktree_digest == "dig_stable"
+        assert receipt.untracked_files.len() == 1
+        assert receipt.untracked_files[0] == "notes/new.txt"
+        assert std.sys.Fs.exists(std.path.join(receipt.export_dir, "manifest.json"))?
+
+        // Verify GitMock recorded both bundle import and patch verification.
+        Shared.with_mutex(git_st) { g =>
+            assert g.refs_imported.len() == 1
+            assert g.patches_verified.len() == 1
+        }
+
+        // Unstable export (worktree mutated between before/after probe) fails with export_unstable.
+        Shared.with_mutex(prov_st) { mut p =>
+            p.probe_outputs = [probe_ok.clone(), probe_mutated.clone()]
+            p.probe_index = 0
+        }
+        let unstable_code = try {
+            let _ = poseidon.workspace.export_session_work(s_idle, "/home/poseidon", "", false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                code
+            }
+        }
+        assert unstable_code == "export_unstable"
+    }
+}
+
+test "ship_repository ships bundle via GitMock and ProviderService" {
+    let prov_st = Shared.new_mutex(ProbeProviderState {})
+    defer Shared.release_mutex(move prov_st)
+
+    let git_st = Shared.new_mutex(poseidon.merge.MockGitState.with_defaults(
+        "/repo/demo",
+        "demo",
+        "1111111111111111111111111111111111111111",
+    ))
+    defer Shared.release_mutex(move git_st)
+
+    provide { std.sys.MemFs, StubProvider(prov_st), poseidon.workspace.GitMock(git_st) } {
+        let s = sample_session("running", "pending", false, .None)
+        poseidon.workspace.ship_repository(s, "/home/poseidon")?
+
+        Shared.with_mutex(git_st) { g =>
+            assert g.bundles_created.len() == 1
+        }
+        Shared.with_mutex(prov_st) { p =>
+            assert p.uploaded_files.len() == 1
+            assert p.exec_commands.len() == 1
+            assert p.exec_commands[0].contains("/tmp/poseidon-ship.bundle")
+        }
+    }
+}
+
+test "should_auto_destroy enforces merge status, opt-in flag, and non-destroyed state" {
+    let merged = poseidon.types.MergeCheckResult {
+        session_id: "ps_test01",
+        branch: "poseidon/auth-fix",
+        target_branch: "main",
+        merged: true,
+        source: "git_local",
+    }
+    let unmerged = poseidon.types.MergeCheckResult {
+        session_id: "ps_test01",
+        branch: "poseidon/auth-fix",
+        target_branch: "main",
+        merged: false,
+        source: "none",
+    }
+
+    let s_auto = sample_session("running", "idle", true, .None)
+    let s_manual = sample_session("stopped", "idle", false, .None)
+    let s_destroyed = sample_session("destroyed", "idle", true, .None)
+
+    assert !poseidon.merge.should_auto_destroy(s_auto, unmerged, true)
+    assert !poseidon.merge.should_auto_destroy(s_manual, merged, false)
+    assert poseidon.merge.should_auto_destroy(s_auto, merged, false)
+    assert poseidon.merge.should_auto_destroy(s_manual, merged, true)
+    assert !poseidon.merge.should_auto_destroy(s_destroyed, merged, true)
+}
+
+test "parse_worktree_list_for_branch extracts T3 worktree path instead of base repo path" {
+    let porcelain = "worktree /home/user/workspace\nHEAD 1111111111111111111111111111111111111111\ndetached\n\nworktree /home/user/.t3/worktrees/demo/t3-abc123\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/poseidon/auth-fix\n\nworktree /home/user/.t3/worktrees/demo/t3-other\nHEAD 3333333333333333333333333333333333333333\nbranch refs/heads/poseidon/other-task\n"
+
+    let matched = poseidon.workspace.parse_worktree_list_for_branch(porcelain, "poseidon/auth-fix")
+    assert matched == .Some("/home/user/.t3/worktrees/demo/t3-abc123")
+
+    let matched_full_ref = poseidon.workspace.parse_worktree_list_for_branch(porcelain, "refs/heads/poseidon/other-task")
+    assert matched_full_ref == .Some("/home/user/.t3/worktrees/demo/t3-other")
+
+    let missing = poseidon.workspace.parse_worktree_list_for_branch(porcelain, "poseidon/nonexistent")
+    assert missing == .None
+
+    // Verify resolve_remote_worktree_path and export_session_work target the discovered T3 worktree.
+    let probe_ok = "POSEIDON_HEAD=2222222222222222222222222222222222222222\nPOSEIDON_DIGEST=dig_wt\nPOSEIDON_UNTRACKED_BEGIN\nação.txt\nPOSEIDON_UNTRACKED_END\n"
+    let prov_st = Shared.new_mutex(ProbeProviderState {
+        worktree_list_stdout: porcelain,
+        probe_outputs: [probe_ok.clone(), probe_ok.clone()],
+        commit_count_stdout: "1\n",
+    })
+    defer Shared.release_mutex(move prov_st)
+
+    let git_st = Shared.new_mutex(poseidon.merge.MockGitState.with_defaults(
+        "/repo/demo",
+        "demo",
+        "1111111111111111111111111111111111111111",
+    ))
+    defer Shared.release_mutex(move git_st)
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubProvider(prov_st), poseidon.merge.GitMock(git_st) } {
+        let s = sample_session("running", "idle", false, .None)
+        let resolved = poseidon.workspace.resolve_remote_worktree_path(s)
+        assert resolved == "/home/user/.t3/worktrees/demo/t3-abc123"
+
+        // Pre-seed a stale untracked file to verify export clears stale files from prior exports.
+        let stale_path = std.path.join(std.path.join(std.path.join("/home/poseidon", "exports"), s.session_id), "untracked/stale.txt")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(std.path.join("/home/poseidon", "exports"), s.session_id), "untracked"))?
+        std.sys.write_text(stale_path, "old data")?
+        assert std.sys.Fs.exists(stale_path)?
+
+        let _receipt = poseidon.workspace.export_session_work(s, "/home/poseidon", "", false)?
+        assert !(std.sys.Fs.exists(stale_path)?)
+
+        Shared.with_mutex(prov_st) { p =>
+            // Probe command uses core.quotepath=false and executes inside the T3 worktree path.
+            let saw_probe_in_wt: bool = false
+            for i in 0..p.exec_commands.len() {
+                if p.exec_commands[i].contains("POSEIDON_HEAD=") {
+                    assert p.exec_commands[i].contains("core.quotepath=false")
+                    assert p.exec_cwds[i] == "/home/user/.t3/worktrees/demo/t3-abc123"
+                    saw_probe_in_wt = true
+                }
+            }
+            assert saw_probe_in_wt
+            // Untracked download path must be anchored inside the T3 worktree, not base repo.
+            let saw_wt_download: bool = false
+            for i in 0..p.downloaded_files.len() {
+                if p.downloaded_files[i].starts_with("/home/user/.t3/worktrees/demo/t3-abc123/ação.txt->") {
+                    saw_wt_download = true
+                }
+            }
+            assert saw_wt_download
+        }
+    }
+}
+
+test "redact_url_credentials strips embedded tokens and GitLive never stores credentials" {
+    let (clean, had_creds) = poseidon.util.redact_url_credentials("https://user:ghp_secret@github.com/org/repo.git")
+    assert clean == "https://github.com/org/repo.git"
+    assert had_creds
+
+    let (already_clean, had_none) = poseidon.util.redact_url_credentials("https://github.com/org/repo.git")
+    assert already_clean == "https://github.com/org/repo.git"
+    assert !had_none
+
+    // Verify GitLive.inspect_repo strips credentials from origin remote URL.
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("poseidon-redact")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("credrepo")?
+        let _ = init_test_repo(repo_dir)?
+        let _ = git_exec_in(
+            repo_dir,
+            ["remote", "add", "origin", "https://user:ghp_secret@github.com/org/repo.git"],
+        )?
+
+        provide { poseidon.workspace.GitLive } {
+            let info = poseidon.services.GitService.inspect_repo(repo_dir, "HEAD")?
+            assert info.has_remote
+            assert info.remote_url == "https://github.com/org/repo.git"
+            assert !info.remote_url.contains("ghp_secret")
+        }
+    }
+
+    // Verify ship_repository defensively redacts credentials even if GitService returns raw URL.
+    let prov_st = Shared.new_mutex(ProbeProviderState {})
+    defer Shared.release_mutex(move prov_st)
+
+    let git_st = Shared.new_mutex(poseidon.merge.MockGitState.with_defaults(
+        "/repo/demo",
+        "demo",
+        "1111111111111111111111111111111111111111",
+    ))
+    defer Shared.release_mutex(move git_st)
+    Shared.with_mutex(git_st) { mut g =>
+        g.plan_info.has_remote = true
+        g.plan_info.remote_url = "https://oauth2:ghp_leak@github.com/org/repo.git"
+    }
+
+    provide { std.sys.MemFs, StubProvider(prov_st), poseidon.workspace.GitMock(git_st) } {
+        let base_s = sample_session("running", "pending", false, .None)
+        let s_remote = poseidon.types.SessionRecord { source_mode: "remote", ..base_s }
+        poseidon.workspace.ship_repository(s_remote, "/home/poseidon")?
+        Shared.with_mutex(prov_st) { p =>
+            assert p.exec_commands.len() == 1
+            assert p.exec_commands[0].contains("https://github.com/org/repo.git")
+            assert !p.exec_commands[0].contains("ghp_leak")
+        }
+    }
+}
+
+test "verify_clean_for_destroy does not call exec_vm on a stopped VM" {
+    let st = Shared.new_mutex(ProbeProviderState {
+        vm_state: "stopped",
+        probe_outputs: ["POSEIDON_HEAD=head_abc\nPOSEIDON_DIGEST=dig_111\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n"],
+    })
+    defer Shared.release_mutex(move st)
+
+    provide { std.sys.MemFs, StubProvider(st) } {
+        let s_stopped = sample_session("stopped", "idle", false, .Some(sample_receipt("head_abc", "dig_111")))
+        let code_stopped = try {
+            poseidon.workspace.verify_clean_for_destroy(s_stopped, false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, next_action, message, .. } => {
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert next_action == "resume"
+                assert message.contains("stopped")
+                code
+            }
+        }
+        assert code_stopped == "remote_unconfirmed"
+
+        // Crucial guarantee: exec_vm was NEVER invoked, so the stopped VM was never woken!
+        Shared.with_mutex(st) { p =>
+            assert p.exec_commands.is_empty()
+        }
+
+        // --force still permits destroying a stopped VM without calling exec_vm.
+        poseidon.workspace.verify_clean_for_destroy(s_stopped, true)?
+        Shared.with_mutex(st) { p =>
+            assert p.exec_commands.is_empty()
+        }
+    }
+}
+
+test "filter_merged_pr_by_session_age rejects historical merged PR predating session" {
+    let old_pr = poseidon.types.MergeCheckResult {
+        session_id: "ps_new",
+        branch: "poseidon/auth-fix",
+        target_branch: "main",
+        merged: true,
+        source: "github_pr",
+        pr_number: .Some(77),
+        merged_at: "2026-12-20T10:00:00Z",
+        detail: "merged via GitHub PR #77",
+    }
+    let filtered_old = poseidon.merge.filter_merged_pr_by_session_age(old_pr, "2026-12-25T00:00:00Z")
+    assert !filtered_old.merged
+    assert filtered_old.source == "none"
+    assert filtered_old.detail.contains("predates")
+
+    let fresh_pr = poseidon.types.MergeCheckResult {
+        session_id: "ps_new",
+        branch: "poseidon/auth-fix",
+        target_branch: "main",
+        merged: true,
+        source: "github_pr",
+        pr_number: .Some(99),
+        merged_at: "2026-12-25T02:30:00Z",
+        detail: "merged via GitHub PR #99",
+    }
+    let kept = poseidon.merge.filter_merged_pr_by_session_age(fresh_pr, "2026-12-25T00:00:00Z")
+    assert kept.merged
+    assert kept.source == "github_pr"
+    assert kept.pr_number == .Some(99)
+
+    // Verify check_session_merged applies age filter AND checks last_export.local_ref fallback.
+    let git_st = Shared.new_mutex(poseidon.merge.MockGitState.with_defaults(
+        "/repo/demo",
+        "demo",
+        "1111111111111111111111111111111111111111",
+    ))
+    defer Shared.release_mutex(move git_st)
+    Shared.with_mutex(git_st) { mut g =>
+        g.merged_branches.insert(
+            "poseidon/auth-fix",
+            poseidon.types.MergeCheckResult {
+                session_id: "",
+                branch: "poseidon/auth-fix",
+                target_branch: "main",
+                merged: true,
+                source: "github_pr",
+                pr_number: .Some(77),
+                merged_at: "2026-12-20T10:00:00Z",
+                detail: "merged via GitHub PR #77",
+            },
+        )
+    }
+
+    provide { std.sys.Clock.Fixed, poseidon.merge.GitMock(git_st) } {
+        let s_no_exp = sample_session("running", "idle", true, .None)
+        let res1 = poseidon.merge.check_session_merged(s_no_exp, "main", true)?
+        assert !res1.merged
+        assert res1.session_id == "ps_test01"
+
+        // Now mark the exported local_ref as merged locally and verify fallback detects it.
+        Shared.with_mutex(git_st) { mut g =>
+            g.merged_branches.insert(
+                "refs/poseidon/auth-fix/ps_test01",
+                poseidon.types.MergeCheckResult {
+                    session_id: "",
+                    branch: "refs/poseidon/auth-fix/ps_test01",
+                    target_branch: "main",
+                    merged: true,
+                    source: "git_local",
+                    detail: "exported ref merged into main",
+                },
+            )
+        }
+        let s_with_exp = sample_session(
+            "running",
+            "idle",
+            true,
+            .Some(sample_receipt("2222222222222222222222222222222222222222", "dig_1")),
+        )
+        let res2 = poseidon.merge.check_session_merged_full(s_with_exp, "main", true)?
+        assert res2.merged
+        assert res2.source == "git_local"
+        assert res2.branch == "poseidon/auth-fix"
+        assert !res2.merged_at.is_empty()
+    }
+}
+
+test "merge checks reject flag injection, HEAD target, and zero-commit false merges" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("poseidon-merge-sec")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo_dir = tmp.join("secrepo")?
+        let base_sha = init_test_repo(repo_dir)?
+
+        // Leading '-' in branch or target_branch is rejected to prevent git/gh flag injection.
+        let bad_branch_code = try {
+            let _ = poseidon.merge.check_branch_merged(repo_dir, "--exec=evil", "main", false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code
+        }
+        assert bad_branch_code == "invalid_branch_name"
+
+        let bad_target_code = try {
+            let _ = poseidon.merge.check_branch_merged(repo_dir, "feat/ok", "--all", false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code
+        }
+        assert bad_target_code == "invalid_branch_name"
+
+        let head_target_code = try {
+            let _ = poseidon.merge.check_branch_merged(repo_dir, "feat/ok", "HEAD", false)?
+            ""
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code
+        }
+        assert head_target_code == "invalid_branch_name"
+
+        // Branch created at base_commit with 0 commits must NOT be reported merged.
+        let _ = git_exec_in(repo_dir, ["branch", "feat/empty", base_sha.clone()])?
+        assert poseidon.merge.is_zero_commit_branch(repo_dir, "feat/empty", base_sha)
+
+        let zero_res = poseidon.merge.check_branch_merged_with_base(
+            repo_dir,
+            "feat/empty",
+            "main",
+            base_sha,
+            false,
+        )?
+        assert !zero_res.merged
+
+        // Once a real commit is added and fast-forward merged into main, merge IS detected.
+        let _ = git_exec_in(repo_dir, ["checkout", "feat/empty"])?
+        std.sys.write_text(std.path.join(repo_dir, "real.txt"), "real work\n")?
+        let _ = git_exec_in(repo_dir, ["add", "real.txt"])?
+        let _ = git_exec_in(repo_dir, ["commit", "-m", "real commit"])?
+        assert !poseidon.merge.is_zero_commit_branch(repo_dir, "feat/empty", base_sha)
+
+        let _ = git_exec_in(repo_dir, ["checkout", "main"])?
+        let _ = git_exec_in(repo_dir, ["merge", "--ff-only", "feat/empty"])?
+        let ff_res = poseidon.merge.check_branch_merged_with_base(
+            repo_dir,
+            "feat/empty",
+            "main",
+            base_sha,
+            false,
+        )?
+        assert ff_res.merged
+        assert ff_res.source == "git_local"
+    }
+}

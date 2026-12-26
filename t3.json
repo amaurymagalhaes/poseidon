@@ -1,0 +1,49 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "iconPath": "assets/icon.svg",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Poseidon: Dashboard",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p dashboard --open\"",
+      "icon": "play",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Fleet & Discover",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p list; & $p discover\"",
+      "icon": "configure",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Live Metrics",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p metrics\"",
+      "icon": "debug",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Doctor",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p doctor\"",
+      "icon": "test",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Reconcile Merged VMs",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p reconcile --auto-destroy\"",
+      "icon": "lint",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Build Binary",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+      "icon": "build",
+      "runOnWorktreeCreate": false,
+      "async": false
+    }
+  ]
+}

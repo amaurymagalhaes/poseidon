@@ -1,0 +1,582 @@
+/// Deterministic, stateful in-memory mock provider for exhaustive unit and orchestrator testing.
+/// Supports pre-seeding external/dashboard VMs, simulating lost create responses after remote
+/// allocation, substring-matched `exec_vm` responses, configurable capabilities, and call logging.
+namespace poseidon.provider.mock
+
+/// Simulated billing/runtime usage entry for a mock VM.
+@derive(Copy, Eq, Show)
+pub struct MockUsage {
+    pub usage_seconds: u64 = 0
+    pub cost_cents: u64 = 0
+}
+
+/// Full Boat-equivalent capability matrix for default mock testing.
+pub fn mock_boat_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: true,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: true,
+        supports_metrics_exec: true,
+        supports_preview_host: true,
+        supports_no_env: true,
+    }
+}
+
+/// Restricted capability matrix (mirrors Docker: no TTL, no snapshots, no hosted previews).
+pub fn mock_restricted_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: false,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: false,
+        supports_metrics_exec: true,
+        supports_preview_host: false,
+        supports_no_env: true,
+    }
+}
+
+/// Mutable in-memory state held behind `Shared<Mutex<MockState>>` by `MockProvider`.
+@derive(Eq, Show)
+pub struct MockState {
+    pub provider: str = "mock"
+    pub capabilities: poseidon.types.ProviderCapabilities = mock_boat_capabilities()
+    pub ready_check: poseidon.types.DoctorCheck = poseidon.types.DoctorCheck {
+        name: "provider:mock",
+        status: "ok",
+        detail: "mock provider ready",
+        version: "mock 1.0.0",
+        hint: "",
+    }
+    pub limits: poseidon.types.AccountLimits = poseidon.types.AccountLimits {
+        provider: "mock",
+        active_sandboxes: 0,
+        max_active_sandboxes: 5,
+        can_start: true,
+        blocked_reason: "",
+        credit_balance_cents: 2500,
+        credit_balance_hours_tenths: 6250,
+        vm_hour_cents: 4,
+        starts_today_used: 0,
+        starts_today_limit: 50,
+        account_plan: "pro",
+    }
+    pub vms: Vec<poseidon.types.RemoteVm> = []
+    pub next_vm_seq: u64 = 1
+    pub fail_next_create_after_insert: bool = false
+    pub exec_responses: Map<str, poseidon.types.ExecResult> = Map.new()
+    pub default_exec_result: poseidon.types.ExecResult = poseidon.types.ExecResult {
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        timed_out: false,
+    }
+    pub uploaded_files: Map<str, str> = Map.new()
+    pub downloaded_files: Map<str, str> = Map.new()
+    pub usage_by_vm: Map<str, MockUsage> = Map.new()
+    pub hosted_urls: Map<str, str> = Map.new()
+    pub call_log: Vec<str> = []
+}
+
+/// Constructs a fresh `Shared<Mutex<MockState>>` with Boat-like full capabilities.
+pub fn new_mock_state() -> std.sync.Shared<std.sync.Mutex<MockState>> {
+    std.sync.Shared.new_mutex<MockState>(MockState {})
+}
+
+/// Constructs a fresh `Shared<Mutex<MockState>>` with custom provider name and capabilities.
+pub fn new_mock_state_with(
+    provider: str,
+    caps: poseidon.types.ProviderCapabilities,
+) -> std.sync.Shared<std.sync.Mutex<MockState>> {
+    let init = MockState {
+        provider: provider.clone(),
+        capabilities: caps,
+        ready_check: poseidon.types.DoctorCheck {
+            name: "provider:$provider",
+            status: "ok",
+            detail: "$provider mock provider ready",
+            version: "mock 1.0.0",
+            hint: "",
+        },
+        limits: poseidon.types.AccountLimits {
+            provider: provider.clone(),
+            active_sandboxes: 0,
+            max_active_sandboxes: 5,
+            can_start: true,
+            blocked_reason: "",
+            credit_balance_cents: 2500,
+            credit_balance_hours_tenths: 6250,
+            vm_hour_cents: 4,
+            starts_today_used: 0,
+            starts_today_limit: 50,
+            account_plan: "pro",
+        },
+    }
+    std.sync.Shared.new_mutex<MockState>(init)
+}
+
+/// Releases a `Shared<Mutex<MockState>>` handle cleanly.
+pub fn release_mock_state(move s: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex<MockState>(move s)
+}
+
+/// Returns a deep copy snapshot of the current `MockState` for test assertions.
+pub fn snapshot_state(s: std.sync.Shared<std.sync.Mutex<MockState>>) -> MockState {
+    std.sync.Shared.with_mutex<MockState, MockState>(s, { mut st =>
+        st.clone()
+    })
+}
+
+/// Pre-seeds an existing VM (e.g. an external Boat dashboard VM or pre-existing managed VM).
+pub fn seed_external_vm(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    vm: poseidon.types.RemoteVm,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.vms.push(vm.clone())
+        sync_active_count(mut st)
+    })
+}
+
+/// Configures a substring-matched response for `exec_vm`.
+pub fn set_exec_response(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    pattern: str,
+    result: poseidon.types.ExecResult,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.exec_responses.insert(pattern.clone(), result.clone())
+    })
+}
+
+/// Arms or disarms the one-shot lost-create-response fault injector.
+/// When true, the next `create_vm` inserts the VM with its labels into mock state and then
+/// fails with `network_timeout`, letting callers prove label-based reconciliation avoids duplicates.
+pub fn set_fail_next_create_after_insert(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    enabled: bool,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.fail_next_create_after_insert = enabled
+    })
+}
+
+/// Overrides the mock provider's capability matrix.
+pub fn set_capabilities(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    caps: poseidon.types.ProviderCapabilities,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.capabilities = caps
+    })
+}
+
+/// Overrides the mock provider's account limits.
+pub fn set_limits(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    limits: poseidon.types.AccountLimits,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.limits = limits.clone()
+    })
+}
+
+/// Overrides the mock provider's `check_ready` doctor response.
+pub fn set_ready_check(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    check: poseidon.types.DoctorCheck,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.ready_check = check.clone()
+    })
+}
+
+/// Configures simulated usage seconds and cost in cents for a specific mock VM.
+pub fn set_vm_usage(
+    s: std.sync.Shared<std.sync.Mutex<MockState>>,
+    vm_id: str,
+    usage_seconds: u64,
+    cost_cents: u64,
+) {
+    std.sync.Shared.with_mutex<MockState, ()>(s, { mut st =>
+        st.usage_by_vm.insert(vm_id.clone(), MockUsage { usage_seconds, cost_cents })
+    })
+}
+
+/// Returns a snapshot of the recorded provider method call log.
+pub fn call_log(s: std.sync.Shared<std.sync.Mutex<MockState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<MockState, Vec<str>>(s, { mut st =>
+        st.call_log.clone()
+    })
+}
+
+priv fn sync_active_count(mut st: MockState) {
+    let running: u64 = 0
+    for vm in st.vms {
+        if vm.state == "running" {
+            running = running + 1
+        }
+    }
+    st.limits.active_sandboxes = running
+}
+
+priv fn find_vm_index(vms: Vec<poseidon.types.RemoteVm>, vm_id: str) -> Option<u64> {
+    for i in 0..vms.len() {
+        if vms[i].id == vm_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn match_exec_response(
+    responses: Map<str, poseidon.types.ExecResult>,
+    command: str,
+    fallback: poseidon.types.ExecResult,
+) -> poseidon.types.ExecResult {
+    if responses.get_view(command) is .Some(exact) {
+        return exact.to_owned()
+    }
+    let keys = responses.keys_view()
+    for i in 0..keys.len() {
+        let needle = keys[i]
+        if !needle.is_empty() && command.contains(needle) {
+            if responses.get_view(needle) is .Some(res) {
+                return res.to_owned()
+            }
+        }
+    }
+    fallback.clone()
+}
+
+/// Stateful in-memory `ProviderService` layer backed by `Shared<Mutex<MockState>>`.
+/// Pass a shared handle via `provide { MockProvider(std.sync.Shared.share(st)) } { ... }`
+/// so tests can inspect `snapshot_state(st)` after the `provide` block completes.
+pub layer MockProvider(move state: std.sync.Shared<std.sync.Mutex<MockState>>): poseidon.services.ProviderService {
+    defer release_mock_state(move state)
+
+    fn provider_name() -> str {
+        std.sync.Shared.with_mutex<MockState, str>(state, { mut st =>
+            st.provider.clone()
+        })
+    }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        std.sync.Shared.with_mutex<MockState, poseidon.types.ProviderCapabilities>(state, { mut st =>
+            st.capabilities
+        })
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        std.sync.Shared.with_mutex<MockState, poseidon.types.DoctorCheck>(state, { mut st =>
+            st.call_log.push("check_ready")
+            st.ready_check.clone()
+        })
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        std.sync.Shared.with_mutex<MockState, poseidon.types.AccountLimits>(state, { mut st =>
+            st.call_log.push("account_limits")
+            st.limits.clone()
+        })
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        std.sync.Shared.with_mutex<MockState, Vec<poseidon.types.RemoteVm>>(state, { mut st =>
+            st.call_log.push("list_vms")
+            st.vms.clone()
+        })
+    }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        std.sync.Shared.with_mutex<MockState, Option<poseidon.types.RemoteVm>>(state, { mut st =>
+            st.call_log.push("find_by_label:${key}=${val}")
+            let found: Option<poseidon.types.RemoteVm> = .None
+            for vm in st.vms {
+                if vm.labels.get_view(key) is .Some(v) {
+                    if v == val {
+                        found = .Some(vm.clone())
+                        break
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("get_vm:$vm_id")
+            if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                .Ok(st.vms[idx].clone())
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("create_vm:${req.name}:${req.session_id}")
+            if !st.limits.can_start {
+                let reason = if st.limits.blocked_reason.is_empty() {
+                    "account start blocked"
+                } else {
+                    st.limits.blocked_reason.clone()
+                }
+                .Err(poseidon.types.err_conflict(
+                    "account_blocked",
+                    "cannot create mock VM: $reason",
+                    "stop unused VMs or increase account limits",
+                ))
+            } else {
+                let seq = st.next_vm_seq
+                st.next_vm_seq = seq + 1
+                let vm_id = "vm_mock_$seq"
+
+                let labels: Map<str, str> = Map.new()
+                req.labels.for_each({ k, v =>
+                    labels.insert(k.clone(), v.clone())
+                })
+                labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+                if !req.session_id.is_empty() {
+                    labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+                }
+
+                let ttl_opt: Option<u64> = if st.capabilities.supports_ttl {
+                    let t = if req.ttl_seconds == 0 { poseidon.types.DEFAULT_TTL_SECONDS } else { req.ttl_seconds }
+                    .Some(t)
+                } else {
+                    .None
+                }
+
+                let vm = poseidon.types.RemoteVm {
+                    id: vm_id,
+                    provider: st.provider.clone(),
+                    name: req.name.clone(),
+                    state: "running",
+                    health: "ok",
+                    vm_type: if req.vm_type.is_empty() { "default" } else { req.vm_type.clone() },
+                    vcpu: 4,
+                    memory_gb: 8,
+                    billing_multiplier: 1,
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                    stopped_at: "",
+                    ttl_seconds: ttl_opt,
+                    ssh_endpoint: "ssh://user@mock.local",
+                    url: "",
+                    environment: req.environment.clone(),
+                    team_id: "team_mock",
+                    team_name: "mock-team",
+                    snapshot_available: st.capabilities.supports_snapshots,
+                    labels,
+                }
+                st.vms.push(vm.clone())
+                st.limits.starts_today_used = st.limits.starts_today_used + 1
+                sync_active_count(mut st)
+
+                if st.fail_next_create_after_insert {
+                    st.fail_next_create_after_insert = false
+                    .Err(poseidon.types.err_timeout(
+                        "network_timeout",
+                        "simulated lost create response after remote VM insertion",
+                        "reconcile via find_by_label before creating another VM",
+                    ))
+                } else {
+                    .Ok(vm)
+                }
+            }
+        })
+        res?
+    }
+
+    fn exec_vm(
+        vm_id: str,
+        command: str,
+        _cwd: str,
+        _timeout_secs: u64,
+    ) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.ExecResult, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("exec_vm:${vm_id}:${command}")
+            if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                if st.vms[idx].state != "running" {
+                    .Err(poseidon.types.err_conflict(
+                        "vm_stopped",
+                        "cannot exec in non-running mock VM '$vm_id' (state: ${st.vms[idx].state})",
+                        "resume the VM before executing commands",
+                    ))
+                } else {
+                    .Ok(match_exec_response(st.exec_responses, command, st.default_exec_result))
+                }
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<(), poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("upload_file:${vm_id}:${local_path}->${remote_path}")
+            if find_vm_index(st.vms, vm_id).is_none() {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            } else {
+                st.uploaded_files.insert("${vm_id}:${remote_path}", local_path.clone())
+                .Ok(())
+            }
+        })
+        res?
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<(), poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("download_file:${vm_id}:${remote_path}->${local_path}")
+            if find_vm_index(st.vms, vm_id).is_none() {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            } else {
+                st.downloaded_files.insert("${vm_id}:${remote_path}", local_path.clone())
+                .Ok(())
+            }
+        })
+        res?
+    }
+
+    fn stop_vm(vm_id: str, exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("stop_vm:${vm_id}:exact=${exact}")
+            if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                st.vms[idx].state = "stopped"
+                st.vms[idx].stopped_at = "2026-01-01T01:00:00Z"
+                st.vms[idx].updated_at = "2026-01-01T01:00:00Z"
+                sync_active_count(mut st)
+                .Ok(st.vms[idx].clone())
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn resume_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("resume_vm:${vm_id}:ttl=${ttl_seconds}")
+            if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                st.vms[idx].state = "running"
+                st.vms[idx].stopped_at = ""
+                st.vms[idx].updated_at = "2026-01-01T02:00:00Z"
+                if ttl_seconds > 0 && st.capabilities.supports_ttl {
+                    st.vms[idx].ttl_seconds = .Some(ttl_seconds)
+                }
+                sync_active_count(mut st)
+                .Ok(st.vms[idx].clone())
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn extend_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("extend_vm:${vm_id}:ttl=${ttl_seconds}")
+            if !st.capabilities.supports_ttl {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support TTL extension",
+                    "switch to a provider with supportsTtl",
+                ))
+            } else if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                st.vms[idx].ttl_seconds = .Some(ttl_seconds)
+                st.vms[idx].updated_at = "2026-01-01T02:30:00Z"
+                .Ok(st.vms[idx].clone())
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<(), poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("delete_vm:$vm_id")
+            if find_vm_index(st.vms, vm_id) is .Some(idx) {
+                let kept: Vec<poseidon.types.RemoteVm> = []
+                for i in 0..st.vms.len() {
+                    if i != idx {
+                        kept.push(st.vms[i].clone())
+                    }
+                }
+                st.vms = kept
+                sync_active_count(mut st)
+                .Ok(())
+            } else {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            }
+        })
+        res?
+    }
+
+    fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<(u64, u64), poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("vm_usage_cents:$vm_id")
+            if find_vm_index(st.vms, vm_id).is_none() {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            } else if st.usage_by_vm.get_view(vm_id) is .Some(u) {
+                .Ok((u.usage_seconds, u.cost_cents))
+            } else {
+                .Ok((0, 0))
+            }
+        })
+        res?
+    }
+
+    fn host_port(
+        vm_id: str,
+        port: u64,
+        is_public: bool,
+        _title: str,
+    ) -> str fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<str, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("host_port:${vm_id}:${port}:public=${is_public}")
+            if !st.capabilities.supports_preview_host {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support hosted preview URLs",
+                    "switch to a provider with supportsPreviewHost",
+                ))
+            } else if find_vm_index(st.vms, vm_id).is_none() {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            } else {
+                let key = "${vm_id}:${port}"
+                let url = if st.hosted_urls.get_view(key) is .Some(existing) {
+                    existing.to_owned()
+                } else {
+                    let visibility = if is_public { "pub" } else { "priv" }
+                    let generated = "https://${vm_id}-${port}-${visibility}.mock.boat.dev"
+                    st.hosted_urls.insert(key, generated.clone())
+                    generated
+                }
+                .Ok(url)
+            }
+        })
+        res?
+    }
+
+    fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str> {
+        std.sync.Shared.with_mutex<MockState, Vec<str>>(state, { mut st =>
+            st.call_log.push("forward_command:${vm_id}:${local_port}:${remote_port}")
+            [
+                "mock-forward",
+                vm_id.clone(),
+                "--local",
+                "$local_port",
+                "--remote",
+                "$remote_port",
+            ]
+        })
+    }
+}

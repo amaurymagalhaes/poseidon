@@ -1,0 +1,1808 @@
+/// Aquatic-Olympian Visual Web Dashboard Generator & Local Telemetry Snapshot Serializer.
+/// Produces a self-contained, zero-CDN, single-file HTML/CSS/SVG/JS Fleet Console
+/// that works identically offline from disk or live-polled over HTTP (`/api/snapshot`).
+namespace poseidon.dashboard
+
+/// Complete fleet, discovery, telemetry, notification, and budget snapshot
+/// embedded inside the dashboard HTML or served from `/api/snapshot`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DashboardSnapshot {
+    pub generated_at: str
+    pub sessions: Vec<poseidon.types.SessionRecord>
+    pub discovered: Vec<poseidon.types.DiscoveredVm>
+    pub metrics: Vec<poseidon.types.VmMetrics>
+    pub metrics_history: Map<str, Vec<poseidon.types.MetricSample>>
+    pub notifications: Vec<poseidon.types.NotifyRecord>
+    pub budget_policy: poseidon.types.BudgetPolicy
+    pub account_limits: Option<poseidon.types.AccountLimits>
+}
+
+/// Escapes raw JSON so it can be embedded safely inside an HTML `<script>` element
+/// using RFC 8259 JSON Unicode escapes (`\u003c`, `\u003e`, `\u0026`), neutralizing
+/// premature tag closure (`</script>`) and HTML comment injection (`<!--`) with zero JS hacks.
+pub fn escape_json_for_script_tag(raw_json: str) -> str {
+    raw_json
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+}
+
+/// Renders a complete, self-contained Aquatic-Olympian HTML5 Fleet Console document
+/// embedding `snapshot` safely as inline application/json data.
+pub fn render_dashboard_html(snapshot: DashboardSnapshot) -> str {
+    let raw_json = std.json.encode(snapshot)
+    let safe_json = escape_json_for_script_tag(raw_json)
+
+    let buf = std.bytes.Bytes.with_capacity(safe_json.len() + 68000)
+    buf.push_str(html_head_and_styles())
+    buf.push_str(html_shell_markup())
+    buf.push_str("<script id=\"poseidon-data\" type=\"application/json\">")
+    buf.push_str(safe_json)
+    buf.push_str("</script>\n")
+    buf.push_str(html_script_body())
+    buf.push_str("</body>\n</html>\n")
+    buf.to_str() ?? "<!DOCTYPE html><html><body>Poseidon Dashboard Render Error</body></html>"
+}
+
+/// Ensures the parent directory exists and atomically writes the rendered dashboard HTML to `path`.
+pub fn write_dashboard_file(
+    path: str,
+    snapshot: DashboardSnapshot,
+) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." {
+            std.sys.Fs.make_dir_all(parent_dir) catch {
+                std.sys.IoError { path: err_path, .. } => {
+                    fail poseidon.types.err_fail(
+                        "dashboard_io_error",
+                        "failed to create dashboard directory '$err_path'",
+                    )
+                }
+            }
+        }
+    }
+
+    let html = render_dashboard_html(snapshot)
+    let bytes = std.bytes.of_str(html)
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { path: err_path, .. } => {
+            fail poseidon.types.err_fail(
+                "dashboard_io_error",
+                "failed to atomically write dashboard file '$err_path'",
+            )
+        }
+    }
+}
+
+priv fn html_head_and_styles() -> str {
+    r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Poseidon · Olympus Fleet Console</title>
+<style>
+:root {
+  --abyss-950: #050E17;
+  --abyss-900: #091929;
+  --abyss-850: #0B2034;
+  --abyss-800: #0D253B;
+  --abyss-700: #133452;
+  --gold-500: #D4AF37;
+  --gold-300: #F3D98B;
+  --gold-700: #8B6A18;
+  --marble-100: #F4EFE6;
+  --marble-200: #DFD7C8;
+  --marble-300: #B6C5D6;
+  --marble-400: #7E97B0;
+  --cyan-400: #22D3EE;
+  --cyan-300: #67E8F9;
+  --teal-500: #14B8A6;
+  --teal-300: #5EEAD4;
+  --amber-400: #F59E0B;
+  --coral-400: #FB7185;
+  --surface-glass: rgba(9, 25, 41, 0.78);
+  --surface-card: rgba(13, 37, 59, 0.72);
+  --border-gold: rgba(212, 175, 55, 0.28);
+  --border-cyan: rgba(34, 211, 238, 0.24);
+  --shadow-abyss: 0 18px 42px rgba(2, 8, 16, 0.62);
+  --font-display: Georgia, "Palatino Linotype", "Book Antiqua", Palatino, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--abyss-950);
+  color: var(--marble-100);
+  font-family: var(--font-sans);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  background:
+    radial-gradient(ellipse 90% 55% at 18% -8%, rgba(20, 184, 166, 0.16), transparent 62%),
+    radial-gradient(ellipse 75% 50% at 84% 4%, rgba(34, 211, 238, 0.14), transparent 58%),
+    radial-gradient(ellipse 60% 45% at 50% 108%, rgba(212, 175, 55, 0.11), transparent 65%),
+    linear-gradient(180deg, #050E17 0%, #091929 46%, #0D253B 100%);
+  background-attachment: fixed;
+  overflow-x: hidden;
+}
+
+.caustic-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0.42;
+}
+
+.caustic-backdrop svg {
+  width: 118%;
+  height: 118%;
+  margin: -4% 0 0 -9%;
+  animation: causticDrift 24s ease-in-out infinite alternate;
+}
+
+.caustic-wave-secondary {
+  animation: causticShift 18s ease-in-out infinite alternate-reverse;
+  transform-origin: center;
+}
+
+@keyframes causticDrift {
+  0% { transform: translate3d(-1.5%, -1%, 0) scale(1); }
+  50% { transform: translate3d(1.5%, 1.2%, 0) scale(1.03); }
+  100% { transform: translate3d(-0.8%, 1.8%, 0) scale(1.01); }
+}
+
+@keyframes causticShift {
+  0% { transform: translateX(-24px); opacity: 0.35; }
+  100% { transform: translateX(24px); opacity: 0.65; }
+}
+
+@keyframes pulseBeacon {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.45); }
+  50% { box-shadow: 0 0 0 7px rgba(34, 211, 238, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caustic-backdrop svg, .caustic-wave-secondary, .live-dot { animation: none !important; }
+}
+
+.sanctuary {
+  position: relative;
+  z-index: 1;
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 24px 22px 64px;
+}
+
+.olympus-header {
+  position: relative;
+  background: linear-gradient(135deg, rgba(9, 25, 41, 0.92) 0%, rgba(13, 37, 59, 0.84) 100%);
+  border: 1px solid var(--border-gold);
+  border-radius: 18px;
+  padding: 20px 24px 0;
+  box-shadow: var(--shadow-abyss), inset 0 1px 0 rgba(243, 217, 139, 0.2);
+  backdrop-filter: blur(12px);
+  overflow: hidden;
+}
+
+.header-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding-bottom: 18px;
+}
+
+.brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.trident-crest {
+  width: 54px;
+  height: 54px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 6px 16px rgba(34, 211, 238, 0.25));
+}
+
+.brand-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.65rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  background: linear-gradient(90deg, #F4EFE6 0%, #F3D98B 45%, #D4AF37 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-subtitle {
+  margin: 2px 0 0;
+  font-size: 0.86rem;
+  color: var(--marble-300);
+  letter-spacing: 0.04em;
+}
+
+.header-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(5, 14, 23, 0.72);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  font-size: 0.8rem;
+  color: var(--marble-200);
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--teal-500);
+  animation: pulseBeacon 2.2s infinite;
+}
+
+.live-dot.static {
+  background: var(--gold-500);
+  animation: none;
+}
+
+.live-dot.warn {
+  background: var(--amber-400);
+}
+
+.action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border-gold);
+  background: linear-gradient(180deg, rgba(212, 175, 55, 0.18), rgba(212, 175, 55, 0.06));
+  color: var(--gold-300);
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.action-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--gold-300);
+  background: linear-gradient(180deg, rgba(212, 175, 55, 0.28), rgba(212, 175, 55, 0.11));
+}
+
+.action-btn:active { transform: translateY(0); }
+
+.meander-border {
+  display: block;
+  width: calc(100% + 48px);
+  height: 16px;
+  margin-left: -24px;
+  border-top: 1px solid rgba(212, 175, 55, 0.22);
+  background: rgba(5, 14, 23, 0.55);
+}
+
+.kpi-ribbon {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 20px;
+}
+
+@media (max-width: 1080px) {
+  .kpi-ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .kpi-ribbon { grid-template-columns: 1fr; }
+}
+
+.kpi-card {
+  position: relative;
+  background: linear-gradient(160deg, rgba(9, 25, 41, 0.9), rgba(13, 37, 59, 0.78));
+  border: 1px solid rgba(212, 175, 55, 0.24);
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: var(--shadow-abyss);
+  overflow: hidden;
+}
+
+.kpi-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--gold-500), var(--cyan-400), transparent);
+  opacity: 0.75;
+}
+
+.kpi-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--gold-300);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kpi-value {
+  margin-top: 8px;
+  font-family: var(--font-display);
+  font-size: 1.82rem;
+  font-weight: 700;
+  color: var(--marble-100);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.kpi-value .kpi-denom {
+  font-family: var(--font-sans);
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: var(--marble-400);
+}
+
+.kpi-sub {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: var(--marble-300);
+}
+
+.kpi-bar {
+  margin-top: 10px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(5, 14, 23, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.kpi-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--teal-500), var(--cyan-400));
+  transition: width 0.35s ease;
+}
+
+.kpi-bar-fill.warn { background: linear-gradient(90deg, var(--gold-500), var(--amber-400)); }
+.kpi-bar-fill.crit { background: linear-gradient(90deg, var(--amber-400), var(--coral-400)); }
+
+.spend-note {
+  display: inline-block;
+  margin-top: 7px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(20, 184, 166, 0.12);
+  border: 1px solid rgba(20, 184, 166, 0.32);
+  color: var(--teal-300);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.tab-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+  padding: 8px;
+  border-radius: 14px;
+  background: rgba(5, 14, 23, 0.72);
+  border: 1px solid rgba(212, 175, 55, 0.22);
+}
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--marble-300);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.tab-btn:hover {
+  color: var(--marble-100);
+  background: rgba(13, 37, 59, 0.65);
+}
+
+.tab-btn[aria-selected="true"] {
+  color: var(--marble-100);
+  background: linear-gradient(135deg, rgba(212, 175, 55, 0.22), rgba(20, 184, 166, 0.2));
+  border-color: rgba(212, 175, 55, 0.52);
+  box-shadow: 0 4px 16px rgba(34, 211, 238, 0.12);
+}
+
+.tab-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-family: var(--font-mono);
+  background: rgba(5, 14, 23, 0.78);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  color: var(--cyan-300);
+}
+
+.tab-count.alert {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--gold-300);
+}
+
+.panel-wrap {
+  margin-top: 18px;
+}
+
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.search-input {
+  min-width: 240px;
+  flex: 1 1 260px;
+  max-width: 400px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  background: rgba(5, 14, 23, 0.8);
+  color: var(--marble-100);
+  font-size: 0.86rem;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: var(--cyan-400);
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.16);
+}
+
+.filter-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filter-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(126, 151, 176, 0.28);
+  background: rgba(9, 25, 41, 0.7);
+  color: var(--marble-300);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-pill.active {
+  border-color: var(--cyan-400);
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--cyan-300);
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 480px) {
+  .card-grid { grid-template-columns: 1fr; }
+}
+
+.sanctuary-card {
+  position: relative;
+  background: linear-gradient(165deg, rgba(9, 25, 41, 0.92), rgba(13, 37, 59, 0.82));
+  border: 1px solid rgba(212, 175, 55, 0.22);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow-abyss);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sanctuary-card.external-highlight {
+  border-color: rgba(34, 211, 238, 0.44);
+}
+
+.sanctuary-card.orphan-highlight {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.15rem;
+  color: var(--marble-100);
+  word-break: break-word;
+}
+
+.card-ids {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--marble-400);
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.badge-running { background: rgba(20, 184, 166, 0.16); border-color: rgba(20, 184, 166, 0.48); color: var(--teal-300); }
+.badge-cyan { background: rgba(34, 211, 238, 0.14); border-color: rgba(34, 211, 238, 0.46); color: var(--cyan-300); }
+.badge-gold { background: rgba(212, 175, 55, 0.16); border-color: rgba(212, 175, 55, 0.5); color: var(--gold-300); }
+.badge-warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.52); color: #FCD34D; }
+.badge-crit { background: rgba(251, 113, 133, 0.18); border-color: rgba(251, 113, 133, 0.52); color: #FDA4AF; }
+.badge-muted { background: rgba(126, 151, 176, 0.12); border-color: rgba(126, 151, 176, 0.3); color: var(--marble-300); }
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(5, 14, 23, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 0.8rem;
+}
+
+.meta-item-label {
+  display: block;
+  font-size: 0.69rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--marble-400);
+}
+
+.meta-item-val {
+  display: block;
+  font-family: var(--font-mono);
+  color: var(--marble-100);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.receipt-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(20, 184, 166, 0.09);
+  border: 1px solid rgba(20, 184, 166, 0.28);
+  font-size: 0.78rem;
+  color: var(--teal-300);
+}
+
+.receipt-box.none {
+  background: rgba(126, 151, 176, 0.07);
+  border-color: rgba(126, 151, 176, 0.2);
+  color: var(--marble-400);
+}
+
+.cmd-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  background: rgba(5, 14, 23, 0.86);
+  border: 1px solid rgba(34, 211, 238, 0.18);
+}
+
+.cmd-code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--cyan-300);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.copy-btn {
+  flex-shrink: 0;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(212, 175, 55, 0.36);
+  background: rgba(212, 175, 55, 0.14);
+  color: var(--gold-300);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.copy-btn:hover {
+  background: rgba(212, 175, 55, 0.28);
+  border-color: var(--gold-300);
+}
+
+.banner-notice {
+  padding: 13px 16px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.11), rgba(212, 175, 55, 0.09));
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  color: var(--marble-200);
+  font-size: 0.85rem;
+  margin-bottom: 16px;
+}
+
+.gauge-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.gauge-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 6px;
+  border-radius: 12px;
+  background: rgba(5, 14, 23, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.gauge-svg {
+  width: 82px;
+  height: 82px;
+}
+
+.gauge-label {
+  margin-top: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--marble-300);
+}
+
+.gauge-detail {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--marble-400);
+}
+
+.bar-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.bar-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  color: var(--marble-300);
+  margin-bottom: 3px;
+}
+
+.bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(5, 14, 23, 0.88);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.spark-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.spark-box {
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: rgba(5, 14, 23, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.spark-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  color: var(--marble-400);
+  margin-bottom: 4px;
+}
+
+.spark-svg {
+  width: 100%;
+  height: 36px;
+  display: block;
+}
+
+.herald-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.herald-item {
+  display: grid;
+  grid-template-columns: 42px 1fr;
+  gap: 14px;
+  padding: 15px 17px;
+  border-radius: 14px;
+  background: linear-gradient(155deg, rgba(9, 25, 41, 0.92), rgba(13, 37, 59, 0.78));
+  border: 1px solid rgba(212, 175, 55, 0.22);
+  box-shadow: var(--shadow-abyss);
+}
+
+.herald-crest {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 700;
+}
+
+.herald-crest.info { background: rgba(34, 211, 238, 0.16); border: 1px solid rgba(34, 211, 238, 0.45); color: var(--cyan-300); }
+.herald-crest.success { background: rgba(20, 184, 166, 0.18); border: 1px solid rgba(20, 184, 166, 0.48); color: var(--teal-300); }
+.herald-crest.warn { background: rgba(245, 158, 11, 0.18); border: 1px solid rgba(245, 158, 11, 0.5); color: var(--gold-300); }
+.herald-crest.crit { background: rgba(251, 113, 133, 0.2); border: 1px solid rgba(251, 113, 133, 0.55); color: #FDA4AF; }
+
+.herald-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.herald-title {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--marble-100);
+}
+
+.herald-time {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--marble-400);
+}
+
+.herald-body {
+  margin: 5px 0 9px;
+  font-size: 0.85rem;
+  color: var(--marble-200);
+}
+
+.empty-sanctuary {
+  text-align: center;
+  padding: 46px 22px;
+  border-radius: 16px;
+  background: rgba(9, 25, 41, 0.65);
+  border: 1px dashed rgba(212, 175, 55, 0.34);
+  color: var(--marble-300);
+}
+
+.empty-sanctuary h3 {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  color: var(--gold-300);
+}
+
+.toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 40;
+  padding: 10px 16px;
+  border-radius: 11px;
+  background: rgba(5, 14, 23, 0.95);
+  border: 1px solid var(--gold-500);
+  color: var(--gold-300);
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.sanctuary-footer {
+  margin-top: 34px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(212, 175, 55, 0.2);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.76rem;
+  color: var(--marble-400);
+}
+</style>
+</head>
+<body>
+"##
+}
+
+priv fn html_shell_markup() -> str {
+    r##"<div class="caustic-backdrop" aria-hidden="true">
+  <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="causticStroke1" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#14B8A6" stop-opacity="0"/>
+        <stop offset="35%" stop-color="#22D3EE" stop-opacity="0.28"/>
+        <stop offset="70%" stop-color="#D4AF37" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#14B8A6" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="causticStroke2" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#22D3EE" stop-opacity="0"/>
+        <stop offset="50%" stop-color="#14B8A6" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+      </linearGradient>
+    </defs>
+    <g fill="none" stroke="url(#causticStroke1)" stroke-width="1.6">
+      <path d="M-80 140 C160 80 340 210 580 150 C820 90 1040 210 1520 120"/>
+      <path d="M-60 280 C200 220 420 350 700 270 C960 195 1180 320 1500 255"/>
+      <path d="M-90 460 C180 390 400 530 680 450 C950 375 1170 500 1520 430"/>
+      <path d="M-70 670 C210 600 440 740 740 660 C1020 585 1230 715 1510 640"/>
+    </g>
+    <g class="caustic-wave-secondary" fill="none" stroke="url(#causticStroke2)" stroke-width="1.2">
+      <path d="M-40 210 Q240 130 520 220 T1080 205 T1520 220"/>
+      <path d="M-40 550 Q260 475 560 560 T1120 535 T1520 560"/>
+      <path d="M-40 790 Q280 710 600 795 T1160 770 T1520 800"/>
+    </g>
+  </svg>
+</div>
+
+<div class="sanctuary">
+  <header class="olympus-header">
+    <div class="header-main">
+      <div class="brand-lockup">
+        <svg class="trident-crest" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Poseidon Trident Crest">
+          <defs>
+            <linearGradient id="crestOcean" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#050E17"/>
+              <stop offset="55%" stop-color="#0B2942"/>
+              <stop offset="100%" stop-color="#0E4D64"/>
+            </linearGradient>
+            <linearGradient id="crestGold" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#F3D98B"/>
+              <stop offset="48%" stop-color="#D4AF37"/>
+              <stop offset="100%" stop-color="#9A7218"/>
+            </linearGradient>
+            <linearGradient id="crestWave" x1="6" y1="46" x2="58" y2="56" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#14B8A6"/>
+              <stop offset="100%" stop-color="#22D3EE"/>
+            </linearGradient>
+          </defs>
+          <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#crestOcean)" stroke="url(#crestGold)" stroke-width="1.8"/>
+          <rect x="5.5" y="5.5" width="53" height="53" rx="10.5" fill="none" stroke="#D4AF37" stroke-opacity="0.32" stroke-width="0.8"/>
+          <path d="M30.3 18.5 L33.7 18.5 L33.4 51.5 L30.6 51.5 Z" fill="url(#crestGold)"/>
+          <path d="M32 9.5 L35.8 18 L33.4 17 L32 20.2 L30.6 17 L28.2 18 Z" fill="url(#crestGold)"/>
+          <path d="M18.2 14 L22 19.8 L19.6 19.6 C19.4 26.8 23.1 32.4 31.2 33.4 L31.2 36.7 C20.8 35.9 16.2 28.8 16.5 19.3 L14.4 20.1 Z" fill="url(#crestGold)"/>
+          <path d="M45.8 14 L49.6 20.1 L47.5 19.3 C47.8 28.8 43.2 35.9 32.8 36.7 L32.8 33.4 C40.9 32.4 44.6 26.8 44.4 19.6 L42 19.8 Z" fill="url(#crestGold)"/>
+          <rect x="26.4" y="34.2" width="11.2" height="3.1" rx="1.4" fill="url(#crestGold)"/>
+          <polygon points="32,33.6 34.1,35.8 32,38 29.9,35.8" fill="#22D3EE" stroke="#F3D98B" stroke-width="0.6"/>
+          <path d="M6 48.5 C15.5 44.8 24 45.4 32 49.2 C40.5 53.2 48.8 52 55.6 46.8" fill="none" stroke="url(#crestWave)" stroke-width="2.1" stroke-linecap="round"/>
+          <path d="M10 53.6 C19.5 50.8 27.5 51.8 36.2 55 C44.2 58 51.5 57.1 58 53.6" fill="none" stroke="#D4AF37" stroke-opacity="0.55" stroke-width="0.9" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <h1 class="brand-title">Poseidon</h1>
+          <p class="brand-subtitle">Olympus Fleet Console · Remote Worktree Sanctuary</p>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="status-chip" id="poll-status">
+          <span class="live-dot static" id="poll-dot"></span>
+          <span id="poll-label">Static Snapshot</span>
+        </div>
+        <div class="status-chip">
+          <span>Snapshot:</span>
+          <strong id="generated-at" style="font-family: var(--font-mono); color: var(--gold-300);">--</strong>
+        </div>
+        <button class="action-btn" id="btn-refresh" type="button" style="display:none;">Refresh Now</button>
+        <button class="action-btn" id="btn-copy-json" type="button">Copy Snapshot JSON</button>
+      </div>
+    </div>
+
+    <svg class="meander-border" viewBox="0 0 1200 16" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <pattern id="greekMeander" x="0" y="0" width="24" height="16" patternUnits="userSpaceOnUse">
+          <path d="M0 13 H18 V3 H6 V9 H13 V6 H10 M18 13 H24" fill="none" stroke="#D4AF37" stroke-opacity="0.52" stroke-width="1.25"/>
+          <path d="M0 15 H24" fill="none" stroke="#22D3EE" stroke-opacity="0.28" stroke-width="0.7"/>
+        </pattern>
+      </defs>
+      <rect x="0" y="0" width="1200" height="16" fill="url(#greekMeander)"/>
+    </svg>
+  </header>
+
+  <section class="kpi-ribbon" id="kpi-ribbon" aria-label="Fleet Key Metrics"></section>
+
+  <nav class="tab-nav" role="tablist" aria-label="Poseidon Console Sections">
+    <button class="tab-btn" role="tab" id="tab-btn-fleet" aria-controls="panel-fleet" aria-selected="true" data-tab="fleet" type="button">
+      Fleet Sanctuary <span class="tab-count" id="count-fleet">0</span>
+    </button>
+    <button class="tab-btn" role="tab" id="tab-btn-uncharted" aria-controls="panel-uncharted" aria-selected="false" data-tab="uncharted" type="button">
+      Uncharted Waters <span class="tab-count alert" id="count-uncharted">0</span>
+    </button>
+    <button class="tab-btn" role="tab" id="tab-btn-telemetry" aria-controls="panel-telemetry" aria-selected="false" data-tab="telemetry" type="button">
+      Olympian Telemetry <span class="tab-count" id="count-telemetry">0</span>
+    </button>
+    <button class="tab-btn" role="tab" id="tab-btn-herald" aria-controls="panel-herald" aria-selected="false" data-tab="herald" type="button">
+      Herald Feed <span class="tab-count" id="count-herald">0</span>
+    </button>
+  </nav>
+
+  <main class="panel-wrap">
+    <section class="tab-panel active" id="panel-fleet" role="tabpanel" aria-labelledby="tab-btn-fleet"></section>
+    <section class="tab-panel" id="panel-uncharted" role="tabpanel" aria-labelledby="tab-btn-uncharted"></section>
+    <section class="tab-panel" id="panel-telemetry" role="tabpanel" aria-labelledby="tab-btn-telemetry"></section>
+    <section class="tab-panel" id="panel-herald" role="tabpanel" aria-labelledby="tab-btn-herald"></section>
+  </main>
+
+  <footer class="sanctuary-footer">
+    <span>Poseidon · Pure Blood Remote Worktree Sandbox Orchestrator</span>
+    <span>VM compute telemetry &amp; budget guardrails · Zero external CDN dependencies</span>
+  </footer>
+</div>
+
+<div class="toast" id="copy-toast" role="status" aria-live="polite"></div>
+"##
+}
+
+priv fn html_script_body() -> str {
+    r##"<script>
+(function () {
+  "use strict";
+
+  var state = {
+    snapshot: null,
+    activeTab: "fleet",
+    fleetSearch: "",
+    fleetFilter: "all",
+    showAllDiscovered: false,
+    heraldFilter: "all",
+    isHttp: typeof window !== "undefined" && window.location && String(window.location.protocol || "").startsWith("http")
+  };
+
+  function parseSnapshotText(raw) {
+    if (!raw) return null;
+    return JSON.parse(String(raw));
+  }
+
+  function escHtml(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtCents(cents) {
+    var n = Math.max(0, Math.round(Number(cents) || 0));
+    var d = Math.floor(n / 100);
+    var r = n % 100;
+    return "$" + d + "." + (r < 10 ? "0" + r : String(r));
+  }
+
+  function fmtDuration(sec) {
+    var s = Math.max(0, Math.floor(Number(sec) || 0));
+    if (s < 60) return s + "s";
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    if (d > 0) return d + "d " + h + "h";
+    if (h > 0) return m > 0 ? (h + "h " + m + "m") : (h + "h");
+    return m + "m " + (s % 60) + "s";
+  }
+
+  function fmtTimestamp(iso) {
+    if (!iso) return "--";
+    var dt = new Date(iso);
+    if (isNaN(dt.getTime())) return String(iso);
+    return dt.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit"
+    });
+  }
+
+  function remainingSecs(expiresAt) {
+    if (!expiresAt) return null;
+    var t = Date.parse(expiresAt);
+    if (isNaN(t)) return null;
+    return Math.max(0, Math.floor((t - Date.now()) / 1000));
+  }
+
+  function slugify(text) {
+    var s = String(text || "vm").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    return s ? s.slice(0, 48) : "adopted-vm";
+  }
+
+  function safeUrl(u) {
+    var s = String(u || "").trim();
+    return /^https?:\/\//i.test(s) ? s : "";
+  }
+
+  function machineBadgeClass(machine) {
+    var m = String(machine || "").toLowerCase();
+    if (m === "running" || m === "ready" || m === "active") return "badge-running";
+    if (m === "starting" || m === "provisioning" || m === "resuming") return "badge-cyan";
+    if (m === "stopping" || m === "paused" || m === "planned") return "badge-gold";
+    if (m === "error" || m === "failed" || m === "lost") return "badge-crit";
+    return "badge-muted";
+  }
+
+  function taskBadgeClass(task) {
+    var t = String(task || "").toLowerCase();
+    if (t === "running" || t === "working" || t === "in_progress") return "badge-cyan";
+    if (t === "completed" || t === "idle" || t === "done") return "badge-running";
+    if (t === "merged_and_destroyed") return "badge-gold";
+    if (t === "needs_auth" || t === "waiting_input" || t === "waiting_for_input" || t === "delivery_unknown") return "badge-warn";
+    if (t === "failed" || t === "error") return "badge-crit";
+    return "badge-muted";
+  }
+
+  function severityMeta(sev) {
+    var s = String(sev || "info").toLowerCase();
+    if (s === "critical" || s === "error") return { cls: "crit", glyph: "!", label: s.toUpperCase() };
+    if (s === "warning" || s === "warn") return { cls: "warn", glyph: "▲", label: "WARNING" };
+    if (s === "success" || s === "ok") return { cls: "success", glyph: "✓", label: "SUCCESS" };
+    return { cls: "info", glyph: "Ψ", label: "INFO" };
+  }
+
+  function showToast(msg) {
+    var el = document.getElementById("copy-toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(function () { el.classList.remove("show"); }, 2200);
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        showToast("Copied: " + text);
+      }).catch(function () {
+        fallbackCopy(text);
+      });
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); showToast("Copied: " + text); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function renderRadialGauge(label, pct, detail, warnPct) {
+    var clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    var r = 32;
+    var c = 2 * Math.PI * r;
+    var offset = c * (1 - clamped / 100);
+    var stroke = "#22D3EE";
+    if (clamped >= warnPct) stroke = "#FB7185";
+    else if (clamped >= Math.max(50, warnPct - 15)) stroke = "#F59E0B";
+    else if (label === "RAM") stroke = "#14B8A6";
+    else if (label === "Disk") stroke = "#D4AF37";
+
+    return (
+      '<div class="gauge-box">' +
+        '<svg class="gauge-svg" viewBox="0 0 80 80" aria-label="' + escHtml(label) + ' ' + clamped + ' percent">' +
+          '<circle cx="40" cy="40" r="' + r + '" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="7"/>' +
+          '<circle cx="40" cy="40" r="' + r + '" fill="none" stroke="' + stroke + '" stroke-width="7" ' +
+            'stroke-linecap="round" stroke-dasharray="' + c.toFixed(2) + '" stroke-dashoffset="' + offset.toFixed(2) + '" ' +
+            'transform="rotate(-90 40 40)"/>' +
+          '<text x="40" y="44" text-anchor="middle" fill="#F4EFE6" font-family="var(--font-mono)" font-size="14" font-weight="700">' + clamped + '%</text>' +
+        '</svg>' +
+        '<div class="gauge-label">' + escHtml(label) + '</div>' +
+        '<div class="gauge-detail">' + escHtml(detail) + '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderSparkline(label, values, color) {
+    var pts = Array.isArray(values) ? values : [];
+    var latest = pts.length ? pts[pts.length - 1] : 0;
+    if (pts.length < 2) {
+      var yLine = 32 - Math.round((Math.max(0, Math.min(100, latest)) / 100) * 28);
+      return (
+        '<div class="spark-box">' +
+          '<div class="spark-head"><span>' + escHtml(label) + '</span><strong style="color:' + color + '">' + latest + '%</strong></div>' +
+          '<svg class="spark-svg" viewBox="0 0 120 36" preserveAspectRatio="none">' +
+            '<line x1="2" y1="' + yLine + '" x2="118" y2="' + yLine + '" stroke="' + color + '" stroke-width="2" stroke-dasharray="3 3" opacity="0.7"/>' +
+          '</svg>' +
+        '</div>'
+      );
+    }
+    var coords = [];
+    for (var i = 0; i < pts.length; i++) {
+      var x = (i / (pts.length - 1)) * 116 + 2;
+      var v = Math.max(0, Math.min(100, Number(pts[i]) || 0));
+      var y = 33 - (v / 100) * 29;
+      coords.push(x.toFixed(1) + "," + y.toFixed(1));
+    }
+    var poly = coords.join(" ");
+    var area = "2,34 " + poly + " 118,34";
+    return (
+      '<div class="spark-box">' +
+        '<div class="spark-head"><span>' + escHtml(label) + '</span><strong style="color:' + color + '">' + latest + '%</strong></div>' +
+        '<svg class="spark-svg" viewBox="0 0 120 36" preserveAspectRatio="none">' +
+          '<polygon points="' + area + '" fill="' + color + '" fill-opacity="0.16"/>' +
+          '<polyline points="' + poly + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+        '</svg>' +
+      '</div>'
+    );
+  }
+
+  function estimateHourlyCentsForSession(s, limits) {
+    var base = (limits && limits.vmHourCents) ? Number(limits.vmHourCents) : 4;
+    var sz = String(s.vmSize || "default").toLowerCase();
+    if (sz === "small") return Math.max(2, Math.floor(base / 2));
+    if (sz === "large") return base * 2;
+    if (sz === "xlarge") return 20;
+    return base;
+  }
+
+  function renderKpis(snap) {
+    var sessions = snap.sessions || [];
+    var discovered = snap.discovered || [];
+    var metrics = snap.metrics || [];
+    var budget = snap.budgetPolicy || {};
+    var limits = snap.accountLimits || null;
+
+    var activeSessions = sessions.filter(function (s) {
+      var m = String(s.machine || "").toLowerCase();
+      return m === "running" || m === "starting" || m === "provisioning" || m === "resuming";
+    });
+    var cap = Number(budget.maxConcurrentVms) || 2;
+    var activeCount = limits && typeof limits.activeSandboxes === "number"
+      ? Math.max(activeSessions.length, limits.activeSandboxes)
+      : activeSessions.length;
+    var pctCap = Math.min(100, Math.round((activeCount / Math.max(1, cap)) * 100));
+    var capBarClass = pctCap >= 100 ? "crit" : (pctCap >= 75 ? "warn" : "");
+
+    var externalVms = discovered.filter(function (d) { return d.origin === "external"; });
+    var orphanVms = discovered.filter(function (d) { return d.origin === "orphan_managed"; });
+    var unchartedCount = externalVms.length + orphanVms.length;
+
+    var armedSessions = sessions.filter(function (s) { return Boolean(s.autoDestroyOnMerge); });
+    var mergedDetected = armedSessions.filter(function (s) { return Boolean(s.mergedDetectedAt); });
+
+    var hourlyBurnCents = 0;
+    if (metrics.length > 0) {
+      metrics.forEach(function (m) {
+        if (String(m.state || "").toLowerCase() === "running") {
+          hourlyBurnCents += Number(m.hourlyRateCents) || 0;
+        }
+      });
+    }
+    if (hourlyBurnCents === 0) {
+      activeSessions.forEach(function (s) { hourlyBurnCents += estimateHourlyCentsForSession(s, limits); });
+    }
+
+    var walletPrimary = limits
+      ? fmtCents(limits.creditBalanceCents)
+      : fmtCents(budget.maxDailySpendCents || 1000);
+    var walletSub = limits
+      ? ("Account wallet (" + escHtml(limits.accountPlan || limits.provider || "provider") + ") · Burn ~" + fmtCents(hourlyBurnCents) + "/hr")
+      : ("Daily VM cap · Est. burn ~" + fmtCents(hourlyBurnCents) + "/hr");
+
+    var providerQuotaLine = limits && limits.maxActiveSandboxes
+      ? ("Provider quota: " + limits.activeSandboxes + " / " + limits.maxActiveSandboxes + " active")
+      : ("Local guardrail cap: " + cap + " concurrent VMs");
+
+    document.getElementById("kpi-ribbon").innerHTML =
+      '<article class="kpi-card">' +
+        '<div class="kpi-label"><span>Active VMs / Cap</span><span>Ψ</span></div>' +
+        '<div class="kpi-value">' + activeCount + '<span class="kpi-denom">/ ' + cap + '</span></div>' +
+        '<div class="kpi-sub">' + escHtml(providerQuotaLine) + '</div>' +
+        '<div class="kpi-bar"><div class="kpi-bar-fill ' + capBarClass + '" style="width:' + pctCap + '%"></div></div>' +
+      '</article>' +
+      '<article class="kpi-card">' +
+        '<div class="kpi-label"><span>External / Dashboard VMs</span><span>⌖</span></div>' +
+        '<div class="kpi-value">' + unchartedCount + '<span class="kpi-denom">uncharted</span></div>' +
+        '<div class="kpi-sub">' + externalVms.length + ' External · ' + orphanVms.length + ' Orphan managed</div>' +
+        '<div class="kpi-bar"><div class="kpi-bar-fill ' + (unchartedCount > 0 ? "warn" : "") + '" style="width:' + (unchartedCount > 0 ? 100 : 12) + '%"></div></div>' +
+      '</article>' +
+      '<article class="kpi-card">' +
+        '<div class="kpi-label"><span>Auto-Destroy Armed</span><span>⚓</span></div>' +
+        '<div class="kpi-value">' + armedSessions.length + '<span class="kpi-denom">/ ' + sessions.length + ' sessions</span></div>' +
+        '<div class="kpi-sub">' + (mergedDetected.length > 0 ? (mergedDetected.length + ' merge detected — ready to reconcile') : 'Monitoring PR / branch merges') + '</div>' +
+        '<div class="kpi-bar"><div class="kpi-bar-fill" style="width:' + (sessions.length ? Math.round((armedSessions.length / sessions.length) * 100) : 0) + '%"></div></div>' +
+      '</article>' +
+      '<article class="kpi-card">' +
+        '<div class="kpi-label"><span>Wallet &amp; VM Burn Rate</span><span>◈</span></div>' +
+        '<div class="kpi-value">' + escHtml(walletPrimary) + '<span class="kpi-denom">' + escHtml(fmtCents(hourlyBurnCents)) + '/hr</span></div>' +
+        '<div class="kpi-sub">' + walletSub + '</div>' +
+        '<span class="spend-note">VM compute only · Model spend billed separately</span>' +
+      '</article>';
+  }
+
+  function renderFleetPanel(snap) {
+    var sessions = snap.sessions || [];
+    var budget = snap.budgetPolicy || {};
+    var warnMins = Number(budget.warnRemainingMinutes) || 15;
+    var q = state.fleetSearch.trim().toLowerCase();
+
+    var filtered = sessions.filter(function (s) {
+      var m = String(s.machine || "").toLowerCase();
+      var t = String(s.task || "").toLowerCase();
+      if (state.fleetFilter === "running" && m !== "running") return false;
+      if (state.fleetFilter === "stopped" && m !== "stopped") return false;
+      if (state.fleetFilter === "armed" && !s.autoDestroyOnMerge) return false;
+      if (state.fleetFilter === "attention" && !(t === "needs_auth" || t === "waiting_input" || t === "waiting_for_input" || t === "delivery_unknown" || t === "failed" || m === "error")) return false;
+      if (!q) return true;
+      var hay = [s.name, s.sessionId, s.vmId, s.branch, s.repoName, s.provider, s.profile].join(" ").toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+
+    var filters = [
+      { id: "all", label: "All (" + sessions.length + ")" },
+      { id: "running", label: "Running" },
+      { id: "stopped", label: "Stopped" },
+      { id: "armed", label: "Auto-Destroy Armed" },
+      { id: "attention", label: "Needs Attention" }
+    ];
+
+    var html =
+      '<div class="toolbar">' +
+        '<input class="search-input" id="fleet-search" type="search" placeholder="Filter by session, branch, VM ID, repo..." value="' + escHtml(state.fleetSearch) + '">' +
+        '<div class="filter-group">' +
+          filters.map(function (f) {
+            return '<button type="button" class="filter-pill ' + (state.fleetFilter === f.id ? "active" : "") + '" data-fleet-filter="' + f.id + '">' + escHtml(f.label) + '</button>';
+          }).join("") +
+        '</div>' +
+      '</div>';
+
+    if (filtered.length === 0) {
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>Calm Seas in the Fleet Sanctuary</h3>' +
+          '<p>No managed Poseidon sessions match this filter. Launch a task with <code>poseidon plan &lt;name&gt; --json</code> and <code>poseidon start</code>.</p>' +
+        '</div>';
+    } else {
+      html += '<div class="card-grid">' + filtered.map(function (s) {
+        var rem = remainingSecs(s.expiresAt);
+        var isRunning = String(s.machine || "").toLowerCase() === "running";
+        var ttlText = rem == null ? fmtDuration(s.ttlSeconds || 0) + " budget" : (rem === 0 ? "Expired" : fmtDuration(rem) + " left");
+        var ttlWarn = isRunning && rem != null && rem <= warnMins * 60;
+        var commitShort = s.baseCommit ? String(s.baseCommit).slice(0, 8) : "--";
+
+        var mergePill = s.autoDestroyOnMerge
+          ? (s.mergedDetectedAt
+              ? '<span class="badge badge-warn">Merge Detected · Reconcile</span>'
+              : '<span class="badge badge-running">Auto-Destroy on Merge</span>')
+          : '<span class="badge badge-muted">Manual Destroy</span>';
+
+        var exp = s.lastExport;
+        var receiptHtml = exp
+          ? ('<div class="receipt-box"><strong>Export Receipt ' + escHtml(exp.receiptId) + '</strong> ' +
+              (exp.verified ? '· Verified ✓' : '· Unverified') +
+              '<br>Ref: <code>' + escHtml(exp.localRef) + '</code> · ' + (Number(exp.commitCount) || 0) + ' commits · ' + escHtml(fmtTimestamp(exp.exportedAt)) +
+            '</div>')
+          : '<div class="receipt-box none">No export receipt recorded yet · Run export before destroy</div>';
+
+        var previewsHtml = "";
+        if (Array.isArray(s.previewUrls) && s.previewUrls.length > 0) {
+          var links = s.previewUrls.map(safeUrl).filter(Boolean);
+          if (links.length > 0) {
+            previewsHtml = '<div class="badge-row">' + links.map(function (u) {
+              return '<a class="badge badge-cyan" href="' + escHtml(u) + '" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Preview ↗</a>';
+            }).join("") + '</div>';
+          }
+        }
+
+        var connectCmd = "poseidon connect " + s.name;
+        var exportCmd = "poseidon export " + s.name + " --json";
+
+        return (
+          '<article class="sanctuary-card">' +
+            '<div class="card-head">' +
+              '<div>' +
+                '<h3 class="card-title">' + escHtml(s.name) + '</h3>' +
+                '<div class="card-ids">' + escHtml(s.sessionId) + (s.vmId ? (' · VM ' + escHtml(s.vmId)) : ' · VM pending') + '</div>' +
+              '</div>' +
+              '<div class="badge-row">' +
+                '<span class="badge ' + machineBadgeClass(s.machine) + '">' + escHtml(s.machine || "unknown") + '</span>' +
+                '<span class="badge ' + taskBadgeClass(s.task) + '">' + escHtml(s.task || "pending") + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="badge-row">' +
+              '<span class="badge badge-gold">' + escHtml(s.provider || "boat") + ' · ' + escHtml(s.vmSize || "default") + '</span>' +
+              mergePill +
+              (s.profile ? '<span class="badge badge-cyan">Profile: ' + escHtml(s.profile) + '</span>' : '') +
+              '<span class="badge ' + (ttlWarn ? "badge-crit" : "badge-muted") + '" data-ttl-expires="' + escHtml(s.expiresAt || "") + '">' + escHtml(ttlText) + '</span>' +
+            '</div>' +
+            '<div class="meta-grid">' +
+              '<div><span class="meta-item-label">Branch</span><span class="meta-item-val" title="' + escHtml(s.branch) + '">' + escHtml(s.branch || "--") + '</span></div>' +
+              '<div><span class="meta-item-label">Base Commit</span><span class="meta-item-val">' + escHtml(commitShort) + ' (' + escHtml(s.sourceMode || "bundle") + ')</span></div>' +
+              '<div><span class="meta-item-label">Repository</span><span class="meta-item-val" title="' + escHtml(s.repoRoot) + '">' + escHtml(s.repoName || "--") + '</span></div>' +
+              '<div><span class="meta-item-label">Local Port / T3</span><span class="meta-item-val">127.0.0.1:' + escHtml(s.localPort) + ' → ' + escHtml(s.remoteT3Port) + '</span></div>' +
+            '</div>' +
+            receiptHtml +
+            previewsHtml +
+            '<div class="cmd-strip">' +
+              '<div class="cmd-row"><code class="cmd-code">' + escHtml(connectCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(connectCmd) + '">Copy</button></div>' +
+              '<div class="cmd-row"><code class="cmd-code">' + escHtml(exportCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(exportCmd) + '">Copy</button></div>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+
+    var panel = document.getElementById("panel-fleet");
+    var activeEl = document.activeElement;
+    var hadSearchFocus = activeEl && activeEl.id === "fleet-search";
+    var selStart = hadSearchFocus ? activeEl.selectionStart : null;
+    var selEnd = hadSearchFocus ? activeEl.selectionEnd : null;
+    panel.innerHTML = html;
+    var searchEl = document.getElementById("fleet-search");
+    if (searchEl) {
+      if (hadSearchFocus) {
+        searchEl.focus();
+        if (selStart != null && selEnd != null) {
+          try { searchEl.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
+      searchEl.addEventListener("input", function (ev) {
+        state.fleetSearch = ev.target.value;
+        renderFleetPanel(state.snapshot);
+      });
+    }
+    panel.querySelectorAll("[data-fleet-filter]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.fleetFilter = btn.getAttribute("data-fleet-filter") || "all";
+        renderFleetPanel(state.snapshot);
+      });
+    });
+  }
+
+  function renderUnchartedPanel(snap) {
+    var discovered = snap.discovered || [];
+    var uncharted = discovered.filter(function (d) { return d.origin !== "managed"; });
+    var list = state.showAllDiscovered ? discovered : uncharted;
+
+    var html =
+      '<div class="banner-notice">' +
+        '<strong>Uncharted Waters Radar:</strong> Poseidon inspects your provider fleet to surface VMs created outside Poseidon (such as Boat Dashboard sandboxes) and orphaned Poseidon VMs so they never silently drain your concurrency slots or wallet credits.' +
+      '</div>' +
+      '<div class="toolbar">' +
+        '<div class="filter-group">' +
+          '<button type="button" class="filter-pill ' + (!state.showAllDiscovered ? "active" : "") + '" data-disc-mode="uncharted">External &amp; Orphan (' + uncharted.length + ')</button>' +
+          '<button type="button" class="filter-pill ' + (state.showAllDiscovered ? "active" : "") + '" data-disc-mode="all">All Discovered VMs (' + discovered.length + ')</button>' +
+        '</div>' +
+      '</div>';
+
+    if (list.length === 0) {
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>No Uncharted VMs Detected</h3>' +
+          '<p>All remote sandboxes are accounted for. Run <code>poseidon discover --json</code> anytime to rescan your provider.</p>' +
+        '</div>';
+    } else {
+      html += '<div class="card-grid">' + list.map(function (d) {
+        var vm = d.vm || {};
+        var isExternal = d.origin === "external";
+        var isOrphan = d.origin === "orphan_managed";
+        var crestBadge = isExternal
+          ? '<span class="badge badge-cyan">⌖ External VM</span>'
+          : (isOrphan ? '<span class="badge badge-warn">▲ Orphan Poseidon VM</span>' : '<span class="badge badge-running">Ψ Managed</span>');
+        var cardClass = isExternal ? "external-highlight" : (isOrphan ? "orphan-highlight" : "");
+        var adoptSlug = slugify(vm.name || vm.id || "vm");
+        var adoptCmd = "poseidon discover --adopt " + (vm.id || "") + " --as " + adoptSlug;
+
+        return (
+          '<article class="sanctuary-card ' + cardClass + '">' +
+            '<div class="card-head">' +
+              '<div>' +
+                '<h3 class="card-title">' + escHtml(vm.name || vm.id || "Unnamed VM") + '</h3>' +
+                '<div class="card-ids">' + escHtml(vm.id || "--") + ' · ' + escHtml(vm.provider || "boat") + '</div>' +
+              '</div>' +
+              '<div class="badge-row">' +
+                crestBadge +
+                '<span class="badge ' + machineBadgeClass(vm.state) + '">' + escHtml(vm.state || "unknown") + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="meta-grid">' +
+              '<div><span class="meta-item-label">Compute Tier</span><span class="meta-item-val">' + escHtml(vm.vmType || "default") + ' · ' + escHtml(vm.vcpu || 0) + ' vCPU / ' + escHtml(vm.memoryGb || 0) + ' GB</span></div>' +
+              '<div><span class="meta-item-label">Created</span><span class="meta-item-val">' + escHtml(fmtTimestamp(vm.createdAt)) + '</span></div>' +
+              '<div><span class="meta-item-label">Environment / Team</span><span class="meta-item-val">' + escHtml(vm.environment || vm.teamName || "default") + '</span></div>' +
+              '<div><span class="meta-item-label">Health</span><span class="meta-item-val">' + escHtml(vm.health || "ok") + '</span></div>' +
+            '</div>' +
+            (d.note ? '<div class="kpi-sub" style="margin-top:0;">' + escHtml(d.note) + '</div>' : '') +
+            (d.origin !== "managed"
+              ? ('<div class="cmd-strip">' +
+                  '<div class="cmd-row"><code class="cmd-code">' + escHtml(adoptCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(adoptCmd) + '">Copy Adopt</button></div>' +
+                '</div>')
+              : ('<div class="receipt-box">Tracked by session <strong>' + escHtml(d.sessionName || d.sessionId || "managed") + '</strong></div>')) +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+
+    var panel = document.getElementById("panel-uncharted");
+    panel.innerHTML = html;
+    panel.querySelectorAll("[data-disc-mode]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.showAllDiscovered = btn.getAttribute("data-disc-mode") === "all";
+        renderUnchartedPanel(state.snapshot);
+      });
+    });
+  }
+
+  function renderTelemetryPanel(snap) {
+    var metrics = snap.metrics || [];
+    var historyMap = snap.metricsHistory || {};
+    var thresholds = (snap.budgetPolicy && snap.budgetPolicy.thresholds) || { cpuWarnPct: 90, memWarnPct: 85, diskWarnPct: 85 };
+
+    var html =
+      '<div class="banner-notice">' +
+        '<strong>Olympian Telemetry Thresholds:</strong> Alert beacons trigger at CPU &ge; ' + escHtml(thresholds.cpuWarnPct) + '%, RAM &ge; ' + escHtml(thresholds.memWarnPct) + '%, Disk &ge; ' + escHtml(thresholds.diskWarnPct) + '%.' +
+      '</div>';
+
+    if (metrics.length === 0) {
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>No Telemetry Samples Captured Yet</h3>' +
+          '<p>Run <code>poseidon metrics --json</code> while VMs are running to collect CPU, RAM, Disk, load, and sparkline telemetry.</p>' +
+        '</div>';
+    } else {
+      html += '<div class="card-grid">' + metrics.map(function (m) {
+        var hist = historyMap[m.vmId] || historyMap[m.sessionId] || [];
+        var cpuSeries = hist.map(function (p) { return Number(p.cpuPct) || 0; });
+        var memSeries = hist.map(function (p) { return Number(p.memPct) || 0; });
+        var diskSeries = hist.map(function (p) { return Number(p.diskPct) || 0; });
+        if (cpuSeries.length === 0) {
+          cpuSeries = [Number(m.cpuPct) || 0];
+          memSeries = [Number(m.memPct) || 0];
+          diskSeries = [Number(m.diskPct) || 0];
+        }
+
+        var alerts = Array.isArray(m.alerts) ? m.alerts.slice() : [];
+        if ((Number(m.cpuPct) || 0) >= thresholds.cpuWarnPct && alerts.indexOf("cpu_high") === -1) alerts.push("CPU >= " + thresholds.cpuWarnPct + "%");
+        if ((Number(m.memPct) || 0) >= thresholds.memWarnPct && alerts.indexOf("mem_high") === -1) alerts.push("RAM >= " + thresholds.memWarnPct + "%");
+        if ((Number(m.diskPct) || 0) >= thresholds.diskWarnPct && alerts.indexOf("disk_high") === -1) alerts.push("Disk >= " + thresholds.diskWarnPct + "%");
+
+        var load1 = m.load1m || m.load_1m || "0.00";
+        var load5 = m.load5m || m.load_5m || "0.00";
+        var load15 = m.load15m || m.load_15m || "0.00";
+
+        var alertTags = alerts.length
+          ? '<div class="badge-row">' + alerts.map(function (a) { return '<span class="badge badge-crit">▲ ' + escHtml(a) + '</span>'; }).join("") + '</div>'
+          : '<div class="badge-row"><span class="badge badge-running">Nominal Pelagic Vitals</span></div>';
+
+        return (
+          '<article class="sanctuary-card">' +
+            '<div class="card-head">' +
+              '<div>' +
+                '<h3 class="card-title">' + escHtml(m.name || m.vmId) + '</h3>' +
+                '<div class="card-ids">' + escHtml(m.vmId) + ' · ' + escHtml(m.provider) + ' · Sampled ' + escHtml(fmtTimestamp(m.sampledAt)) + '</div>' +
+              '</div>' +
+              '<span class="badge ' + machineBadgeClass(m.state) + '">' + escHtml(m.state || "running") + '</span>' +
+            '</div>' +
+            alertTags +
+            '<div class="gauge-row">' +
+              renderRadialGauge("CPU", m.cpuPct, (m.vcpu || 0) + " vCPU", thresholds.cpuWarnPct) +
+              renderRadialGauge("RAM", m.memPct, (m.memUsedMb || 0) + "/" + (m.memTotalMb || 0) + " MB", thresholds.memWarnPct) +
+              renderRadialGauge("Disk", m.diskPct, (m.diskUsedMb || 0) + "/" + (m.diskTotalMb || 0) + " MB", thresholds.diskWarnPct) +
+            '</div>' +
+            '<div class="bar-metrics">' +
+              '<div>' +
+                '<div class="bar-row-head"><span>Memory Pressure</span><span style="font-family:var(--font-mono)">' + escHtml(m.memUsedMb || 0) + ' / ' + escHtml(m.memTotalMb || 0) + ' MB (' + escHtml(m.memPct || 0) + '%)</span></div>' +
+                '<div class="bar-track"><div class="bar-fill" style="width:' + Math.min(100, Number(m.memPct) || 0) + '%;background:linear-gradient(90deg,#14B8A6,#22D3EE);"></div></div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="bar-row-head"><span>Disk Allocation</span><span style="font-family:var(--font-mono)">' + escHtml(m.diskUsedMb || 0) + ' / ' + escHtml(m.diskTotalMb || 0) + ' MB (' + escHtml(m.diskPct || 0) + '%)</span></div>' +
+                '<div class="bar-track"><div class="bar-fill" style="width:' + Math.min(100, Number(m.diskPct) || 0) + '%;background:linear-gradient(90deg,#D4AF37,#F3D98B);"></div></div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="meta-grid">' +
+              '<div><span class="meta-item-label">Load Avg (1/5/15m)</span><span class="meta-item-val">' + escHtml(load1) + ' / ' + escHtml(load5) + ' / ' + escHtml(load15) + '</span></div>' +
+              '<div><span class="meta-item-label">Uptime &amp; Procs</span><span class="meta-item-val">' + escHtml(fmtDuration(m.uptimeSeconds)) + ' · ' + escHtml(m.processCount || 0) + ' procs</span></div>' +
+              '<div><span class="meta-item-label">Est. VM Compute</span><span class="meta-item-val">' + escHtml(fmtCents(m.estimatedCostCents)) + ' (' + escHtml(fmtCents(m.hourlyRateCents)) + '/hr)</span></div>' +
+              '<div><span class="meta-item-label">Metered Usage</span><span class="meta-item-val">' + escHtml(fmtDuration(m.usageSeconds)) + '</span></div>' +
+            '</div>' +
+            '<div class="spark-grid">' +
+              renderSparkline("CPU Trend", cpuSeries, "#22D3EE") +
+              renderSparkline("RAM Trend", memSeries, "#14B8A6") +
+              renderSparkline("Disk Trend", diskSeries, "#D4AF37") +
+            '</div>' +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+
+    document.getElementById("panel-telemetry").innerHTML = html;
+  }
+
+  function renderHeraldPanel(snap) {
+    var records = (snap.notifications || []).slice().reverse();
+    var filtered = records.filter(function (rec) {
+      var sev = String((rec.event && rec.event.severity) || "info").toLowerCase();
+      if (state.heraldFilter === "crit") return sev === "critical" || sev === "error";
+      if (state.heraldFilter === "warn") return sev === "warning" || sev === "warn";
+      if (state.heraldFilter === "success") return sev === "success" || sev === "ok";
+      if (state.heraldFilter === "info") return sev === "info";
+      return true;
+    });
+
+    var filters = [
+      { id: "all", label: "All Events (" + records.length + ")" },
+      { id: "crit", label: "Critical / Error" },
+      { id: "warn", label: "Warnings" },
+      { id: "success", label: "Success" },
+      { id: "info", label: "Info" }
+    ];
+
+    var html =
+      '<div class="toolbar">' +
+        '<div class="filter-group">' +
+          filters.map(function (f) {
+            return '<button type="button" class="filter-pill ' + (state.heraldFilter === f.id ? "active" : "") + '" data-herald-filter="' + f.id + '">' + escHtml(f.label) + '</button>';
+          }).join("") +
+        '</div>' +
+      '</div>';
+
+    if (filtered.length === 0) {
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>Quiet Herald Sanctuary</h3>' +
+          '<p>Notifications for completed turns, <code>needs_auth</code> prompts, resource alerts, and merged PR auto-destroys will appear here.</p>' +
+        '</div>';
+    } else {
+      html += '<div class="herald-list">' + filtered.map(function (rec) {
+        var ev = rec.event || {};
+        var meta = severityMeta(ev.severity);
+        var delivered = Array.isArray(rec.channelsDelivered) ? rec.channelsDelivered : [];
+        var failed = Array.isArray(rec.channelsFailed) ? rec.channelsFailed : [];
+
+        return (
+          '<article class="herald-item">' +
+            '<div class="herald-crest ' + meta.cls + '" aria-label="' + meta.label + '">' + meta.glyph + '</div>' +
+            '<div>' +
+              '<div class="herald-top">' +
+                '<h3 class="herald-title">' + escHtml(ev.title || ev.eventType || "Poseidon Event") + '</h3>' +
+                '<span class="herald-time">' + escHtml(fmtTimestamp(ev.timestamp)) + '</span>' +
+              '</div>' +
+              '<p class="herald-body">' + escHtml(ev.body || "") + '</p>' +
+              '<div class="badge-row">' +
+                '<span class="badge badge-gold">' + escHtml(ev.eventType || "event") + '</span>' +
+                (ev.sessionName ? '<span class="badge badge-cyan">Session: ' + escHtml(ev.sessionName) + '</span>' : '') +
+                (ev.vmId ? '<span class="badge badge-muted">VM: ' + escHtml(ev.vmId) + '</span>' : '') +
+                delivered.map(function (ch) { return '<span class="badge badge-running">✓ ' + escHtml(ch) + '</span>'; }).join("") +
+                failed.map(function (ch) { return '<span class="badge badge-crit">✗ ' + escHtml(ch) + '</span>'; }).join("") +
+              '</div>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+
+    var panel = document.getElementById("panel-herald");
+    panel.innerHTML = html;
+    panel.querySelectorAll("[data-herald-filter]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.heraldFilter = btn.getAttribute("data-herald-filter") || "all";
+        renderHeraldPanel(state.snapshot);
+      });
+    });
+  }
+
+  function renderAll() {
+    var snap = state.snapshot;
+    if (!snap) return;
+
+    document.getElementById("generated-at").textContent = fmtTimestamp(snap.generatedAt);
+    document.getElementById("count-fleet").textContent = String((snap.sessions || []).length);
+    var unchartedLen = (snap.discovered || []).filter(function (d) { return d.origin !== "managed"; }).length;
+    document.getElementById("count-uncharted").textContent = String(unchartedLen);
+    document.getElementById("count-telemetry").textContent = String((snap.metrics || []).length);
+    document.getElementById("count-herald").textContent = String((snap.notifications || []).length);
+
+    renderKpis(snap);
+    renderFleetPanel(snap);
+    renderUnchartedPanel(snap);
+    renderTelemetryPanel(snap);
+    renderHeraldPanel(snap);
+  }
+
+  function setActiveTab(tabId) {
+    state.activeTab = tabId;
+    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+      var on = btn.getAttribute("data-tab") === tabId;
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach(function (p) {
+      p.classList.toggle("active", p.id === "panel-" + tabId);
+    });
+  }
+
+  function refreshFromApi() {
+    var dot = document.getElementById("poll-dot");
+    var label = document.getElementById("poll-label");
+    return fetch("/api/snapshot", { cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        state.snapshot = data;
+        if (dot) { dot.className = "live-dot"; }
+        if (label) { label.textContent = "Live Polling · 5s"; }
+        renderAll();
+      })
+      .catch(function () {
+        if (dot) { dot.className = "live-dot warn"; }
+        if (label) { label.textContent = "Reconnecting…"; }
+      });
+  }
+
+  function tickTtlBadges() {
+    document.querySelectorAll("[data-ttl-expires]").forEach(function (el) {
+      var exp = el.getAttribute("data-ttl-expires");
+      if (!exp) return;
+      var rem = remainingSecs(exp);
+      if (rem == null) return;
+      el.textContent = rem === 0 ? "Expired" : (fmtDuration(rem) + " left");
+    });
+  }
+
+  function init() {
+    var dataEl = document.getElementById("poseidon-data");
+    try {
+      state.snapshot = parseSnapshotText(dataEl ? dataEl.textContent : "{}");
+    } catch (e) {
+      state.snapshot = {
+        generatedAt: "",
+        sessions: [],
+        discovered: [],
+        metrics: [],
+        metricsHistory: {},
+        notifications: [],
+        budgetPolicy: { maxConcurrentVms: 2, warnRemainingMinutes: 15, thresholds: { cpuWarnPct: 90, memWarnPct: 85, diskWarnPct: 85 } },
+        accountLimits: null
+      };
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        setActiveTab(btn.getAttribute("data-tab") || "fleet");
+      });
+    });
+
+    document.body.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("[data-copy]") : null;
+      if (btn) {
+        copyText(btn.getAttribute("data-copy") || "");
+      }
+    });
+
+    var copyJsonBtn = document.getElementById("btn-copy-json");
+    if (copyJsonBtn) {
+      copyJsonBtn.addEventListener("click", function () {
+        copyText(JSON.stringify(state.snapshot, null, 2));
+      });
+    }
+
+    if (state.isHttp) {
+      var dot = document.getElementById("poll-dot");
+      var label = document.getElementById("poll-label");
+      var refreshBtn = document.getElementById("btn-refresh");
+      if (dot) dot.className = "live-dot";
+      if (label) label.textContent = "Live Polling · 5s";
+      if (refreshBtn) {
+        refreshBtn.style.display = "inline-flex";
+        refreshBtn.addEventListener("click", refreshFromApi);
+      }
+      setInterval(refreshFromApi, 5000);
+    }
+
+    renderAll();
+    setInterval(tickTtlBadges, 1000);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+</script>
+"##
+}

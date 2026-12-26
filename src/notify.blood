@@ -1,0 +1,624 @@
+/// Multi-channel notification engine for Poseidon.
+/// Dispatches alerts via Windows WinRT Toast / macOS osascript / Linux notify-send,
+/// terminal BEL + OSC 9/777 on stderr, Discord/Slack/generic JSON webhooks, and
+/// user-configured command hooks without ever crashing the orchestrator or polluting stdout.
+namespace poseidon.notify
+
+/// Checks whether `event_type` is suppressed by `cfg.muted_events`.
+pub fn is_event_muted(cfg: poseidon.types.NotifyConfig, event_type: str) -> bool {
+    let target = ascii_lower(event_type.trim())
+    for item in cfg.muted_events {
+        let m = ascii_lower(item.trim())
+        if m == "*" || m == "all" || m == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a safe, XML-escaped WinRT Toast script using native Windows 10/11
+/// `ToastNotificationManager` with zero external modules.
+/// The XML payload is Base64-encoded so untrusted input (including PowerShell 5.1
+/// Unicode smart quotes) never appears literally inside PowerShell string quotes.
+pub fn build_windows_toast_script(title: str, body: str) -> str {
+    let clean_title = sanitize_single_line(title)
+    let clean_body = sanitize_single_line(body)
+    let xml_title = xml_escape(clean_title)
+    let xml_body = xml_escape(clean_body)
+
+    let xml = std.bytes.Bytes.with_capacity(xml_title.len() + xml_body.len() + 128)
+    xml.push_str("<toast><visual><binding template=\"ToastGeneric\"><text>")
+    xml.push_str(xml_title)
+    xml.push_str("</text><text>")
+    xml.push_str(xml_body)
+    xml.push_str("</text></binding></visual></toast>")
+    let xml_str = xml.to_str() ?? "<toast><visual><binding template=\"ToastGeneric\"><text>Poseidon</text></binding></visual></toast>"
+    let xml_b64 = std.enc.base64_str(xml_str, std.enc.Base64.Standard)
+    let app_id = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+    let out = std.bytes.Bytes.with_capacity(xml_b64.len() + 512)
+    out.push_str("$$ErrorActionPreference = 'Stop'; ")
+    out.push_str("[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; ")
+    out.push_str("[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]; ")
+    out.push_str("$$xmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    out.push_str(xml_b64)
+    out.push_str("')); ")
+    out.push_str("$$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; ")
+    out.push_str("$$doc.LoadXml($$xmlText); ")
+    out.push_str("$$toast = [Windows.UI.Notifications.ToastNotification]::new($$doc); ")
+    out.push_str("$$appId = '")
+    out.push_str(app_id)
+    out.push_str("'; ")
+    out.push_str("[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($$appId).Show($$toast)")
+    out.to_str() ?? ""
+}
+
+/// Validates that a webhook URL starts with `http://` or `https://`, has a non-empty host,
+/// and contains no whitespace or ASCII control characters.
+pub fn is_valid_webhook_url(url: str) -> bool {
+    let trimmed = url.trim()
+    let low = ascii_lower(trimmed)
+    let prefix_len: u64 = if low.starts_with("https://") {
+        8
+    } else if low.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    if trimmed.len() <= prefix_len {
+        return false
+    }
+    if trimmed.byte(prefix_len) == '/' {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds the hardened `curl` argument list for webhook POST delivery, returning `.None`
+/// if `url` is not a valid `http://` or `https://` URL. Includes `-f` (`--fail`) so HTTP
+/// 4xx/5xx responses report failure and `--` before the URL to prevent option injection.
+pub fn build_webhook_curl_args(url: str, payload: str) -> Option<Vec<str>> {
+    let trimmed = url.trim()
+    if !is_valid_webhook_url(trimmed) {
+        return .None
+    }
+    .Some([
+        "-sS",
+        "-f",
+        "-m",
+        "5",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        payload.clone(),
+        "--",
+        trimmed,
+    ])
+}
+
+/// Builds a safe PowerShell command-hook script that Base64-encodes every `POSEIDON_*`
+/// event environment variable so untrusted text (including PowerShell 5.1 Unicode smart
+/// quotes) never appears literally inside PowerShell string quotes.
+pub fn build_windows_hook_script(hook_cmd: str, ev: poseidon.types.NotifyEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(hook_cmd.len() + 512)
+    ps_b64_assign(mut out, "POSEIDON_EVENT_TYPE", ev.event_type)
+    ps_b64_assign(mut out, "POSEIDON_EVENT_TITLE", ev.title)
+    ps_b64_assign(mut out, "POSEIDON_EVENT_BODY", ev.body)
+    ps_b64_assign(mut out, "POSEIDON_SESSION_ID", ev.session_id)
+    ps_b64_assign(mut out, "POSEIDON_VM_ID", ev.vm_id)
+    out.push_str(hook_cmd)
+    out.to_str() ?? ""
+}
+
+@derive(std.Json)
+priv struct WebhookEmbedField {
+    pub name: str
+    pub value: str
+    @std.Json(rename: "inline")
+    pub is_inline: bool
+}
+
+@derive(std.Json)
+priv struct WebhookEmbedFooter {
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct WebhookEmbed {
+    pub title: str
+    pub description: str
+    pub color: u64
+    pub fields: Vec<WebhookEmbedField>
+    pub footer: WebhookEmbedFooter
+    pub timestamp: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WebhookPayload {
+    pub content: str
+    pub text: str
+    pub event: str
+    pub title: str
+    pub body: str
+    pub session_id: str
+    pub session_name: str
+    pub vm_id: str
+    pub severity: str
+    pub color_hex: str
+    pub timestamp: str
+    pub embeds: Vec<WebhookEmbed>
+}
+
+/// Builds a JSON webhook body compatible with Discord (`content` + Aquatic-Olympian `embeds`),
+/// Slack (`text`), and generic webhook consumers (`event`, `title`, `body`, `sessionId`, `vmId`,
+/// `severity`, `timestamp`).
+pub fn build_webhook_payload(event: poseidon.types.NotifyEvent) -> str {
+    let sev = ascii_lower(event.severity.trim())
+    let (color_int, color_hex) = severity_color(sev)
+    let summary = build_summary_line(event.title, event.body)
+
+    let fields: Vec<WebhookEmbedField> = []
+    fields.push(WebhookEmbedField {
+        name: "Event",
+        value: event.event_type.clone(),
+        is_inline: true,
+    })
+    fields.push(WebhookEmbedField {
+        name: "Severity",
+        value: if event.severity.is_empty() { "info" } else { event.severity.clone() },
+        is_inline: true,
+    })
+    if !event.session_id.is_empty() {
+        let s_val = if event.session_name.is_empty() {
+            event.session_id.clone()
+        } else {
+            "${event.session_name} (${event.session_id})"
+        }
+        fields.push(WebhookEmbedField {
+            name: "Session",
+            value: s_val,
+            is_inline: true,
+        })
+    }
+    if !event.vm_id.is_empty() {
+        fields.push(WebhookEmbedField {
+            name: "VM",
+            value: event.vm_id.clone(),
+            is_inline: true,
+        })
+    }
+
+    let embed = WebhookEmbed {
+        title: "Ψ ${event.title}",
+        description: event.body.clone(),
+        color: color_int,
+        fields: fields,
+        footer: WebhookEmbedFooter { text: "Poseidon Olympian Orchestrator" },
+        timestamp: event.timestamp.clone(),
+    }
+
+    let embeds: Vec<WebhookEmbed> = []
+    embeds.push(embed)
+
+    let payload = WebhookPayload {
+        content: summary.clone(),
+        text: summary,
+        event: event.event_type.clone(),
+        title: event.title.clone(),
+        body: event.body.clone(),
+        session_id: event.session_id.clone(),
+        session_name: event.session_name.clone(),
+        vm_id: event.vm_id.clone(),
+        severity: if event.severity.is_empty() { "info" } else { event.severity.clone() },
+        color_hex: color_hex,
+        timestamp: event.timestamp.clone(),
+        embeds: embeds,
+    }
+    std.json.encode(payload)
+}
+
+/// Formats a terminal notification sequence emitting BEL plus sanitized OSC 9 and OSC 777
+/// sequences for modern terminal emulators (Windows Terminal, WezTerm, iTerm2, Kitty, VTE).
+pub fn format_osc_notification(title: str, body: str) -> str {
+    let safe_title = sanitize_osc_param(title, true)
+    let safe_body = sanitize_osc_param(body, false)
+
+    let out = std.bytes.Bytes.with_capacity(safe_title.len() * 2 + safe_body.len() * 2 + 32)
+    // Leading BEL
+    out.push_byte(7u8)
+    // OSC 9: ESC ] 9 ; <title>: <body> BEL
+    out.push_byte(27u8)
+    out.push_str("]9;")
+    out.push_str(safe_title)
+    if !safe_body.is_empty() {
+        out.push_str(": ")
+        out.push_str(safe_body)
+    }
+    out.push_byte(7u8)
+    // OSC 777: ESC ] 777 ; notify ; <title> ; <body> BEL
+    out.push_byte(27u8)
+    out.push_str("]777;notify;")
+    out.push_str(safe_title)
+    out.push_byte(';')
+    out.push_str(safe_body)
+    out.push_byte(7u8)
+    out.to_str() ?? ""
+}
+
+/// Live multi-channel notification layer backed by native OS toast APIs, stderr bell,
+/// curl webhook POSTs, and user command hooks.
+pub layer NotifierLive: poseidon.services.NotifyService needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    fn dispatch(config: poseidon.types.NotifyConfig, event: poseidon.types.NotifyEvent) -> poseidon.types.NotifyRecord {
+        let ev = normalize_event(event)
+        let id = poseidon.util.short_id("nt", ev.event_type)
+        let delivered: Vec<str> = []
+        let failed: Vec<str> = []
+
+        if !config.enabled || is_event_muted(config, ev.event_type) {
+            return poseidon.types.NotifyRecord {
+                id: id,
+                event: ev,
+                channels_delivered: delivered,
+                channels_failed: failed,
+            }
+        }
+
+        // Channel 1: Native desktop toast
+        if config.desktop_toast {
+            if send_desktop_toast(ev.title, ev.body) {
+                delivered.push("desktop_toast")
+            } else {
+                failed.push("desktop_toast")
+            }
+        }
+
+        // Channel 2: Terminal bell on stderr (never stdout)
+        if config.terminal_bell {
+            if send_terminal_bell(ev.title, ev.body) {
+                delivered.push("terminal_bell")
+            } else {
+                failed.push("terminal_bell")
+            }
+        }
+
+        // Channel 3: Webhook HTTP POST via curl
+        let webhook_url = config.webhook_url.trim()
+        if !webhook_url.is_empty() {
+            let payload = build_webhook_payload(ev)
+            if send_webhook(webhook_url, payload) {
+                delivered.push("webhook")
+            } else {
+                failed.push("webhook")
+            }
+        }
+
+        // Channel 4: User command hook with POSEIDON_* environment variables
+        let hook_cmd = config.command_hook.trim()
+        if !hook_cmd.is_empty() {
+            if run_command_hook(hook_cmd, ev) {
+                delivered.push("command_hook")
+            } else {
+                failed.push("command_hook")
+            }
+        }
+
+        poseidon.types.NotifyRecord {
+            id: id,
+            event: ev,
+            channels_delivered: delivered,
+            channels_failed: failed,
+        }
+    }
+}
+
+/// Deterministic in-memory notification layer for tests (never invokes OS toast, curl, or stdio).
+pub layer NotifierMemory: poseidon.services.NotifyService needs { std.sys.Clock } {
+    fn dispatch(config: poseidon.types.NotifyConfig, event: poseidon.types.NotifyEvent) -> poseidon.types.NotifyRecord {
+        let ev = normalize_event(event)
+        let id = poseidon.util.short_id("nt", ev.event_type)
+        let delivered: Vec<str> = []
+        let failed: Vec<str> = []
+
+        if !config.enabled || is_event_muted(config, ev.event_type) {
+            return poseidon.types.NotifyRecord {
+                id: id,
+                event: ev,
+                channels_delivered: delivered,
+                channels_failed: failed,
+            }
+        }
+
+        if config.desktop_toast {
+            delivered.push("desktop_toast")
+        }
+        if config.terminal_bell {
+            delivered.push("terminal_bell")
+        }
+        let webhook_url = config.webhook_url.trim()
+        if !webhook_url.is_empty() {
+            if is_valid_webhook_url(webhook_url) {
+                delivered.push("webhook")
+            } else {
+                failed.push("webhook")
+            }
+        }
+        if !config.command_hook.trim().is_empty() {
+            delivered.push("command_hook")
+        }
+
+        poseidon.types.NotifyRecord {
+            id: id,
+            event: ev,
+            channels_delivered: delivered,
+            channels_failed: failed,
+        }
+    }
+}
+
+priv fn normalize_event(event: poseidon.types.NotifyEvent) -> poseidon.types.NotifyEvent needs { std.sys.Clock } {
+    let ts = if event.timestamp.is_empty() {
+        poseidon.util.now_rfc3339()
+    } else {
+        event.timestamp.clone()
+    }
+    let sev = if event.severity.is_empty() {
+        "info"
+    } else {
+        event.severity.clone()
+    }
+    poseidon.types.NotifyEvent {
+        event_type: event.event_type.clone(),
+        severity: sev,
+        title: event.title.clone(),
+        body: event.body.clone(),
+        session_id: event.session_id.clone(),
+        session_name: event.session_name.clone(),
+        vm_id: event.vm_id.clone(),
+        timestamp: ts,
+    }
+}
+
+priv fn send_desktop_toast(title: str, body: str) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .Windows => {
+            let script = build_windows_toast_script(title, body)
+            let cmd = std.sys.command("powershell")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, script)
+            std.sys.timeout(mut cmd, 8_000_000_000)
+            run_process_ok(cmd)
+        },
+        .MacOs => {
+            let script = build_macos_osascript(title, body)
+            let cmd = std.sys.command("osascript")
+            std.sys.arg(mut cmd, "-e")
+            std.sys.arg(mut cmd, script)
+            std.sys.timeout(mut cmd, 8_000_000_000)
+            run_process_ok(cmd)
+        },
+        .Linux => {
+            let cmd = std.sys.command("notify-send")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, title)
+            std.sys.arg(mut cmd, body)
+            std.sys.timeout(mut cmd, 8_000_000_000)
+            run_process_ok(cmd)
+        },
+        .Wasm => false,
+    }
+}
+
+priv fn send_terminal_bell(title: str, body: str) -> bool needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(2) {
+        let seq = format_osc_notification(title, body)
+        std.sys.Stdio.write_err_bytes(seq) catch {
+            std.sys.IoError { .. } => return false
+        }
+        return true
+    }
+    let bel = std.bytes.Bytes.with_capacity(1)
+    bel.push_byte(7u8)
+    std.sys.Stdio.write_err_bytes(bel) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn send_webhook(url: str, payload: str) -> bool needs { std.sys.Process } {
+    let .Some(args) = build_webhook_curl_args(url, payload) else {
+        return false
+    }
+    let cmd = std.sys.command("curl")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    run_process_ok(cmd)
+}
+
+priv fn run_command_hook(hook_cmd: str, ev: poseidon.types.NotifyEvent) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .Windows => {
+            let script = build_windows_hook_script(hook_cmd, ev)
+            let cmd = std.sys.command("powershell")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, script)
+            std.sys.timeout(mut cmd, 10_000_000_000)
+            run_process_ok(cmd)
+        },
+        .MacOs | .Linux => {
+            let script = build_posix_hook_script(hook_cmd, ev)
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, script)
+            std.sys.timeout(mut cmd, 10_000_000_000)
+            run_process_ok(cmd)
+        },
+        .Wasm => false,
+    }
+}
+
+priv fn ps_b64_assign(mut out: std.bytes.Bytes, var_name: str, raw_val: str) {
+    let b64 = std.enc.base64_str(strip_nul(raw_val), std.enc.Base64.Standard)
+    out.push_str("$$env:")
+    out.push_str(var_name)
+    out.push_str(" = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    out.push_str(b64)
+    out.push_str("')); ")
+}
+
+priv fn strip_nul(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_posix_hook_script(hook_cmd: str, ev: poseidon.types.NotifyEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(hook_cmd.len() + 256)
+    out.push_str("export POSEIDON_EVENT_TYPE=")
+    out.push_str(poseidon.util.sh_quote(ev.event_type))
+    out.push_str(" POSEIDON_EVENT_TITLE=")
+    out.push_str(poseidon.util.sh_quote(ev.title))
+    out.push_str(" POSEIDON_EVENT_BODY=")
+    out.push_str(poseidon.util.sh_quote(ev.body))
+    out.push_str(" POSEIDON_SESSION_ID=")
+    out.push_str(poseidon.util.sh_quote(ev.session_id))
+    out.push_str(" POSEIDON_VM_ID=")
+    out.push_str(poseidon.util.sh_quote(ev.vm_id))
+    out.push_str("; ")
+    out.push_str(hook_cmd)
+    out.to_str() ?? ""
+}
+
+priv fn build_macos_osascript(title: str, body: str) -> str {
+    let esc_title = applescript_escape(sanitize_single_line(title))
+    let esc_body = applescript_escape(sanitize_single_line(body))
+    "display notification \"$esc_body\" with title \"$esc_title\""
+}
+
+priv fn run_process_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if out.timed_out {
+        return false
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn severity_color(sev: str) -> (u64, str) {
+    match sev {
+        "error" | "critical" | "failed" | "fail" => (15680580, "#EF4444"),
+        "warn" | "warning" | "attention" | "needs_auth" | "auth" => (13938487, "#D4AF37"),
+        _ => (959908, "#0EA5A4"),
+    }
+}
+
+priv fn build_summary_line(title: str, body: str) -> str {
+    if body.is_empty() {
+        return "Ψ $title"
+    }
+    "Ψ $title — $body"
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn applescript_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sanitize_single_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(' ')
+        } else if b < 32u8 || b == 127u8 {
+            // Strip raw terminal/control bytes
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sanitize_osc_param(s: str, forbid_semicolon: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(' ')
+        } else if b < 32u8 || b == 127u8 {
+            // Strip ESC (27), BEL (7), and other control characters
+        } else if forbid_semicolon && b == ';' {
+            out.push_byte(':')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

@@ -1,0 +1,104 @@
+/// Architectural service seams for Poseidon.
+/// Using Blood's native typed effect services lets every orchestrator workflow run
+/// identically against live OS/Boat/Git/T3 adapters and deterministic in-memory layers.
+namespace poseidon.services
+
+/// Sandbox provider seam (Boat primary, Docker portable, Mock test layer).
+pub service ProviderService {
+    fn provider_name() -> str
+    fn capabilities() -> poseidon.types.ProviderCapabilities
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError }
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError }
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError }
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError }
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError }
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError }
+    fn exec_vm(vm_id: str, command: str, cwd: str, timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError }
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError }
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError }
+    fn stop_vm(vm_id: str, exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError }
+    fn resume_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError }
+    fn extend_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError }
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError }
+    fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError }
+    fn host_port(vm_id: str, port: u64, is_public: bool, title: str) -> str fails { poseidon.types.PoseidonError }
+    fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str>
+}
+
+/// Validates that a provider satisfies all guarantees requested by an operation
+/// BEFORE allocating or billing any remote machine.
+pub fn enforce_capabilities(
+    provider: str,
+    caps: poseidon.types.ProviderCapabilities,
+    req: poseidon.types.ProviderRequirements,
+) fails { poseidon.types.PoseidonError } {
+    let missing: Vec<str> = []
+    if req.need_preserves_disk && !caps.preserves_disk {
+        missing.push("preservesDisk")
+    }
+    if req.need_ttl && !caps.supports_ttl {
+        missing.push("supportsTtl")
+    }
+    if req.need_private_tunnel && !caps.supports_private_tunnel {
+        missing.push("supportsPrivateTunnel")
+    }
+    if req.need_labels && !caps.supports_labels {
+        missing.push("supportsLabels")
+    }
+    if req.need_preview_host && !caps.supports_preview_host {
+        missing.push("supportsPreviewHost")
+    }
+    if req.need_no_env && !caps.supports_no_env {
+        missing.push("supportsNoEnv")
+    }
+    if !missing.is_empty() {
+        let joined = std.text.join(missing, ", ")
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider '$provider' lacks required capabilities: $joined",
+            "switch provider or relax required flags",
+        )
+    }
+}
+
+/// Local Git and merge-status seam.
+pub service GitService {
+    fn inspect_repo(cwd: str, base_ref: str) -> poseidon.types.GitPlanInfo fails { poseidon.types.PoseidonError }
+    fn create_bundle(repo_root: str, base_commit: str, out_bundle_path: str) fails { poseidon.types.PoseidonError }
+    fn import_bundle_ref(repo_root: str, bundle_path: str, local_ref: str) fails { poseidon.types.PoseidonError }
+    fn verify_restore_patch(repo_root: str, base_commit: str, patch_path: str, scratch_dir: str) -> bool fails { poseidon.types.PoseidonError }
+    fn check_merged(repo_root: str, branch: str, target_branch: str, check_pr: bool) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError }
+}
+
+/// Notification delivery seam (Windows Toast / Desktop / Webhook / Bell / Command Hook).
+pub service NotifyService {
+    fn dispatch(config: poseidon.types.NotifyConfig, event: poseidon.types.NotifyEvent) -> poseidon.types.NotifyRecord
+}
+
+test "enforce_capabilities rejects missing guarantees before provisioning" {
+    let limited = poseidon.types.ProviderCapabilities {
+        preserves_disk: false,
+        supports_ttl: false,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: false,
+        supports_metrics_exec: true,
+        supports_preview_host: false,
+        supports_no_env: true,
+    }
+    let req = poseidon.types.ProviderRequirements {
+        need_preserves_disk: true,
+        need_ttl: true,
+    }
+    let failed = try {
+        enforce_capabilities("docker", limited, req)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert failed
+}

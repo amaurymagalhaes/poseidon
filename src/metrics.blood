@@ -1,0 +1,470 @@
+/// CPU, memory, disk, load, and cost telemetry engine for remote sandboxes.
+/// Respects PLANO.md by querying stopped VMs strictly via metadata without waking them.
+namespace poseidon.metrics
+
+/// Single lightweight POSIX sh probe executed inside a running Linux VM via
+/// `ProviderService.exec_vm` to emit structured `KEY=VALUE` telemetry lines
+/// (two `/proc/stat` samples 200ms apart for CPU%, `/proc/loadavg`, `/proc/meminfo`,
+/// `df -Pk`, `/proc/uptime`, and `ps` process count).
+pub const METRICS_PROBE_SH: str = "CPU_PCT=\nif [ -r /proc/stat ]; then\n  read _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat\n  sleep 0.2 2>/dev/null || sleep 1\n  read _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat\n  w1=$${w1:-0}; q1=$${q1:-0}; sq1=$${sq1:-0}; st1=$${st1:-0}\n  w2=$${w2:-0}; q2=$${q2:-0}; sq2=$${sq2:-0}; st2=$${st2:-0}\n  t1=$$((u1 + n1 + s1 + i1 + w1 + q1 + sq1 + st1))\n  t2=$$((u2 + n2 + s2 + i2 + w2 + q2 + sq2 + st2))\n  id1=$$((i1 + w1))\n  id2=$$((i2 + w2))\n  dt=$$((t2 - t1))\n  did=$$((id2 - id1))\n  if [ \"$$dt\" -gt 0 ]; then\n    busy=$$((dt - did))\n    [ \"$$busy\" -lt 0 ] && busy=0\n    CPU_PCT=$$(( (busy * 100) / dt ))\n  fi\nfi\nif [ -n \"$$CPU_PCT\" ]; then\n  echo \"CPU_PCT=$$CPU_PCT\"\nfi\nif [ -r /proc/loadavg ]; then\n  read l1 l5 l15 _ < /proc/loadavg\n  echo \"LOAD=$$l1 $$l5 $$l15\"\nfi\nif [ -r /proc/meminfo ]; then\n  mt=0; ma=0; mf=0; mb=0; mc=0\n  while read k v _; do\n    case \"$$k\" in\n      MemTotal:) mt=$$v ;;\n      MemAvailable:) ma=$$v ;;\n      MemFree:) mf=$$v ;;\n      Buffers:) mb=$$v ;;\n      Cached:) mc=$$v ;;\n    esac\n  done < /proc/meminfo\n  if [ \"$$ma\" -eq 0 ] && [ \"$$mf\" -gt 0 ]; then\n    ma=$$((mf + mb + mc))\n  fi\n  echo \"MEM_TOTAL_KB=$$mt\"\n  echo \"MEM_AVAIL_KB=$$ma\"\nfi\ndf_line=$$( (df -Pk /home/user 2>/dev/null || df -Pk /) | tail -n 1 )\nset -- $$df_line\nif [ -n \"$$2\" ] && [ -n \"$$3\" ]; then\n  echo \"DISK_TOTAL_KB=$$2\"\n  echo \"DISK_USED_KB=$$3\"\nfi\nif [ -r /proc/uptime ]; then\n  read up _ < /proc/uptime\n  echo \"UPTIME_SECS=$${up%%.*}\"\nfi\nprocs=$$(ps -e --no-headers 2>/dev/null | wc -l | tr -d ' ')\nif [ -z \"$$procs\" ] || [ \"$$procs\" = \"0\" ]; then\n  procs=$$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')\nfi\necho \"PROCS=$${procs:-0}\"\n"
+
+/// Parses `KEY=VALUE` probe output safely into `VmMetrics`, computing MB/percent
+/// values and evaluating alert thresholds without ever panicking on partial or
+/// malformed probe output.
+pub fn parse_metrics_probe(
+    raw: str,
+    vm: poseidon.types.RemoteVm,
+    session_id: str,
+    sampled_at: str,
+    usage_seconds: u64,
+    cost_cents: u64,
+    thresholds: poseidon.types.ResourceThresholds,
+) -> poseidon.types.VmMetrics {
+    let cpu_pct: u64 = 0
+    let have_cpu: bool = false
+    let load_1m: str = "0.00"
+    let load_5m: str = "0.00"
+    let load_15m: str = "0.00"
+    let mem_total_kb: u64 = 0
+    let mem_avail_kb: u64 = 0
+    let have_mem_avail_kb: bool = false
+    let mem_used_kb_explicit: u64 = 0
+    let have_mem_used_kb: bool = false
+    let disk_total_kb: u64 = 0
+    let disk_used_kb: u64 = 0
+    let uptime_seconds: u64 = 0
+    let process_count: u64 = 0
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let eq_pos = line.find("=") catch {
+            NotFound => continue
+        }
+        let key_view: view str = line[0..eq_pos]
+        let val_view: view str = line[eq_pos + 1..line.len()]
+        let key = key_view.to_owned().trim()
+        let val = val_view.to_owned().trim()
+
+        if key == "CPU_PCT" {
+            if parse_u64_prefix(val) is .Some(v) {
+                cpu_pct = clamp_pct(v)
+                have_cpu = true
+            }
+        } else if key == "LOAD" {
+            let parts = split_ascii_ws(val)
+            if parts.len() >= 1 && is_valid_load_token(parts[0]) {
+                load_1m = parts[0].clone()
+            }
+            if parts.len() >= 2 && is_valid_load_token(parts[1]) {
+                load_5m = parts[1].clone()
+            }
+            if parts.len() >= 3 && is_valid_load_token(parts[2]) {
+                load_15m = parts[2].clone()
+            }
+        } else if key == "LOAD_1M" {
+            if is_valid_load_token(val) {
+                load_1m = val
+            }
+        } else if key == "LOAD_5M" {
+            if is_valid_load_token(val) {
+                load_5m = val
+            }
+        } else if key == "LOAD_15M" {
+            if is_valid_load_token(val) {
+                load_15m = val
+            }
+        } else if key == "MEM_TOTAL_KB" {
+            if parse_u64_prefix(val) is .Some(v) {
+                mem_total_kb = v
+            }
+        } else if key == "MEM_AVAIL_KB" {
+            if parse_u64_prefix(val) is .Some(v) {
+                mem_avail_kb = v
+                have_mem_avail_kb = true
+            }
+        } else if key == "MEM_USED_KB" {
+            if parse_u64_prefix(val) is .Some(v) {
+                mem_used_kb_explicit = v
+                have_mem_used_kb = true
+            }
+        } else if key == "DISK_TOTAL_KB" {
+            if parse_u64_prefix(val) is .Some(v) {
+                disk_total_kb = v
+            }
+        } else if key == "DISK_USED_KB" {
+            if parse_u64_prefix(val) is .Some(v) {
+                disk_used_kb = v
+            }
+        } else if key == "UPTIME_SECS" {
+            if parse_u64_prefix(val) is .Some(v) {
+                uptime_seconds = v
+            }
+        } else if key == "PROCS" {
+            if parse_u64_prefix(val) is .Some(v) {
+                process_count = v
+            }
+        }
+    }
+
+    if !have_cpu {
+        cpu_pct = load_fallback_cpu_pct(load_1m, vm.vcpu)
+    }
+
+    let mem_total_mb = mem_total_kb / 1024
+    let mem_used_kb: u64 = if mem_total_kb == 0 {
+        0
+    } else if have_mem_used_kb {
+        if mem_used_kb_explicit > mem_total_kb { mem_total_kb } else { mem_used_kb_explicit }
+    } else if have_mem_avail_kb {
+        let clamped_avail = if mem_avail_kb > mem_total_kb { mem_total_kb } else { mem_avail_kb }
+        mem_total_kb - clamped_avail
+    } else {
+        0
+    }
+    let mem_used_mb = mem_used_kb / 1024
+    let mem_pct = pct_clamped(mem_used_kb, mem_total_kb)
+
+    let disk_total_mb = disk_total_kb / 1024
+    let clamped_disk_used_kb = if disk_total_kb == 0 {
+        0
+    } else if disk_used_kb > disk_total_kb {
+        disk_total_kb
+    } else {
+        disk_used_kb
+    }
+    let disk_used_mb = clamped_disk_used_kb / 1024
+    let disk_pct = pct_clamped(clamped_disk_used_kb, disk_total_kb)
+
+    let alerts: Vec<str> = []
+    if cpu_pct >= thresholds.cpu_warn_pct {
+        alerts.push("cpu_high")
+    }
+    if mem_pct >= thresholds.mem_warn_pct {
+        alerts.push("mem_high")
+    }
+    if disk_pct >= thresholds.disk_warn_pct {
+        alerts.push("disk_high")
+    }
+
+    poseidon.types.VmMetrics {
+        session_id: session_id.clone(),
+        vm_id: vm.id.clone(),
+        name: vm.name.clone(),
+        provider: vm.provider.clone(),
+        state: vm.state.clone(),
+        sampled_at: sampled_at.clone(),
+        vcpu: vm.vcpu,
+        memory_gb: vm.memory_gb,
+        cpu_pct: cpu_pct,
+        load_1m: load_1m,
+        load_5m: load_5m,
+        load_15m: load_15m,
+        mem_used_mb: mem_used_mb,
+        mem_total_mb: mem_total_mb,
+        mem_pct: mem_pct,
+        disk_used_mb: disk_used_mb,
+        disk_total_mb: disk_total_mb,
+        disk_pct: disk_pct,
+        uptime_seconds: uptime_seconds,
+        process_count: process_count,
+        usage_seconds: usage_seconds,
+        estimated_cost_cents: cost_cents,
+        hourly_rate_cents: compute_hourly_rate_cents(vm),
+        alerts: alerts,
+    }
+}
+
+/// Collects live metrics and billing telemetry for a VM.
+/// Stopped or non-running VMs are NEVER executed against or woken: they return
+/// zeroed live utilization alongside VM specs (`vcpu`, `memory_gb`) and provider billing usage.
+pub fn collect_vm_metrics(
+    vm: poseidon.types.RemoteVm,
+    session_id: str,
+    thresholds: poseidon.types.ResourceThresholds,
+) -> poseidon.types.VmMetrics needs { poseidon.services.ProviderService, std.sys.Clock } {
+    let sampled_at = poseidon.util.now_rfc3339()
+    let (usage_secs, cost_cents) = poseidon.services.ProviderService.vm_usage_cents(vm.id) catch {
+        poseidon.types.PoseidonError { .. } => (0u64, 0u64)
+    }
+
+    if !is_vm_live_state(vm.state) {
+        return zeroed_vm_metrics(vm, session_id, sampled_at, usage_secs, cost_cents)
+    }
+
+    let caps = poseidon.services.ProviderService.capabilities()
+    if !caps.supports_metrics_exec {
+        return zeroed_vm_metrics(vm, session_id, sampled_at, usage_secs, cost_cents)
+    }
+
+    let probe_res = poseidon.services.ProviderService.exec_vm(vm.id, METRICS_PROBE_SH, "", 15) catch {
+        poseidon.types.PoseidonError { .. } => {
+            return zeroed_vm_metrics(vm, session_id, sampled_at, usage_secs, cost_cents)
+        }
+    }
+    if probe_res.timed_out {
+        return zeroed_vm_metrics(vm, session_id, sampled_at, usage_secs, cost_cents)
+    }
+    parse_metrics_probe(probe_res.stdout, vm, session_id, sampled_at, usage_secs, cost_cents, thresholds)
+}
+
+/// Renders a Unicode 8-level sparkline using `▁▂▃▄▅▆▇█` for percentage values (0..100).
+pub fn make_sparkline(values: Vec<u64>) -> str {
+    if values.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(values.len() * 3)
+    for v in values {
+        let clamped = clamp_pct(v)
+        let idx = (clamped * 7) / 100
+        let bar = match idx {
+            0 => "▁",
+            1 => "▂",
+            2 => "▃",
+            3 => "▄",
+            4 => "▅",
+            5 => "▆",
+            6 => "▇",
+            _ => "█",
+        }
+        out.push_str(bar)
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders a fixed-width Unicode progress meter bar like `██████░░░░` for `pct` (0..100).
+pub fn make_meter_bar(pct: u64, width: u64) -> str {
+    if width == 0 {
+        return ""
+    }
+    let clamped = clamp_pct(pct)
+    let filled: u64 = if clamped == 0 {
+        0
+    } else if clamped >= 100 {
+        width
+    } else {
+        let prod = std.u64.checked_mul(clamped, width) catch {
+            std.Overflow { .. } => {
+                let approx = (width / 100) * clamped
+                return render_meter_glyphs(if approx > width { width } else { approx }, width)
+            }
+        }
+        let plus_half = std.u64.checked_add(prod, 50) catch {
+            std.Overflow { .. } => prod
+        }
+        let f = plus_half / 100
+        if f > width { width } else { f }
+    }
+    render_meter_glyphs(filled, width)
+}
+
+priv fn render_meter_glyphs(filled: u64, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width * 3)
+    for i in 0..width {
+        if i < filled {
+            out.push_str("█")
+        } else {
+            out.push_str("░")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Projects a full `VmMetrics` snapshot into a compact historical `MetricSample`.
+pub fn to_metric_sample(m: poseidon.types.VmMetrics) -> poseidon.types.MetricSample {
+    poseidon.types.MetricSample {
+        sampled_at: m.sampled_at.clone(),
+        cpu_pct: m.cpu_pct,
+        mem_pct: m.mem_pct,
+        disk_pct: m.disk_pct,
+    }
+}
+
+priv fn zeroed_vm_metrics(
+    vm: poseidon.types.RemoteVm,
+    session_id: str,
+    sampled_at: str,
+    usage_seconds: u64,
+    cost_cents: u64,
+) -> poseidon.types.VmMetrics {
+    poseidon.types.VmMetrics {
+        session_id: session_id.clone(),
+        vm_id: vm.id.clone(),
+        name: vm.name.clone(),
+        provider: vm.provider.clone(),
+        state: vm.state.clone(),
+        sampled_at: sampled_at.clone(),
+        vcpu: vm.vcpu,
+        memory_gb: vm.memory_gb,
+        cpu_pct: 0,
+        load_1m: "0.00",
+        load_5m: "0.00",
+        load_15m: "0.00",
+        mem_used_mb: 0,
+        mem_total_mb: 0,
+        mem_pct: 0,
+        disk_used_mb: 0,
+        disk_total_mb: 0,
+        disk_pct: 0,
+        uptime_seconds: 0,
+        process_count: 0,
+        usage_seconds: usage_seconds,
+        estimated_cost_cents: cost_cents,
+        hourly_rate_cents: compute_hourly_rate_cents(vm),
+        alerts: [],
+    }
+}
+
+priv fn is_vm_live_state(state: str) -> bool {
+    let s = to_ascii_lower(state.trim())
+    s == "running" || s == "idle" || s == "ready" || s == "active"
+}
+
+priv fn compute_hourly_rate_cents(vm: poseidon.types.RemoteVm) -> u64 {
+    if vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") {
+        return 0
+    }
+    if vm.vm_type == "small" || vm.vm_type == "default" || vm.vm_type == "large" || vm.vm_type == "xlarge" {
+        return poseidon.util.estimated_vm_hourly_cents(vm.vm_type, 4)
+    }
+    let mult = if vm.billing_multiplier == 0 { 1 } else { vm.billing_multiplier }
+    4 * mult
+}
+
+priv fn clamp_pct(v: u64) -> u64 {
+    if v > 100 { 100 } else { v }
+}
+
+priv fn pct_clamped(used: u64, total: u64) -> u64 {
+    if total == 0 || used == 0 {
+        return 0
+    }
+    if used >= total {
+        return 100
+    }
+    let scaled = std.u64.checked_mul(used, 100) catch {
+        std.Overflow { .. } => {
+            let denom = total / 100
+            if denom == 0 { return 100 }
+            return clamp_pct(used / denom)
+        }
+    }
+    clamp_pct(scaled / total)
+}
+
+priv fn parse_u64_prefix(val: str) -> Option<u64> {
+    let t = val.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let end = loop (i: u64 = 0) {
+        if i >= t.len() { break i }
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            continue(i + 1)
+        }
+        break i
+    }
+    if end == 0 {
+        return .None
+    }
+    // Reject obvious garbage like "12abc", but allow decimal fraction "12.5" or trailing "%".
+    if end < t.len() {
+        let next_b = t.byte(end)
+        if next_b != '.' && next_b != '%' {
+            return .None
+        }
+    }
+    let digits_view: view str = t[0..end]
+    let digits = digits_view.to_owned()
+    try {
+        let n = std.num.parse_u64(digits)?
+        .Some(n)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn is_valid_load_token(tok: str) -> bool {
+    let t = tok.trim()
+    if t.is_empty() {
+        return false
+    }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            digits = digits + 1
+        } else if b == '.' {
+            dots = dots + 1
+            if dots > 1 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    digits > 0
+}
+
+priv fn load_fallback_cpu_pct(load_1m: str, vcpu: u64) -> u64 {
+    let load_val = std.num.parse_f64(load_1m) catch {
+        std.Malformed { .. } => return 0
+    }
+    if load_val <= 0.0 {
+        return 0
+    }
+    let cores = if vcpu > 0 { vcpu.to_f64() } else { 1.0 }
+    let pct_f = (load_val * 100.0) / cores
+    if pct_f >= 100.0 {
+        return 100
+    }
+    if pct_f <= 0.0 {
+        return 0
+    }
+    clamp_pct(pct_f.to_u64())
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    loop (i: u64 = 0) {
+        if i >= len {
+            break out
+        }
+        let start = loop (k: u64 = i) {
+            if k >= len || !is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        if start >= len {
+            break out
+        }
+        let end = loop (k: u64 = start) {
+            if k >= len || is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        let tok: view str = s[start..end]
+        out.push(tok.to_owned())
+        continue(end)
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

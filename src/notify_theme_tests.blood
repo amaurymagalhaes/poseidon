@@ -1,0 +1,678 @@
+/// Comprehensive unit tests for `poseidon.notify` and `poseidon.theme`.
+namespace poseidon.notify_theme_tests
+
+priv fn assert_no_ansi(text: str) {
+    for i in 0..text.len() {
+        assert text.byte(i) != 27u8
+    }
+}
+
+priv fn has_byte(text: str, target: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_pure_base64(s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '+' || b == '/' || b == '='
+        assert ok
+    }
+}
+
+priv fn sample_session() -> poseidon.types.SessionRecord {
+    poseidon.types.SessionRecord {
+        session_id: "ps_a1b2c3d4",
+        name: "oauth-fix",
+        provider: "boat",
+        vm_id: .Some("vm_olympus01"),
+        vm_size: "default",
+        machine: "running",
+        task: "idle",
+        repo_root: "C:\\work\\poseidon",
+        repo_name: "poseidon",
+        source_mode: "bundle",
+        base_ref: "HEAD",
+        base_commit: "9f4ed51b267819cd622c810e",
+        branch: "poseidon/oauth-fix",
+        project_id: .Some("proj_01"),
+        thread_id: .Some("thr_99"),
+        local_port: 19100,
+        remote_t3_port: 3773,
+        ttl_seconds: 7200,
+        expires_at: "2026-12-26T01:00:00Z",
+        created_at: "2026-12-25T23:00:00Z",
+        updated_at: "2026-12-25T23:10:00Z",
+        profile: "web-full",
+        auto_destroy_on_merge: true,
+        origin: .Managed,
+        last_export: .Some(poseidon.types.ExportReceipt {
+            receipt_id: "ex_00112233",
+            session_id: "ps_a1b2c3d4",
+            exported_at: "2026-12-25T23:09:00Z",
+            remote_head: "abcdef123456",
+            worktree_digest: "deadbeef01020304",
+            local_ref: "refs/poseidon/oauth-fix",
+            export_dir: "C:\\Users\\user\\.poseidon\\exports\\ps_a1b2c3d4",
+            commit_count: 3,
+            patch_bytes: 2048,
+            verified: true,
+        }),
+        preview_urls: ["https://preview.boat.dev/3000"],
+    }
+}
+
+priv fn sample_metrics() -> poseidon.types.VmMetrics {
+    poseidon.types.VmMetrics {
+        session_id: "ps_a1b2c3d4",
+        vm_id: "vm_olympus01",
+        name: "oauth-fix",
+        provider: "boat",
+        state: "running",
+        sampled_at: "2026-12-25T23:10:00Z",
+        vcpu: 4,
+        memory_gb: 8,
+        cpu_pct: 42,
+        load_1m: "1.25",
+        load_5m: "0.95",
+        load_15m: "0.70",
+        mem_used_mb: 3200,
+        mem_total_mb: 8192,
+        mem_pct: 39,
+        disk_used_mb: 12000,
+        disk_total_mb: 40000,
+        disk_pct: 30,
+        uptime_seconds: 1840,
+        process_count: 64,
+        usage_seconds: 1840,
+        estimated_cost_cents: 6,
+        hourly_rate_cents: 4,
+        alerts: ["Disk cache approaching threshold"],
+    }
+}
+
+priv fn sample_plan() -> poseidon.types.PlanRecord {
+    poseidon.types.PlanRecord {
+        plan_id: "pl_12345678",
+        name: "oauth-fix",
+        provider: "boat",
+        source_mode: "bundle",
+        repo_root: "C:\\work\\poseidon",
+        repo_name: "poseidon",
+        base_ref: "HEAD",
+        base_commit: "9f4ed51b267819cd622c810e",
+        target_branch: "poseidon/oauth-fix",
+        vm_size: "default",
+        ttl_seconds: 7200,
+        profile: "web-full",
+        auto_destroy_on_merge: true,
+        dirty_excluded: ["src/local_scratch.blood"],
+        untracked_excluded: ["notes.tmp"],
+        warnings: ["Bundle mode includes reachable Git history"],
+        estimated_hourly_cents: 4,
+        estimated_max_cents: 8,
+        created_at: "2026-12-25T23:00:00Z",
+    }
+}
+
+// ── Notification Engine Tests ────────────────────────────────────────────────
+
+test "build_windows_toast_script escapes XML metacharacters and Base64-encodes safely" {
+    let evil_title = "Alert <script>&\"'"
+    let evil_body = "VM 'alpha' < \"beta\" & $$(whoami)\nline2"
+    let script = poseidon.notify.build_windows_toast_script(evil_title, evil_body)
+
+    let expected_xml = "<toast><visual><binding template=\"ToastGeneric\"><text>Alert &lt;script&gt;&amp;&quot;&apos;</text><text>VM &apos;alpha&apos; &lt; &quot;beta&quot; &amp; $$(whoami) line2</text></binding></visual></toast>"
+    let expected_b64 = std.enc.base64_str(expected_xml, std.enc.Base64.Standard)
+
+    assert script.contains("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]")
+    assert script.contains("[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]")
+    assert script.contains("$$xmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains(expected_b64)
+    assert !script.contains("<script>")
+    assert !script.contains("whoami")
+    assert !script.contains("\n")
+    assert script.contains("CreateToastNotifier($$appId).Show($$toast)")
+}
+
+test "build_windows_toast_script neutralizes PowerShell 5.1 Unicode smart-quote injection" {
+    let payload_title = "’ ; Start-Process calc ; #"
+    let payload_body = "‘ ; whoami ; ‚ ; dir ; ‛ ; calc"
+    let script = poseidon.notify.build_windows_toast_script(payload_title, payload_body)
+
+    assert script.contains("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert !script.contains("Start-Process")
+    assert !script.contains("calc")
+    assert !script.contains("whoami")
+    assert !script.contains("’")
+    assert !script.contains("‘")
+    assert !script.contains("‚")
+    assert !script.contains("‛")
+
+    let marker = "FromBase64String('"
+    let start_idx = script.find(marker)?
+    let b64_start = start_idx + marker.len()
+    let end_idx = script.find_from("')", b64_start)?
+    let b64_view: view str = script[b64_start..end_idx]
+    let b64 = b64_view.to_owned()
+    assert !b64.is_empty()
+    assert_pure_base64(b64)
+}
+
+test "build_windows_hook_script Base64-encodes all event fields neutralizing smart-quote injection" {
+    let ev = poseidon.types.NotifyEvent {
+        event_type: "turn.’ ; Start-Process calc ; #",
+        severity: "warn",
+        title: "‘ ; Start-Process calc ; #",
+        body: "’ ; Start-Process calc ; #\n‚‛",
+        session_id: "ps_’ ; whoami",
+        session_name: "login",
+        vm_id: "vm_‘ ; dir",
+        timestamp: "2026-12-25T23:10:00Z",
+    }
+    let script = poseidon.notify.build_windows_hook_script("Write-Output ok", ev)
+
+    assert script.contains("$$env:POSEIDON_EVENT_TYPE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains("$$env:POSEIDON_EVENT_TITLE = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains("$$env:POSEIDON_EVENT_BODY = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains("$$env:POSEIDON_SESSION_ID = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains("$$env:POSEIDON_VM_ID = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+    assert script.contains(std.enc.base64_str(ev.event_type, std.enc.Base64.Standard))
+    assert script.contains(std.enc.base64_str(ev.title, std.enc.Base64.Standard))
+    assert script.contains(std.enc.base64_str(ev.body, std.enc.Base64.Standard))
+    assert script.contains(std.enc.base64_str(ev.session_id, std.enc.Base64.Standard))
+    assert script.contains(std.enc.base64_str(ev.vm_id, std.enc.Base64.Standard))
+    assert script.ends_with("Write-Output ok")
+
+    assert !script.contains("Start-Process")
+    assert !script.contains("calc")
+    assert !script.contains("whoami")
+    assert !script.contains("’")
+    assert !script.contains("‘")
+    assert !script.contains("‚")
+    assert !script.contains("‛")
+    assert !script.contains("\n")
+}
+
+test "webhook URL validation rejects unsafe schemes and hardens curl arguments" {
+    assert poseidon.notify.is_valid_webhook_url("https://hooks.example.test/poseidon")
+    assert poseidon.notify.is_valid_webhook_url("http://127.0.0.1:8080/hook")
+    assert !poseidon.notify.is_valid_webhook_url("file:///etc/passwd")
+    assert !poseidon.notify.is_valid_webhook_url("-X")
+    assert !poseidon.notify.is_valid_webhook_url("--config")
+    assert !poseidon.notify.is_valid_webhook_url("ftp://example.test/hook")
+    assert !poseidon.notify.is_valid_webhook_url("http://")
+    assert !poseidon.notify.is_valid_webhook_url("https:///no-host")
+    assert !poseidon.notify.is_valid_webhook_url("https://hooks.example.test/bad space")
+    assert !poseidon.notify.is_valid_webhook_url("https://hooks.example.test/bad\nline")
+
+    assert poseidon.notify.build_webhook_curl_args("file:///etc/passwd", "{}") == .None
+    assert poseidon.notify.build_webhook_curl_args("-X", "{}") == .None
+
+    let .Some(args) = poseidon.notify.build_webhook_curl_args("https://hooks.example.test/hook", "{\"ok\":true}") else {
+        assert false
+        return
+    }
+    let saw_fail: bool = false
+    for a in args {
+        if a == "-f" { saw_fail = true }
+    }
+    assert saw_fail
+    assert args.len() >= 2
+    assert args[args.len() - 2] == "--"
+    assert args[args.len() - 1] == "https://hooks.example.test/hook"
+
+    // Both NotifierMemory and NotifierLive fail invalid webhook URLs cleanly without invoking curl
+    provide { std.sys.Clock.Fixed, poseidon.notify.NotifierMemory } {
+        let ev = poseidon.types.NotifyEvent {
+            event_type: "turn.completed",
+            title: "Done",
+            body: "Test",
+        }
+        let bad_file = poseidon.types.NotifyConfig {
+            enabled: true,
+            desktop_toast: false,
+            terminal_bell: false,
+            webhook_url: "file:///etc/passwd",
+        }
+        let rec1 = poseidon.services.NotifyService.dispatch(bad_file, ev)
+        assert rec1.channels_delivered.is_empty()
+        assert rec1.channels_failed.len() == 1
+        assert rec1.channels_failed[0] == "webhook"
+
+        let bad_flag = poseidon.types.NotifyConfig {
+            enabled: true,
+            desktop_toast: false,
+            terminal_bell: false,
+            webhook_url: "-X",
+        }
+        let rec2 = poseidon.services.NotifyService.dispatch(bad_flag, ev)
+        assert rec2.channels_delivered.is_empty()
+        assert rec2.channels_failed.len() == 1
+        assert rec2.channels_failed[0] == "webhook"
+    }
+
+    provide { std.sys.Host, poseidon.notify.NotifierLive } {
+        let ev = poseidon.types.NotifyEvent {
+            event_type: "turn.completed",
+            title: "Done",
+            body: "Test",
+        }
+        let bad_live = poseidon.types.NotifyConfig {
+            enabled: true,
+            desktop_toast: false,
+            terminal_bell: false,
+            webhook_url: "file:///etc/passwd",
+        }
+        let rec = poseidon.services.NotifyService.dispatch(bad_live, ev)
+        assert rec.channels_delivered.is_empty()
+        assert rec.channels_failed.len() == 1
+        assert rec.channels_failed[0] == "webhook"
+    }
+}
+
+test "build_webhook_payload produces valid decodable JSON across severities" {
+    let info_ev = poseidon.types.NotifyEvent {
+        event_type: "turn.completed",
+        severity: "info",
+        title: "Turn \"Done\" \\ OK",
+        body: "Line 1\nLine 2 & verified",
+        session_id: "ps_01",
+        session_name: "login",
+        vm_id: "vm_01",
+        timestamp: "2026-12-25T23:10:00Z",
+    }
+    let info_json = poseidon.notify.build_webhook_payload(info_ev)
+    let val = std.json.decode<std.json.Value>(info_json)?
+
+    let .Some(ev_v) = val.get_view("event") else { assert false; return }
+    assert ev_v.as_str() == .Some("turn.completed")
+    let .Some(sid_v) = val.get_view("sessionId") else { assert false; return }
+    assert sid_v.as_str() == .Some("ps_01")
+    let .Some(vm_v) = val.get_view("vmId") else { assert false; return }
+    assert vm_v.as_str() == .Some("vm_01")
+    let .Some(hex_v) = val.get_view("colorHex") else { assert false; return }
+    assert hex_v.as_str() == .Some("#0EA5A4")
+    let .Some(content_v) = val.get_view("content") else { assert false; return }
+    assert content_v.is_str()
+    let .Some(text_v) = val.get_view("text") else { assert false; return }
+    assert text_v.is_str()
+    let .Some(embeds_v) = val.get_view("embeds") else { assert false; return }
+    assert embeds_v.is_array()
+    assert embeds_v.len() == 1
+    let .Some(e0) = embeds_v.at_view(0) else { assert false; return }
+    let .Some(col_v) = e0.get_view("color") else { assert false; return }
+    assert col_v.as_u64() == .Some(959908)
+
+    // Warn -> Olympian Gold (#D4AF37 = 13938487)
+    let warn_ev = poseidon.types.NotifyEvent {
+        event_type: "session.needs_auth",
+        severity: "warn",
+        title: "Auth Required",
+        body: "Run poseidon connect login",
+        timestamp: "2026-12-25T23:10:00Z",
+    }
+    let warn_val = std.json.decode<std.json.Value>(poseidon.notify.build_webhook_payload(warn_ev))?
+    let .Some(w_hex) = warn_val.get_view("colorHex") else { assert false; return }
+    assert w_hex.as_str() == .Some("#D4AF37")
+
+    // Error -> Kraken Crimson (#EF4444 = 15680580)
+    let err_ev = poseidon.types.NotifyEvent {
+        event_type: "vm.failed",
+        severity: "error",
+        title: "VM Crashed",
+        body: "Exit code 137",
+        timestamp: "2026-12-25T23:10:00Z",
+    }
+    let err_val = std.json.decode<std.json.Value>(poseidon.notify.build_webhook_payload(err_ev))?
+    let .Some(e_hex) = err_val.get_view("colorHex") else { assert false; return }
+    assert e_hex.as_str() == .Some("#EF4444")
+}
+
+test "format_osc_notification emits BEL plus OSC 9 and 777 safely" {
+    let raw_title = "Alert;Injected\nTitle"
+    let raw_body = "Done\r\nSafe"
+    let seq = poseidon.notify.format_osc_notification(raw_title, raw_body)
+
+    assert seq.len() > 10
+    assert seq.byte(0) == 7u8
+    assert seq.contains("]9;")
+    assert seq.contains("]777;notify;")
+    assert seq.contains("Alert:Injected Title")
+    assert !seq.contains("\n")
+    assert !seq.contains("\r")
+}
+
+test "is_event_muted filters exact, case-insensitive, and wildcard patterns" {
+    let cfg = poseidon.types.NotifyConfig {
+        muted_events: ["session.started", "Metric.Tick"],
+    }
+    assert poseidon.notify.is_event_muted(cfg, "session.started")
+    assert poseidon.notify.is_event_muted(cfg, "SESSION.STARTED")
+    assert poseidon.notify.is_event_muted(cfg, "metric.tick")
+    assert !poseidon.notify.is_event_muted(cfg, "turn.completed")
+
+    let mute_all = poseidon.types.NotifyConfig { muted_events: ["*"] }
+    assert poseidon.notify.is_event_muted(mute_all, "anything.here")
+
+    let empty_cfg = poseidon.types.NotifyConfig {}
+    assert !poseidon.notify.is_event_muted(empty_cfg, "turn.completed")
+}
+
+test "NotifierMemory dispatches enabled channels and respects mute and disabled flags" {
+    provide { std.sys.Clock.Fixed, poseidon.notify.NotifierMemory } {
+        let ev = poseidon.types.NotifyEvent {
+            event_type: "turn.completed",
+            severity: "info",
+            title: "Voyage Complete",
+            body: "All tests green",
+            session_id: "ps_01",
+            vm_id: "vm_01",
+        }
+
+        // All 4 channels active
+        let full_cfg = poseidon.types.NotifyConfig {
+            enabled: true,
+            desktop_toast: true,
+            terminal_bell: true,
+            webhook_url: "https://hooks.example.test/poseidon",
+            command_hook: "echo ok",
+        }
+        let rec = poseidon.services.NotifyService.dispatch(full_cfg, ev)
+        assert rec.id.starts_with("nt_")
+        assert !rec.event.timestamp.is_empty()
+        assert rec.channels_delivered.len() == 4
+        assert rec.channels_failed.is_empty()
+        assert rec.channels_delivered[0] == "desktop_toast"
+        assert rec.channels_delivered[1] == "terminal_bell"
+        assert rec.channels_delivered[2] == "webhook"
+        assert rec.channels_delivered[3] == "command_hook"
+
+        // Muted event delivers nothing
+        let muted_cfg = poseidon.types.NotifyConfig {
+            enabled: true,
+            desktop_toast: true,
+            terminal_bell: true,
+            muted_events: ["turn.completed"],
+        }
+        let muted_rec = poseidon.services.NotifyService.dispatch(muted_cfg, ev)
+        assert muted_rec.channels_delivered.is_empty()
+        assert muted_rec.channels_failed.is_empty()
+
+        // Disabled engine delivers nothing
+        let off_cfg = poseidon.types.NotifyConfig {
+            enabled: false,
+            desktop_toast: true,
+            terminal_bell: true,
+        }
+        let off_rec = poseidon.services.NotifyService.dispatch(off_cfg, ev)
+        assert off_rec.channels_delivered.is_empty()
+        assert off_rec.channels_failed.is_empty()
+    }
+}
+
+// ── Theme & Palette Tests ────────────────────────────────────────────────────
+
+test "Palette.detect honors no_color flag, NO_COLOR env, and TTY state" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert poseidon.theme.Palette.detect(false).color
+        assert !poseidon.theme.Palette.detect(true).color
+
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !poseidon.theme.Palette.detect(false).color
+
+        std.sys.Env.Test.unset("NO_COLOR")
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !poseidon.theme.Palette.detect(false).color
+
+        std.sys.Env.Test.set("FORCE_COLOR", "1")
+        assert poseidon.theme.Palette.detect(false).color
+    }
+}
+
+test "Palette with color false emits zero ANSI escape bytes across all renderers" {
+    let p = poseidon.theme.Palette { color: false }
+    assert p.reset().is_empty()
+
+    let banner = poseidon.theme.render_banner(p, "Sanctuary Ready")
+    assert_no_ansi(banner)
+    assert banner.contains("Ψ  P O S E I D O N")
+    assert banner.contains("Sanctuary Ready")
+
+    let help = poseidon.theme.render_help(p)
+    assert_no_ansi(help)
+    assert help.contains("doctor")
+    assert help.contains("plan")
+    assert help.contains("start")
+    assert help.contains("status")
+    assert help.contains("wait")
+    assert help.contains("send")
+    assert help.contains("connect")
+    assert help.contains("export")
+    assert help.contains("stop")
+    assert help.contains("resume")
+    assert help.contains("extend")
+    assert help.contains("destroy")
+    assert help.contains("list")
+    assert help.contains("discover")
+    assert help.contains("adopt")
+    assert help.contains("reconcile")
+    assert help.contains("merge-watch")
+    assert help.contains("metrics")
+    assert help.contains("top")
+    assert help.contains("preview")
+    assert help.contains("profile")
+    assert help.contains("profiles")
+    assert help.contains("budget")
+    assert help.contains("limits")
+    assert help.contains("notify")
+    assert help.contains("dashboard")
+    assert help.contains("--json")
+    assert help.contains("INTERVENTION")
+
+    let checks: Vec<poseidon.types.DoctorCheck> = [
+        poseidon.types.DoctorCheck { name: "boat", status: "ok", detail: "CLI ready", version: "0.9.1" },
+        poseidon.types.DoctorCheck { name: "git", status: "warn", detail: "no origin remote", hint: "use --source bundle" },
+        poseidon.types.DoctorCheck { name: "t3", status: "fail", detail: "not found", hint: "install t3 CLI" },
+    ]
+    let doc = poseidon.theme.render_doctor(p, checks)
+    assert_no_ansi(doc)
+    assert doc.contains("boat")
+    assert doc.contains("use --source bundle")
+
+    let plan_txt = poseidon.theme.render_plan(p, sample_plan())
+    assert_no_ansi(plan_txt)
+    assert plan_txt.contains("pl_12345678")
+    assert plan_txt.contains("src/local_scratch.blood")
+    assert plan_txt.contains("poseidon start --plan pl_12345678")
+
+    let card = poseidon.theme.render_session_card(p, sample_session(), .Some(sample_metrics()), 600, 6600)
+    assert_no_ansi(card)
+    assert card.contains("oauth-fix")
+    assert card.contains("thr_99")
+    assert card.contains("ex_00112233")
+    assert card.contains("19100")
+
+    let sessions: Vec<poseidon.types.SessionRecord> = [sample_session()]
+    let discovered: Vec<poseidon.types.DiscoveredVm> = [
+        poseidon.types.DiscoveredVm {
+            vm: poseidon.types.RemoteVm {
+                id: "vm_ext99",
+                provider: "boat",
+                name: "dashboard-box",
+                state: "running",
+                vcpu: 4,
+                memory_gb: 8,
+            },
+            origin: .External,
+            note: "Created outside Poseidon",
+        },
+        poseidon.types.DiscoveredVm {
+            vm: poseidon.types.RemoteVm {
+                id: "vm_orph77",
+                provider: "boat",
+                name: "lost-task",
+                state: "stopped",
+                vcpu: 2,
+                memory_gb: 4,
+            },
+            origin: .OrphanManaged,
+            note: "Managed label found without index entry",
+        },
+    ]
+    let fleet = poseidon.theme.render_fleet_table(p, sessions, discovered)
+    assert_no_ansi(fleet)
+    assert fleet.contains("oauth-fix")
+    assert fleet.contains("vm_ext99")
+    assert fleet.contains("poseidon adopt vm_ext99 --name dashboard-box")
+    assert fleet.contains("[👁 EXTERNAL]")
+    assert fleet.contains("[⚠ ORPHAN]")
+
+    let items: Vec<poseidon.types.VmMetrics> = [sample_metrics()]
+    let hist: Map<str, Vec<poseidon.types.MetricSample>> = Map.new()
+    hist.insert(
+        "vm_olympus01",
+        [
+            poseidon.types.MetricSample { sampled_at: "t1", cpu_pct: 5, mem_pct: 20, disk_pct: 30 },
+            poseidon.types.MetricSample { sampled_at: "t2", cpu_pct: 45, mem_pct: 40, disk_pct: 30 },
+            poseidon.types.MetricSample { sampled_at: "t3", cpu_pct: 95, mem_pct: 60, disk_pct: 30 },
+        ],
+    )
+    let board = poseidon.theme.render_metrics_board(p, items, hist)
+    assert_no_ansi(board)
+    assert board.contains("vm_olympus01")
+    assert board.contains("Trend CPU:")
+    assert board.contains("Disk cache approaching threshold")
+
+    let ncfg = poseidon.types.NotifyConfig { muted_events: ["debug.ping"] }
+    let nrecs: Vec<poseidon.types.NotifyRecord> = [
+        poseidon.types.NotifyRecord {
+            id: "nt_01",
+            event: poseidon.types.NotifyEvent {
+                event_type: "turn.completed",
+                severity: "info",
+                title: "Done",
+                body: "Tests passed",
+                timestamp: "2026-12-25T23:10:00Z",
+            },
+            channels_delivered: ["desktop_toast", "terminal_bell"],
+        },
+    ]
+    let ntxt = poseidon.theme.render_notifications(p, nrecs, ncfg)
+    assert_no_ansi(ntxt)
+    assert ntxt.contains("nt_01")
+    assert ntxt.contains("desktop_toast")
+
+    let profs: Vec<poseidon.types.ProfileSpec> = [
+        poseidon.types.ProfileSpec {
+            name: "web",
+            title: "Web Fullstack",
+            description: "Node + Postgres preview environment",
+            vm_size: "default",
+            ttl_seconds: 7200,
+            default_ports: [3000, 5432],
+            auto_destroy_on_merge: true,
+            builtin: true,
+        },
+    ]
+    let ptxt = poseidon.theme.render_profiles(p, profs)
+    assert_no_ansi(ptxt)
+    assert ptxt.contains("web")
+    assert ptxt.contains("3000, 5432")
+
+    let err_txt = poseidon.theme.render_error(
+        p,
+        poseidon.types.err_intervention("needs_auth", "Agent requires OAuth login", "poseidon connect oauth-fix"),
+    )
+    assert_no_ansi(err_txt)
+    assert err_txt.contains("needs_auth")
+    assert err_txt.contains("exit=2")
+    assert err_txt.contains("poseidon connect oauth-fix")
+
+    assert_no_ansi(poseidon.theme.status_sigil(p, "running"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "stopped"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "needs_auth"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "waiting_input"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "waiting_for_input"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "delivery_unknown"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "external"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "merged"))
+    assert_no_ansi(poseidon.theme.status_sigil(p, "merged_and_destroyed"))
+    assert poseidon.theme.status_sigil(p, "waiting_input") == poseidon.theme.status_sigil(p, "waiting_for_input")
+    assert poseidon.theme.status_sigil(p, "waiting_input").contains("INPUT")
+    assert poseidon.theme.status_sigil(p, "delivery_unknown").contains("DELIVERY")
+    assert poseidon.theme.status_sigil(p, "merged_and_destroyed").contains("MERGED")
+}
+
+test "render_metrics_board excludes stopped and destroyed VMs from active Fleet Burn Rate" {
+    let p = poseidon.theme.Palette { color: false }
+    let running_vm = sample_metrics()
+    let stopped_vm = poseidon.types.VmMetrics {
+        session_id: "ps_stopped01",
+        vm_id: "vm_stopped01",
+        name: "paused-task",
+        provider: "boat",
+        state: "stopped",
+        sampled_at: "2026-12-25T23:10:00Z",
+        vcpu: 8,
+        memory_gb: 16,
+        estimated_cost_cents: 12,
+        hourly_rate_cents: 8,
+    }
+    let destroyed_vm = poseidon.types.VmMetrics {
+        session_id: "ps_gone01",
+        vm_id: "vm_gone01",
+        name: "merged-task",
+        provider: "boat",
+        state: "destroyed",
+        sampled_at: "2026-12-25T23:10:00Z",
+        vcpu: 16,
+        memory_gb: 32,
+        estimated_cost_cents: 10,
+        hourly_rate_cents: 20,
+    }
+    let items: Vec<poseidon.types.VmMetrics> = [running_vm, stopped_vm, destroyed_vm]
+    let hist: Map<str, Vec<poseidon.types.MetricSample>> = Map.new()
+    let board = poseidon.theme.render_metrics_board(p, items, hist)
+
+    assert_no_ansi(board)
+    // Active burn rate includes ONLY the running VM ($0.04/hr), excluding stopped ($0.08/hr) & destroyed ($0.20/hr)
+    assert board.contains("Fleet Burn Rate: $$0.04/hr")
+    // Total accrued still sums all 3 VMs (6 + 12 + 10 = 28 cents = $0.28)
+    assert board.contains("Total Accrued: $$0.28")
+}
+
+test "Palette with color true emits Olympian Gold, Aegean Teal, Kraken Crimson, and Trident" {
+    let p = poseidon.theme.Palette { color: true }
+
+    let banner = poseidon.theme.render_banner(p, "Aegean Sanctuary")
+    assert has_byte(banner, 27u8)
+    assert banner.contains("38;2;212;175;55m")
+    assert banner.contains("38;2;14;165;164m")
+    assert banner.contains("Ψ")
+
+    let err_box = poseidon.theme.render_error(
+        p,
+        poseidon.types.err_conflict("budget_exceeded", "Max concurrent VMs reached", "poseidon stop <session>"),
+    )
+    assert has_byte(err_box, 27u8)
+    assert err_box.contains("38;2;239;68;68m")
+    assert err_box.contains("budget_exceeded")
+    assert err_box.contains("poseidon stop <session>")
+
+    assert p.gold("Ψ").contains("38;2;212;175;55m")
+    assert p.teal("wave").contains("38;2;14;165;164m")
+    assert p.cyan("foam").contains("38;2;103;232;249m")
+    assert p.emerald("ok").contains("38;2;52;211;153m")
+    assert p.amber("warn").contains("38;2;245;158;11m")
+    assert p.crimson("err").contains("38;2;239;68;68m")
+    assert has_byte(p.reset(), 27u8)
+}

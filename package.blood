@@ -1,0 +1,8 @@
+/// Poseidon — Olympian Remote Worktree Sandbox Orchestrator for T3 Code & AI Agents.
+/// Written in pure Blood with zero `unsafe`, typed effects, and native Windows/POSIX execution.
+Package {
+    name: "poseidon"
+    version: "0.1.0"
+    src: "src"
+    entry: "poseidon.main"
+}

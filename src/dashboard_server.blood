@@ -1,0 +1,151 @@
+/// Lightweight, zero-dependency loopback HTTP server for the Aquatic-Olympian Dashboard.
+/// Strictly binds 127.0.0.1 (never public interfaces) and serves `/` (HTML) + `/api/snapshot` (JSON).
+namespace poseidon.dashboard_server
+
+/// Parses the request path from the first line of an HTTP/1.x request.
+pub fn parse_http_request_path(raw: str) -> str {
+    let lines = raw.lines()
+    if lines.is_empty() { return "/" }
+    let first = lines[0].trim()
+    let parts = first.split(" ")
+    if parts.len() < 2 { return "/" }
+    let target = parts[1].trim()
+    let q = target.find("?") catch {
+        NotFound { .. } => return target.clone()
+    }
+    let path_only: view str = target[0..q]
+    path_only.to_owned()
+}
+
+/// Builds a complete HTTP/1.1 response with Content-Length and safe headers.
+pub fn build_http_response(status: str, content_type: str, body: str) -> str {
+    let body_len = body.len()
+    let resp: str = "HTTP/1.1 $status\r\n"
+    resp.push("Content-Type: $content_type\r\n")
+    resp.push("Content-Length: $body_len\r\n")
+    resp.push("Cache-Control: no-store\r\n")
+    resp.push("X-Content-Type-Options: nosniff\r\n")
+    resp.push("Connection: close\r\n")
+    resp.push("\r\n")
+    resp.push(body)
+    resp
+}
+
+/// Routes a single HTTP path against a live snapshot supplier callback.
+pub fn route_dashboard_request(
+    path: str,
+    build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+) -> str {
+    if path == "/api/snapshot" || path == "/api/state" {
+        return match build_snapshot() {
+            .Ok(snap) => build_http_response("200 OK", "application/json; charset=utf-8", std.json.encode(snap)),
+            .Err(err) => {
+                let err_json = "{\"ok\":false,\"error\":${std.json.encode(err.message)}}"
+                build_http_response("500 Internal Server Error", "application/json; charset=utf-8", err_json)
+            },
+        }
+    }
+    if path == "/health" {
+        return build_http_response("200 OK", "application/json; charset=utf-8", "{\"ok\":true,\"service\":\"poseidon-dashboard\"}")
+    }
+    if path == "/" || path == "/index.html" {
+        return match build_snapshot() {
+            .Ok(snap) => {
+                let html = poseidon.dashboard.render_dashboard_html(snap)
+                build_http_response("200 OK", "text/html; charset=utf-8", html)
+            },
+            .Err(err) => {
+                build_http_response("500 Internal Server Error", "text/plain; charset=utf-8", "Poseidon dashboard error: ${err.message}")
+            },
+        }
+    }
+    build_http_response("404 Not Found", "text/plain; charset=utf-8", "Not found")
+}
+
+/// Serves the Aquatic-Olympian dashboard on `127.0.0.1:<port>` for up to `max_requests`
+/// (0 = serve indefinitely until interrupted).
+pub fn serve_loopback(
+    port: u16,
+    max_requests: u64,
+    build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+) needs { std.sys.Net, std.sys.Stdio } fails { poseidon.types.PoseidonError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { path, .. } => fail poseidon.types.err_fail(
+            "dashboard_bind_failed",
+            "failed to bind loopback dashboard on 127.0.0.1:$port ($path)",
+        )
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => port
+    }
+    std.sys.Stdio.eprintln("Ψ Poseidon Olympus Dashboard live at http://127.0.0.1:$actual_port (Ctrl+C to stop)")
+
+    loop (served: u64 = 0) {
+        if max_requests > 0 && served >= max_requests {
+            break
+        }
+        let conn = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break
+        }
+        handle_connection(move conn, build_snapshot)
+        continue(served + 1)
+    }
+}
+
+priv fn handle_connection(
+    move conn: std.os.Fd,
+    build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let read_n = std.sys.Net.recv_upto(conn, mut buf, 8192) catch {
+        std.sys.IoError { .. } => 0
+    }
+    if read_n == 0 { return }
+    let req_text = buf.to_str() ?? ""
+    let path = parse_http_request_path(req_text)
+    let response = route_dashboard_request(path, build_snapshot)
+    let _ = try {
+        std.sys.Net.send(conn, response)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+test "parse_http_request_path extracts clean path without query" {
+    assert parse_http_request_path("GET /api/snapshot?t=123 HTTP/1.1\r\nHost: 127.0.0.1\r\n") == "/api/snapshot"
+    assert parse_http_request_path("GET / HTTP/1.1\r\n") == "/"
+    assert parse_http_request_path("") == "/"
+}
+
+test "route_dashboard_request serves html, snapshot json, health, and 404" {
+    let empty_snap = poseidon.dashboard.DashboardSnapshot {
+        generated_at: "2026-12-25T23:00:00Z",
+        sessions: [],
+        discovered: [],
+        metrics: [],
+        metrics_history: Map.new(),
+        notifications: [],
+        budget_policy: poseidon.types.BudgetPolicy {},
+        account_limits: .None,
+    }
+    let r_html = route_dashboard_request("/", { => .Ok(empty_snap.clone()) })
+    assert r_html.starts_with("HTTP/1.1 200 OK\r\n")
+    assert r_html.contains("text/html")
+    assert r_html.contains("<!DOCTYPE html>")
+
+    let r_api = route_dashboard_request("/api/snapshot", { => .Ok(empty_snap.clone()) })
+    assert r_api.starts_with("HTTP/1.1 200 OK\r\n")
+    assert r_api.contains("application/json")
+    assert r_api.contains("\"generatedAt\":\"2026-12-25T23:00:00Z\"")
+
+    let r_health = route_dashboard_request("/health", { => .Ok(empty_snap.clone()) })
+    assert r_health.contains("\"ok\":true")
+
+    let r_404 = route_dashboard_request("/unknown", { => .Ok(empty_snap.clone()) })
+    assert r_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+}

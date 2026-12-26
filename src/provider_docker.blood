@@ -1,0 +1,718 @@
+/// Portable Docker sandbox provider adapter for Poseidon (Stage 4 portability proof).
+/// Explicitly advertises its real capability matrix (`supports_ttl: false`,
+/// `supports_snapshots: false`, `supports_preview_host: false`) so `enforce_capabilities`
+/// blocks incompatible requests before allocating any container.
+namespace poseidon.provider.docker
+
+/// Default container image used when a request does not specify `environment`.
+pub const DEFAULT_DOCKER_IMAGE: str = "ubuntu:24.04"
+
+/// Capability matrix declared by the Docker provider.
+pub fn docker_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: false,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: false,
+        supports_metrics_exec: true,
+        supports_preview_host: false,
+        supports_no_env: true,
+    }
+}
+
+/// Parses Docker's comma-separated `Labels` string (`"k1=v1,k2=v2"`) into a map.
+pub fn parse_docker_labels(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return out }
+    let parts = trimmed.split(",")
+    for part in parts {
+        let entry = part.trim()
+        if entry.is_empty() { continue }
+        let eq_pos: Option<u64> = try { .Some(entry.find("=")?) } catch { NotFound => .None }
+        if eq_pos is .Some(idx) {
+            let k_view: view str = entry[0..idx]
+            let v_view: view str = entry[(idx + 1)..entry.len()]
+            let k = k_view.to_owned().trim()
+            let v = v_view.to_owned().trim()
+            if !k.is_empty() {
+                out.insert(k, v)
+            }
+        }
+    }
+    out
+}
+
+priv fn normalize_docker_state(raw: str) -> str {
+    let lower = to_ascii_lower(raw.trim())
+    if lower == "running" { return "running" }
+    if lower == "exited" || lower == "dead" || lower == "stopped" { return "stopped" }
+    if lower == "paused" { return "paused" }
+    if lower == "created" || lower == "restarting" { return "starting" }
+    if lower.is_empty() { "unknown" } else { lower }
+}
+
+priv fn strip_leading_slash(name: str) -> str {
+    let t = name.trim()
+    if t.starts_with("/") && t.len() > 1 {
+        let sub: view str = t[1..t.len()]
+        return sub.to_owned()
+    }
+    t
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn str_field(obj: std.json.Value, key: str, fallback: str) -> str {
+    opt_str_field(obj, key) ?? fallback.clone()
+}
+
+priv fn parse_labels_from_value(v: std.json.Value) -> Map<str, str> {
+    match v {
+        .Str { value } => parse_docker_labels(value),
+        .Object { keys, values } => {
+            let out: Map<str, str> = Map.new()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                let val = values.get(i)
+                match val {
+                    .Str { value } => out.insert(k.clone(), value.clone()),
+                    .Bool { value } => out.insert(k.clone(), if value { "true" } else { "false" }),
+                    .Number { value } => out.insert(k.clone(), value.text.clone()),
+                    .Null | .List { .. } | .Object { .. } => (),
+                }
+            }
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } => Map.new(),
+    }
+}
+
+priv fn parse_docker_ps_object(obj: std.json.Value) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    if !obj.is_object() {
+        fail poseidon.types.err_fail("docker_parse_error", "expected JSON object from docker ps")
+    }
+    let id = if opt_str_field(obj, "ID") is .Some(s) {
+        s
+    } else {
+        str_field(obj, "Id", "")
+    }
+    if id.is_empty() {
+        fail poseidon.types.err_fail("docker_parse_error", "docker ps object missing ID field")
+    }
+    let raw_name = if opt_str_field(obj, "Names") is .Some(n) {
+        n
+    } else {
+        str_field(obj, "Name", id)
+    }
+    let name = strip_leading_slash(raw_name)
+    let raw_state = str_field(obj, "State", "unknown")
+    let state = normalize_docker_state(raw_state)
+    let status_text = to_ascii_lower(str_field(obj, "Status", ""))
+    let health = if status_text.contains("unhealthy") { "unhealthy" } else { "ok" }
+    let image = str_field(obj, "Image", "")
+    let created_at = str_field(obj, "CreatedAt", "")
+    let labels = if obj.get_view("Labels") is .Some(lv) {
+        parse_labels_from_value(lv)
+    } else {
+        Map.new()
+    }
+
+    poseidon.types.RemoteVm {
+        id,
+        provider: "docker",
+        name,
+        state,
+        health,
+        vm_type: "container",
+        vcpu: 0,
+        memory_gb: 0,
+        billing_multiplier: 0,
+        created_at,
+        updated_at: "",
+        stopped_at: "",
+        ttl_seconds: .None,
+        ssh_endpoint: "",
+        url: "",
+        environment: image,
+        team_id: "",
+        team_name: "local",
+        snapshot_available: false,
+        labels,
+    }
+}
+
+/// Parses `docker ps -a --format json` output (both NDJSON lines and JSON array form).
+pub fn parse_docker_ps_json(text: str) -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+    let trimmed = text.trim()
+    let out: Vec<poseidon.types.RemoteVm> = []
+    if trimmed.is_empty() { return out }
+
+    if trimmed.starts_with("[") {
+        let arr = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail poseidon.types.err_fail("docker_parse_error", "invalid JSON array from docker ps")
+        }
+        let n = arr.len()
+        for i in 0..n {
+            if arr.at_view(i) is .Some(item) {
+                out.push(parse_docker_ps_object(item)?)
+            }
+        }
+        return out
+    }
+
+    let lines = trimmed.lines()
+    for line in lines {
+        let lt = line.trim()
+        if lt.is_empty() { continue }
+        let obj = std.json.Value.parse(lt) catch {
+            std.json.Bad { .. } => fail poseidon.types.err_fail("docker_parse_error", "invalid NDJSON line from docker ps")
+        }
+        out.push(parse_docker_ps_object(obj)?)
+    }
+    out
+}
+
+/// Parses `docker inspect <id>` JSON output into a `RemoteVm`.
+pub fn parse_docker_inspect_json(text: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    let trimmed = text.trim()
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail poseidon.types.err_fail("docker_parse_error", "invalid JSON from docker inspect")
+    }
+    let obj_opt: Option<view std.json.Value> = if parsed.is_array() {
+        parsed.at_view(0)
+    } else if parsed.is_object() {
+        .Some(parsed)
+    } else {
+        .None
+    }
+    let .Some(obj) = obj_opt else {
+        fail poseidon.types.err_fail("vm_not_found", "docker inspect returned empty result")
+    }
+    let id = str_field(obj, "Id", "")
+    if id.is_empty() {
+        fail poseidon.types.err_fail("docker_parse_error", "docker inspect object missing Id field")
+    }
+    let name = strip_leading_slash(str_field(obj, "Name", id))
+    let created_at = str_field(obj, "Created", "")
+
+    let state: str = "unknown"
+    let stopped_at: str = ""
+    let health: str = "ok"
+    if obj.get_view("State") is .Some(sv) {
+        state = normalize_docker_state(str_field(sv, "Status", "unknown"))
+        let finished = str_field(sv, "FinishedAt", "")
+        if state == "stopped" && !finished.starts_with("0001-01-01") {
+            stopped_at = finished
+        }
+        if sv.get_view("Health") is .Some(hv) {
+            let hs = str_field(hv, "Status", "")
+            if !hs.is_empty() { health = hs }
+        }
+    }
+
+    let image: str = ""
+    let labels: Map<str, str> = Map.new()
+    if obj.get_view("Config") is .Some(cv) {
+        image = str_field(cv, "Image", "")
+        if cv.get_view("Labels") is .Some(lv) {
+            labels = parse_labels_from_value(lv)
+        }
+    }
+
+    poseidon.types.RemoteVm {
+        id,
+        provider: "docker",
+        name,
+        state,
+        health,
+        vm_type: "container",
+        vcpu: 0,
+        memory_gb: 0,
+        billing_multiplier: 0,
+        created_at,
+        updated_at: "",
+        stopped_at,
+        ttl_seconds: .None,
+        ssh_endpoint: "",
+        url: "",
+        environment: image,
+        team_id: "",
+        team_name: "local",
+        snapshot_available: false,
+        labels,
+    }
+}
+
+/// Selects a container matching `key=val` from a filtered `docker ps` response.
+/// Never returns a container whose `labels` map is non-empty without an exact
+/// `key == val` match; falls back to `vms[0]` only when `vms.len() == 1`
+/// and `vms[0].labels.is_empty()`.
+pub fn select_vm_by_label(
+    vms: Vec<poseidon.types.RemoteVm>,
+    key: str,
+    val: str,
+) -> Option<poseidon.types.RemoteVm> {
+    for vm in vms {
+        if vm.labels.get_view(key) is .Some(v) {
+            if v == val {
+                return .Some(vm.clone())
+            }
+        }
+    }
+    if vms.len() == 1 && vms[0].labels.is_empty() {
+        return .Some(vms[0].clone())
+    }
+    .None
+}
+
+/// Builds the exact `docker run` argument vector for `create_vm`.
+/// Always stamps `poseidon.managed=true` and `poseidon.session_id=<req.session_id>`,
+/// and publishes the remote T3 port strictly on loopback (`-p 127.0.0.1:0:3773`)
+/// so `docker port <id> 3773/tcp` exposes a private loopback endpoint.
+pub fn build_docker_run_args(req: poseidon.types.CreateVmRequest) -> Vec<str> {
+    let container_name = "poseidon-${poseidon.util.slugify(req.name)}"
+    let image = if req.environment.is_empty() { DEFAULT_DOCKER_IMAGE.clone() } else { req.environment.clone() }
+    let t3_port = poseidon.types.DEFAULT_REMOTE_T3_PORT
+    let args: Vec<str> = [
+        "run",
+        "-d",
+        "--name",
+        container_name,
+        "-p",
+        "127.0.0.1:0:${t3_port}",
+    ]
+    let effective_labels: Map<str, str> = Map.new()
+    req.labels.for_each({ k, v =>
+        effective_labels.insert(k.clone(), v.clone())
+    })
+    effective_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    if !req.session_id.is_empty() {
+        effective_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+    }
+    effective_labels.for_each({ k, v =>
+        args.push("--label")
+        args.push("${k}=${v}")
+    })
+    args.push(image)
+    args.push("sleep")
+    args.push("infinity")
+    args
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn docker_error_from_output(op: str, out: std.sys.Output) -> poseidon.types.PoseidonError {
+    let code = exit_code_of(out.status)
+    let err_t = out.stderr.trim()
+    let raw = if !err_t.is_empty() { err_t } else { out.stdout.trim() }
+    let detail = poseidon.util.truncate_utf8(raw, 400)
+    let lower = to_ascii_lower(detail)
+    if lower.contains("no such container") || lower.contains("no such object") {
+        return poseidon.types.err_fail("vm_not_found", "docker $op: $detail")
+    }
+    if lower.contains("cannot connect to the docker daemon") || lower.contains("is the docker daemon running") {
+        return poseidon.types.err_intervention(
+            "docker_daemon_unavailable",
+            "docker $op failed: $detail",
+            "start Docker Desktop or the Docker daemon",
+        )
+    }
+    poseidon.types.err_fail("docker_command_failed", "docker $op failed (exit $code): $detail")
+}
+
+priv fn run_docker_raw(args: Vec<str>, timeout_secs: u64) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let cmd = std.sys.command("docker")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_secs > 0 {
+        std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail poseidon.types.err_intervention(
+                "docker_not_found",
+                "docker CLI executable not found on PATH",
+                "install Docker Desktop or Docker Engine",
+            ),
+            .TimedOut => fail poseidon.types.err_timeout(
+                "docker_timeout",
+                "docker command timed out after ${timeout_secs}s",
+                "check Docker daemon health and retry",
+            ),
+            _ => fail poseidon.types.err_retryable(
+                "docker_io_error",
+                "failed to execute docker CLI ($path)",
+                "verify Docker CLI installation and retry",
+            ),
+        }
+    }
+    if out.timed_out {
+        fail poseidon.types.err_timeout(
+            "docker_timeout",
+            "docker command timed out after ${timeout_secs}s",
+            "check Docker daemon health and retry",
+        )
+    }
+    out
+}
+
+priv fn inspect_container(vm_id: str) -> poseidon.types.RemoteVm needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let out = run_docker_raw(["inspect", vm_id.clone()], 20)?
+    if exit_code_of(out.status) != 0 {
+        fail docker_error_from_output("inspect", out)
+    }
+    parse_docker_inspect_json(out.stdout)?
+}
+
+/// Live Docker CLI provider implementing `poseidon.services.ProviderService`.
+pub layer DockerProvider: poseidon.services.ProviderService needs { std.sys.Process, std.sys.Clock } {
+    fn provider_name() -> str {
+        "docker"
+    }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        docker_capabilities()
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        let ver_out = try { run_docker_raw(["--version"], 15)? } catch {
+            poseidon.types.PoseidonError { code, message, .. } => {
+                if code == "docker_not_found" {
+                    return poseidon.types.DoctorCheck {
+                        name: "provider:docker",
+                        status: "error",
+                        detail: "docker CLI not found on PATH",
+                        version: "",
+                        hint: "install Docker Desktop or Docker Engine",
+                    }
+                }
+                return poseidon.types.DoctorCheck {
+                    name: "provider:docker",
+                    status: "error",
+                    detail: message,
+                    version: "",
+                    hint: "verify Docker CLI installation",
+                }
+            }
+        }
+        if exit_code_of(ver_out.status) != 0 {
+            return poseidon.types.DoctorCheck {
+                name: "provider:docker",
+                status: "error",
+                detail: "docker --version failed: ${ver_out.stderr.trim()}",
+                version: "",
+                hint: "verify Docker installation",
+            }
+        }
+        let ver_lines = ver_out.stdout.trim().lines()
+        let version = if ver_lines.is_empty() { "unknown" } else { ver_lines[0].trim() }
+
+        let info_out = try { run_docker_raw(["info", "--format", "{{.ServerVersion}}"], 15)? } catch {
+            poseidon.types.PoseidonError { message, .. } => {
+                return poseidon.types.DoctorCheck {
+                    name: "provider:docker",
+                    status: "warn",
+                    detail: "docker CLI installed, but daemon check failed: $message",
+                    version,
+                    hint: "start Docker Desktop or the Docker daemon",
+                }
+            }
+        }
+        if exit_code_of(info_out.status) != 0 {
+            return poseidon.types.DoctorCheck {
+                name: "provider:docker",
+                status: "warn",
+                detail: "docker daemon not reachable: ${poseidon.util.truncate_utf8(info_out.stderr.trim(), 200)}",
+                version,
+                hint: "start Docker Desktop or the Docker daemon",
+            }
+        }
+        let srv = info_out.stdout.trim()
+        poseidon.types.DoctorCheck {
+            name: "provider:docker",
+            status: "ok",
+            detail: "docker daemon ready (server $srv)",
+            version,
+            hint: "",
+        }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        let active: u64 = 0
+        let list_res: Option<std.sys.Output> = try { .Some(run_docker_raw(["ps", "-a", "--format", "json"], 20)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if list_res is .Some(out) {
+            if exit_code_of(out.status) == 0 {
+                let parsed: Option<Vec<poseidon.types.RemoteVm>> = try { .Some(parse_docker_ps_json(out.stdout)?) } catch {
+                    poseidon.types.PoseidonError { .. } => .None
+                }
+                if parsed is .Some(vms) {
+                    for vm in vms {
+                        if vm.state == "running" {
+                            active = active + 1
+                        }
+                    }
+                }
+            }
+        }
+        poseidon.types.AccountLimits {
+            provider: "docker",
+            active_sandboxes: active,
+            max_active_sandboxes: 0,
+            can_start: true,
+            blocked_reason: "",
+            credit_balance_cents: 0,
+            credit_balance_hours_tenths: 0,
+            vm_hour_cents: 0,
+            starts_today_used: 0,
+            starts_today_limit: 0,
+            account_plan: "local",
+        }
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["ps", "-a", "--format", "json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("ps", out)
+        }
+        parse_docker_ps_json(out.stdout)?
+    }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["ps", "-a", "--filter", "label=${key}=${val}", "--format", "json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("ps --filter", out)
+        }
+        let vms = parse_docker_ps_json(out.stdout)?
+        select_vm_by_label(vms, key, val)
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        inspect_container(vm_id)?
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if !req.from_snapshot.is_empty() {
+            fail poseidon.types.err_conflict(
+                "capability_missing",
+                "provider 'docker' does not support snapshot restores (supportsSnapshots=false)",
+                "use the 'boat' provider or omit --from",
+            )
+        }
+        let args = build_docker_run_args(req)
+        let out = run_docker_raw(args, 180)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("run", out)
+        }
+        let lines = out.stdout.trim().lines()
+        let container_id = if lines.is_empty() { "" } else { lines[0].trim() }
+        if container_id.is_empty() {
+            fail poseidon.types.err_fail("docker_parse_error", "docker run did not emit a container ID")
+        }
+        let inspected: Option<poseidon.types.RemoteVm> = try { .Some(inspect_container(container_id)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if inspected is .Some(vm) {
+            return vm
+        }
+        let labels: Map<str, str> = Map.new()
+        req.labels.for_each({ k, v => labels.insert(k.clone(), v.clone()) })
+        labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+        if !req.session_id.is_empty() {
+            labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+        }
+        let now = poseidon.util.now_rfc3339()
+        poseidon.types.RemoteVm {
+            id: container_id,
+            provider: "docker",
+            name: req.name.clone(),
+            state: "running",
+            vm_type: "container",
+            vcpu: 0,
+            memory_gb: 0,
+            billing_multiplier: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            environment: if req.environment.is_empty() { DEFAULT_DOCKER_IMAGE.clone() } else { req.environment.clone() },
+            team_name: "local",
+            labels,
+        }
+    }
+
+    fn exec_vm(
+        vm_id: str,
+        command: str,
+        cwd: str,
+        timeout_secs: u64,
+    ) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        let cmd = std.sys.command("docker")
+        std.sys.arg(mut cmd, "exec")
+        if !cwd.is_empty() {
+            std.sys.arg(mut cmd, "-w")
+            std.sys.arg(mut cmd, cwd)
+        }
+        std.sys.arg(mut cmd, vm_id)
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, command)
+        if timeout_secs > 0 {
+            std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+        }
+
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, path } => match kind {
+                .TimedOut => return poseidon.types.ExecResult {
+                    exit_code: 124,
+                    stdout: "",
+                    stderr: "docker exec timed out after ${timeout_secs}s",
+                    timed_out: true,
+                },
+                .NotFound => fail poseidon.types.err_intervention(
+                    "docker_not_found",
+                    "docker CLI executable not found on PATH",
+                    "install Docker Desktop or Docker Engine",
+                ),
+                _ => fail poseidon.types.err_retryable(
+                    "docker_io_error",
+                    "failed to invoke docker exec ($path)",
+                    "retry the container command",
+                ),
+            }
+        }
+        if out.timed_out {
+            return poseidon.types.ExecResult {
+                exit_code: 124,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                timed_out: true,
+            }
+        }
+        poseidon.types.ExecResult {
+            exit_code: exit_code_of(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            timed_out: false,
+        }
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["cp", local_path.clone(), "${vm_id}:${remote_path}"], 120)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("cp upload", out)
+        }
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["cp", "${vm_id}:${remote_path}", local_path.clone()], 120)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("cp download", out)
+        }
+    }
+
+    fn stop_vm(vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["stop", vm_id.clone()], 60)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("stop", out)
+        }
+        let inspected: Option<poseidon.types.RemoteVm> = try { .Some(inspect_container(vm_id)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if inspected is .Some(vm) {
+            return vm
+        }
+        let now = poseidon.util.now_rfc3339()
+        poseidon.types.RemoteVm {
+            id: vm_id.clone(),
+            provider: "docker",
+            name: vm_id.clone(),
+            state: "stopped",
+            vm_type: "container",
+            stopped_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn resume_vm(vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["start", vm_id.clone()], 60)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("start", out)
+        }
+        let inspected: Option<poseidon.types.RemoteVm> = try { .Some(inspect_container(vm_id)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if inspected is .Some(vm) {
+            return vm
+        }
+        poseidon.types.RemoteVm {
+            id: vm_id.clone(),
+            provider: "docker",
+            name: vm_id.clone(),
+            state: "running",
+            vm_type: "container",
+            updated_at: poseidon.util.now_rfc3339(),
+        }
+    }
+
+    fn extend_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'docker' does not support sandbox TTL extension (supportsTtl=false)",
+            "switch to a provider with supportsTtl such as 'boat'",
+        )
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        let out = run_docker_raw(["rm", "-f", vm_id.clone()], 60)?
+        if exit_code_of(out.status) != 0 {
+            fail docker_error_from_output("rm", out)
+        }
+    }
+
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        (0, 0)
+    }
+
+    fn host_port(
+        _vm_id: str,
+        _port: u64,
+        _is_public: bool,
+        _title: str,
+    ) -> str fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'docker' does not support hosted preview URLs (supportsPreviewHost=false)",
+            "use the 'boat' provider for hosted previews or inspect container ports via `docker port`",
+        )
+    }
+
+    fn forward_command(vm_id: str, _local_port: u64, remote_port: u64) -> Vec<str> {
+        ["docker", "port", vm_id.clone(), "${remote_port}/tcp"]
+    }
+}

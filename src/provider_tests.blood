@@ -1,0 +1,754 @@
+/// Comprehensive pure unit and mock-layer tests for Boat, Docker, and Mock providers.
+/// Never invokes real Boat or Docker binaries.
+namespace poseidon.provider_tests
+
+test "parse_boat_list_json parses real Boat list payload with labels, team, and nulls" {
+    let fixture = """
+    {
+      "sandboxes": [
+        {
+          "id": "sbx_01abc",
+          "name": "login-fix",
+          "state": "running",
+          "health": "healthy",
+          "type": "default",
+          "vcpu": 4,
+          "memoryGB": 8,
+          "billingMultiplier": 1,
+          "createdAt": "2026-04-01T10:00:00Z",
+          "updatedAt": "2026-04-01T10:05:00Z",
+          "stoppedAt": null,
+          "ttlSeconds": 7200,
+          "sshEndpoint": "ssh://sbx_01abc.boat.dev",
+          "url": "https://sbx_01abc.boat.dev",
+          "environment": "node-22",
+          "team": { "id": "team_42", "name": "poseidon-eng" },
+          "snapshotAvailable": true,
+          "labels": {
+            "poseidon.managed": "true",
+            "poseidon.session_id": "ps_a1b2c3d4",
+            "poseidon.name": "login-fix"
+          }
+        },
+        {
+          "id": "sbx_02def",
+          "name": "dashboard-scratch",
+          "state": "stopped",
+          "health": "ok",
+          "type": "large",
+          "vcpu": 8,
+          "memoryGB": 16,
+          "billingMultiplier": 2,
+          "createdAt": "2026-03-30T08:00:00Z",
+          "updatedAt": "2026-03-30T09:30:00Z",
+          "stoppedAt": "2026-03-30T09:30:00Z",
+          "ttlSeconds": null,
+          "sshEndpoint": null,
+          "url": null,
+          "environment": null,
+          "team": null,
+          "snapshotAvailable": false,
+          "labels": {}
+        },
+        {
+          "id": "sbx_03ghi",
+          "name": "null-labels-vm",
+          "state": "running",
+          "type": "small",
+          "vcpu": 2,
+          "memoryGB": 4,
+          "labels": null
+        }
+      ]
+    }
+    """
+
+    let vms = poseidon.provider.boat.parse_boat_list_json(fixture)?
+    assert vms.len() == 3
+
+    let v0 = vms[0]
+    assert v0.id == "sbx_01abc"
+    assert v0.provider == "boat"
+    assert v0.name == "login-fix"
+    assert v0.state == "running"
+    assert v0.health == "healthy"
+    assert v0.vm_type == "default"
+    assert v0.vcpu == 4
+    assert v0.memory_gb == 8
+    assert v0.billing_multiplier == 1
+    assert v0.created_at == "2026-04-01T10:00:00Z"
+    assert v0.stopped_at == ""
+    assert v0.ttl_seconds == .Some(7200)
+    assert v0.ssh_endpoint == "ssh://sbx_01abc.boat.dev"
+    assert v0.url == "https://sbx_01abc.boat.dev"
+    assert v0.environment == "node-22"
+    assert v0.team_id == "team_42"
+    assert v0.team_name == "poseidon-eng"
+    assert v0.snapshot_available == true
+    assert v0.labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+    assert v0.labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_a1b2c3d4"
+
+    let v1 = vms[1]
+    assert v1.id == "sbx_02def"
+    assert v1.state == "stopped"
+    assert v1.vm_type == "large"
+    assert v1.vcpu == 8
+    assert v1.memory_gb == 16
+    assert v1.billing_multiplier == 2
+    assert v1.stopped_at == "2026-03-30T09:30:00Z"
+    assert v1.ttl_seconds.is_none()
+    assert v1.team_id == ""
+    assert v1.team_name == ""
+    assert v1.snapshot_available == false
+    assert v1.labels.len() == 0
+
+    let v2 = vms[2]
+    assert v2.id == "sbx_03ghi"
+    assert v2.vcpu == 2
+    assert v2.memory_gb == 4
+    assert v2.labels.len() == 0
+}
+
+test "parse_boat_limits_json converts wallet dollars, pack hours, overage, and quotas" {
+    let fixture = """
+    {
+      "activeSandboxes": 2,
+      "maxActiveSandboxes": 5,
+      "canStart": true,
+      "blockedReason": null,
+      "packBalanceDollars": 12.50,
+      "packBalanceHours": 312.5,
+      "wallet": {
+        "balanceDollars": 12.50
+      },
+      "overagePrices": {
+        "vmHourDollars": 0.04
+      },
+      "starts": {
+        "day": {
+          "used": 3,
+          "limit": 50
+        }
+      },
+      "accountPlan": "pro"
+    }
+    """
+
+    let lim = poseidon.provider.boat.parse_boat_limits_json(fixture)?
+    assert lim.provider == "boat"
+    assert lim.active_sandboxes == 2
+    assert lim.max_active_sandboxes == 5
+    assert lim.can_start == true
+    assert lim.blocked_reason == ""
+    assert lim.credit_balance_cents == 1250
+    assert lim.credit_balance_hours_tenths == 3125
+    assert lim.vm_hour_cents == 4
+    assert lim.starts_today_used == 3
+    assert lim.starts_today_limit == 50
+    assert lim.account_plan == "pro"
+
+    // Wallet-only balance and blocked state
+    let blocked_fixture = """
+    {
+      "activeSandboxes": 5,
+      "maxActiveSandboxes": 5,
+      "canStart": false,
+      "blockedReason": "active sandbox limit reached",
+      "packBalanceDollars": 0,
+      "wallet": { "balanceDollars": 7.25 },
+      "overagePrices": { "vmHourDollars": 0.05 },
+      "starts": { "day": { "used": 10, "limit": 20 } },
+      "accountPlan": "starter"
+    }
+    """
+    let lim2 = poseidon.provider.boat.parse_boat_limits_json(blocked_fixture)?
+    assert lim2.can_start == false
+    assert lim2.blocked_reason == "active sandbox limit reached"
+    assert lim2.credit_balance_cents == 725
+    assert lim2.vm_hour_cents == 5
+    assert lim2.starts_today_used == 10
+    assert lim2.starts_today_limit == 20
+}
+
+test "parse_boat_exec_json, usage, host, and create args builders" {
+    let exec_json = "{\"exitCode\": 0, \"stdout\": \"ok\\n\", \"stderr\": \"\"}"
+    let er1 = poseidon.provider.boat.parse_boat_exec_json(exec_json, "", 0, false)
+    assert er1.exit_code == 0
+    assert er1.stdout == "ok\n"
+    assert er1.timed_out == false
+
+    // Fallback cleanly for raw non-JSON output
+    let er2 = poseidon.provider.boat.parse_boat_exec_json("plain output", "warn", 2, false)
+    assert er2.exit_code == 2
+    assert er2.stdout == "plain output"
+    assert er2.stderr == "warn"
+
+    let (secs, cents) = poseidon.provider.boat.parse_boat_usage_json("{\"usageSeconds\": 1800, \"costDollars\": 0.02}")?
+    assert secs == 1800
+    assert cents == 2
+
+    let url = poseidon.provider.boat.parse_boat_host_json("{\"url\": \"https://preview-3000.boat.dev\"}")?
+    assert url == "https://preview-3000.boat.dev"
+
+    let extra_labels: Map<str, str> = Map.new()
+    extra_labels.insert(poseidon.types.LABEL_REPO.clone(), "poseidon")
+    let req = poseidon.types.CreateVmRequest {
+        session_id: "ps_001",
+        name: "auth-fix",
+        vm_type: "large",
+        ttl_seconds: 3600,
+        no_env: true,
+        no_auto_stop: true,
+        environment: "rust-env",
+        from_snapshot: "snap_01",
+        labels: extra_labels,
+    }
+    let args = poseidon.provider.boat.build_boat_create_args(req)
+    assert args.contains("new")
+    assert args.contains("--json")
+    assert args.contains("--no-env")
+    assert args.contains("--no-auto-stop")
+    assert args.contains("--environment")
+    assert args.contains("rust-env")
+    assert args.contains("--from")
+    assert args.contains("snap_01")
+    assert args.contains("poseidon.managed=true")
+    assert args.contains("poseidon.session_id=ps_001")
+    assert args.contains("poseidon.repo=poseidon")
+}
+
+test "classify_remote_vms distinguishes Managed, OrphanManaged, and External dashboard VMs" {
+    let managed_labels: Map<str, str> = Map.new()
+    managed_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    managed_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_tracked_1")
+
+    let label_only_labels: Map<str, str> = Map.new()
+    label_only_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    label_only_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_reconciling_2")
+
+    let orphan_labels: Map<str, str> = Map.new()
+    orphan_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    orphan_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_lost_99")
+    orphan_labels.insert(poseidon.types.LABEL_NAME.clone(), "old-task")
+
+    let vms: Vec<poseidon.types.RemoteVm> = [
+        poseidon.types.RemoteVm {
+            id: "sbx_managed",
+            provider: "boat",
+            name: "login",
+            state: "running",
+            labels: managed_labels,
+        },
+        poseidon.types.RemoteVm {
+            id: "sbx_by_label",
+            provider: "boat",
+            name: "migration",
+            state: "running",
+            labels: label_only_labels,
+        },
+        poseidon.types.RemoteVm {
+            id: "sbx_orphan",
+            provider: "boat",
+            name: "orphan-box",
+            state: "stopped",
+            labels: orphan_labels,
+        },
+        poseidon.types.RemoteVm {
+            id: "sbx_external",
+            provider: "boat",
+            name: "manual-dashboard-vm",
+            state: "running",
+            labels: Map.new(),
+        },
+    ]
+
+    let sessions: Vec<poseidon.types.SessionRecord> = [
+        poseidon.types.SessionRecord {
+            session_id: "ps_tracked_1",
+            name: "login",
+            provider: "boat",
+            vm_id: .Some("sbx_managed"),
+            repo_root: "/repo",
+            repo_name: "app",
+            base_ref: "main",
+            base_commit: "abc123",
+            branch: "poseidon/login",
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+        },
+        poseidon.types.SessionRecord {
+            session_id: "ps_reconciling_2",
+            name: "migration",
+            provider: "boat",
+            vm_id: .None,
+            repo_root: "/repo",
+            repo_name: "app",
+            base_ref: "main",
+            base_commit: "abc123",
+            branch: "poseidon/migration",
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+        },
+    ]
+
+    let classified = poseidon.provider.boat.classify_remote_vms(vms, sessions)
+    assert classified.len() == 4
+
+    assert classified[0].origin == .Managed
+    assert classified[0].session_id == .Some("ps_tracked_1")
+    assert classified[0].session_name == .Some("login")
+
+    assert classified[1].origin == .Managed
+    assert classified[1].session_id == .Some("ps_reconciling_2")
+    assert classified[1].session_name == .Some("migration")
+
+    assert classified[2].origin == .OrphanManaged
+    assert classified[2].session_id == .Some("ps_lost_99")
+    assert classified[2].session_name == .Some("old-task")
+    assert classified[2].note.contains("adopt")
+
+    assert classified[3].origin == .External
+    assert classified[3].session_id.is_none()
+    assert classified[3].session_name.is_none()
+    assert classified[3].note.contains("poseidon discover --adopt sbx_external --as <name>")
+}
+
+test "Docker capability matrix rejects TTL and preview host before allocation" {
+    let docker_caps = poseidon.provider.docker.docker_capabilities()
+    assert docker_caps.preserves_disk == true
+    assert docker_caps.supports_ttl == false
+    assert docker_caps.supports_preview_host == false
+    assert docker_caps.supports_snapshots == false
+    assert docker_caps.supports_labels == true
+
+    // Rejects need_ttl: true
+    let ttl_rejected = try {
+        poseidon.services.enforce_capabilities(
+            "docker",
+            docker_caps,
+            poseidon.types.ProviderRequirements { need_ttl: true },
+        )?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains("supportsTtl")
+            true
+        }
+    }
+    assert ttl_rejected
+
+    // Rejects need_preview_host: true
+    let preview_rejected = try {
+        poseidon.services.enforce_capabilities(
+            "docker",
+            docker_caps,
+            poseidon.types.ProviderRequirements { need_preview_host: true },
+        )?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains("supportsPreviewHost")
+            true
+        }
+    }
+    assert preview_rejected
+
+    // Accepts guarantees Docker actually supports
+    poseidon.services.enforce_capabilities(
+        "docker",
+        docker_caps,
+        poseidon.types.ProviderRequirements {
+            need_preserves_disk: true,
+            need_ttl: false,
+            need_private_tunnel: true,
+            need_labels: true,
+            need_preview_host: false,
+            need_no_env: true,
+        },
+    )?
+
+    // Boat satisfies all requirements
+    let boat_caps = poseidon.provider.boat.boat_capabilities()
+    poseidon.services.enforce_capabilities(
+        "boat",
+        boat_caps,
+        poseidon.types.ProviderRequirements {
+            need_preserves_disk: true,
+            need_ttl: true,
+            need_private_tunnel: true,
+            need_labels: true,
+            need_preview_host: true,
+            need_no_env: true,
+        },
+    )?
+}
+
+test "Docker pure parsers handle NDJSON ps output, labels, and docker run args" {
+    let ps_ndjson = "{\"ID\":\"c111\",\"Names\":\"/poseidon-web\",\"State\":\"running\",\"Status\":\"Up 5 minutes\",\"Image\":\"ubuntu:24.04\",\"CreatedAt\":\"2026-04-01 10:00:00\",\"Labels\":\"poseidon.managed=true,poseidon.session_id=ps_d1\"}\n{\"ID\":\"c222\",\"Names\":\"other\",\"State\":\"exited\",\"Status\":\"Exited (0) 2 hours ago\",\"Image\":\"alpine:3\",\"CreatedAt\":\"2026-04-01 08:00:00\",\"Labels\":\"\"}\n"
+    let vms = poseidon.provider.docker.parse_docker_ps_json(ps_ndjson)?
+    assert vms.len() == 2
+    assert vms[0].id == "c111"
+    assert vms[0].name == "poseidon-web"
+    assert vms[0].state == "running"
+    assert vms[0].labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+    assert vms[0].labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_d1"
+    assert vms[1].id == "c222"
+    assert vms[1].state == "stopped"
+    assert vms[1].labels.len() == 0
+
+    let run_args = poseidon.provider.docker.build_docker_run_args(poseidon.types.CreateVmRequest {
+        session_id: "ps_d2",
+        name: "API Refactor",
+        environment: "node:22",
+    })
+    assert run_args.contains("run")
+    assert run_args.contains("-d")
+    assert run_args.contains("-p")
+    assert run_args.contains("127.0.0.1:0:3773")
+    assert run_args.contains("poseidon-api-refactor")
+    assert run_args.contains("poseidon.managed=true")
+    assert run_args.contains("poseidon.session_id=ps_d2")
+    assert run_args.contains("node:22")
+}
+
+test "classify_remote_vms skips destroyed local sessions so running VMs surface as OrphanManaged or External" {
+    let orphan_labels: Map<str, str> = Map.new()
+    orphan_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    orphan_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_destroyed_1")
+    orphan_labels.insert(poseidon.types.LABEL_NAME.clone(), "stale-task")
+
+    let active_labels: Map<str, str> = Map.new()
+    active_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    active_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_active_2")
+
+    let vms: Vec<poseidon.types.RemoteVm> = [
+        poseidon.types.RemoteVm {
+            id: "sbx_still_running",
+            provider: "boat",
+            name: "stale-task",
+            state: "running",
+            labels: orphan_labels,
+        },
+        poseidon.types.RemoteVm {
+            id: "sbx_unlabeled_destroyed",
+            provider: "boat",
+            name: "adopted-then-destroyed",
+            state: "running",
+            labels: Map.new(),
+        },
+        poseidon.types.RemoteVm {
+            id: "sbx_active_live",
+            provider: "boat",
+            name: "live-task",
+            state: "running",
+            labels: active_labels,
+        },
+    ]
+
+    let sessions: Vec<poseidon.types.SessionRecord> = [
+        poseidon.types.SessionRecord {
+            session_id: "ps_destroyed_1",
+            name: "stale-task",
+            provider: "boat",
+            vm_id: .Some("sbx_still_running"),
+            machine: "destroyed",
+            repo_root: "/repo",
+            repo_name: "app",
+            base_ref: "main",
+            base_commit: "abc123",
+            branch: "poseidon/stale-task",
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+        },
+        poseidon.types.SessionRecord {
+            session_id: "ps_destroyed_ext",
+            name: "adopted-then-destroyed",
+            provider: "boat",
+            vm_id: .Some("sbx_unlabeled_destroyed"),
+            machine: "destroyed",
+            repo_root: "/repo",
+            repo_name: "app",
+            base_ref: "main",
+            base_commit: "abc123",
+            branch: "poseidon/ext",
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+        },
+        poseidon.types.SessionRecord {
+            session_id: "ps_active_2",
+            name: "live-task",
+            provider: "boat",
+            vm_id: .Some("sbx_active_live"),
+            machine: "running",
+            repo_root: "/repo",
+            repo_name: "app",
+            base_ref: "main",
+            base_commit: "abc123",
+            branch: "poseidon/live-task",
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+        },
+    ]
+
+    let classified = poseidon.provider.boat.classify_remote_vms(vms, sessions)
+    assert classified.len() == 3
+
+    // Locally destroyed session must NOT mask a still-running labeled VM as Managed
+    assert classified[0].origin == .OrphanManaged
+    assert classified[0].session_id == .Some("ps_destroyed_1")
+    assert classified[0].session_name == .Some("stale-task")
+
+    // Locally destroyed session must NOT mask an unlabeled running VM as Managed
+    assert classified[1].origin == .External
+    assert classified[1].session_id.is_none()
+
+    // Non-destroyed active session still classifies as Managed
+    assert classified[2].origin == .Managed
+    assert classified[2].session_id == .Some("ps_active_2")
+}
+
+test "find_by_label selection rejects mismatched labels for Boat and Docker providers" {
+    let wrong_val_labels: Map<str, str> = Map.new()
+    wrong_val_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_other_session")
+
+    let unrelated_labels: Map<str, str> = Map.new()
+    unrelated_labels.insert("env", "prod")
+
+    let exact_labels: Map<str, str> = Map.new()
+    exact_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_target")
+
+    let vm_wrong = poseidon.types.RemoteVm {
+        id: "sbx_wrong",
+        provider: "boat",
+        name: "other",
+        state: "running",
+        labels: wrong_val_labels,
+    }
+    let vm_unrelated = poseidon.types.RemoteVm {
+        id: "sbx_unrel",
+        provider: "boat",
+        name: "unrel",
+        state: "running",
+        labels: unrelated_labels,
+    }
+    let vm_exact = poseidon.types.RemoteVm {
+        id: "sbx_exact",
+        provider: "boat",
+        name: "target",
+        state: "running",
+        labels: exact_labels,
+    }
+    let vm_empty_1 = poseidon.types.RemoteVm {
+        id: "sbx_empty_1",
+        provider: "boat",
+        name: "empty1",
+        state: "running",
+        labels: Map.new(),
+    }
+    let vm_empty_2 = poseidon.types.RemoteVm {
+        id: "sbx_empty_2",
+        provider: "boat",
+        name: "empty2",
+        state: "running",
+        labels: Map.new(),
+    }
+
+    // Mismatched value for the requested key MUST be rejected (never hijacks vms[0])
+    assert poseidon.provider.boat.select_vm_by_label([vm_wrong.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+    assert poseidon.provider.docker.select_vm_by_label([vm_wrong.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+
+    // Non-empty labels missing the requested key MUST be rejected
+    assert poseidon.provider.boat.select_vm_by_label([vm_unrelated.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+    assert poseidon.provider.docker.select_vm_by_label([vm_unrelated.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+
+    // Multiple unlabeled VMs MUST be rejected as ambiguous
+    assert poseidon.provider.boat.select_vm_by_label([vm_empty_1.clone(), vm_empty_2.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+    assert poseidon.provider.docker.select_vm_by_label([vm_empty_1.clone(), vm_empty_2.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+
+    // Exact match wins even when preceded by mismatched VMs
+    let boat_hit = poseidon.provider.boat.select_vm_by_label([vm_wrong.clone(), vm_exact.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target")
+    let .Some(b_vm) = boat_hit else { assert false; return }
+    assert b_vm.id == "sbx_exact"
+
+    let docker_hit = poseidon.provider.docker.select_vm_by_label([vm_wrong.clone(), vm_exact.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target")
+    let .Some(d_vm) = docker_hit else { assert false; return }
+    assert d_vm.id == "sbx_exact"
+
+    // Single unlabeled VM from a filtered server response falls back safely
+    let boat_fb = poseidon.provider.boat.select_vm_by_label([vm_empty_1.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target")
+    let .Some(bf_vm) = boat_fb else { assert false; return }
+    assert bf_vm.id == "sbx_empty_1"
+
+    let docker_fb = poseidon.provider.docker.select_vm_by_label([vm_empty_1.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target")
+    let .Some(df_vm) = docker_fb else { assert false; return }
+    assert df_vm.id == "sbx_empty_1"
+}
+
+test "MockProvider handles lifecycle, label lookup, lost-create reconciliation, and exec matching" {
+    let st = poseidon.provider.mock.new_mock_state()
+    defer poseidon.provider.mock.release_mock_state(move st)
+
+    // Pre-seed an external dashboard VM
+    poseidon.provider.mock.seed_external_vm(st, poseidon.types.RemoteVm {
+        id: "vm_ext_dash",
+        provider: "mock",
+        name: "manual-vm",
+        state: "running",
+        labels: Map.new(),
+    })
+
+    // Configure substring-matched exec response
+    poseidon.provider.mock.set_exec_response(
+        st,
+        "git status",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "clean\n", stderr: "", timed_out: false },
+    )
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st)) } {
+        assert poseidon.services.ProviderService.provider_name() == "mock"
+        let ready = poseidon.services.ProviderService.check_ready()?
+        assert ready.status == "ok"
+
+        // Normal create + label lookup
+        let created = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_normal_1",
+            name: "task-one",
+            ttl_seconds: 3600,
+        })?
+        assert created.state == "running"
+        assert created.ttl_seconds == .Some(3600)
+        assert created.labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+        assert created.labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_normal_1"
+
+        let found_opt = poseidon.services.ProviderService.find_by_label(
+            poseidon.types.LABEL_SESSION_ID,
+            "ps_normal_1",
+        )?
+        let .Some(found) = found_opt else { assert false; return }
+        assert found.id == created.id
+
+        // Simulate lost create response: VM IS inserted in mock state, then call fails network_timeout
+        poseidon.provider.mock.set_fail_next_create_after_insert(st, true)
+        let timed_out = try {
+            let _vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+                session_id: "ps_lost_2",
+                name: "task-lost",
+                ttl_seconds: 7200,
+            })?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "network_timeout"
+                assert exit_code == poseidon.types.EXIT_TIMEOUT
+                true
+            }
+        }
+        assert timed_out
+
+        // Reconcile via find_by_label -> finds the already-created VM without creating a duplicate!
+        let reconciled_opt = poseidon.services.ProviderService.find_by_label(
+            poseidon.types.LABEL_SESSION_ID,
+            "ps_lost_2",
+        )?
+        let .Some(reconciled) = reconciled_opt else { assert false; return }
+        assert reconciled.name == "task-lost"
+        assert reconciled.state == "running"
+
+        // Total VMs: 1 external + 1 normal + 1 reconciled = 3 (no duplicate!)
+        let all_vms = poseidon.services.ProviderService.list_vms()?
+        assert all_vms.len() == 3
+
+        // Exec matching, file transfer, usage, preview URL, forward command
+        let exec_res = poseidon.services.ProviderService.exec_vm(created.id, "git status --short", "/repo", 30)?
+        assert exec_res.exit_code == 0
+        assert exec_res.stdout == "clean\n"
+
+        poseidon.services.ProviderService.upload_file(created.id, "/local/a.bundle", "/tmp/a.bundle")?
+        poseidon.services.ProviderService.download_file(created.id, "/tmp/out.patch", "/local/out.patch")?
+        poseidon.provider.mock.set_vm_usage(st, created.id, 900, 1)
+        let (u_secs, u_cents) = poseidon.services.ProviderService.vm_usage_cents(created.id)?
+        assert u_secs == 900
+        assert u_cents == 1
+
+        let preview_url = poseidon.services.ProviderService.host_port(created.id, 3000, false, "web")?
+        assert preview_url.contains(created.id)
+        assert preview_url.contains("3000")
+
+        let fwd = poseidon.services.ProviderService.forward_command(created.id, 19100, 3773)
+        assert fwd.contains("19100")
+        assert fwd.contains("3773")
+
+        // Stop -> exec fails while stopped -> resume -> extend -> delete
+        let stopped = poseidon.services.ProviderService.stop_vm(created.id, false)?
+        assert stopped.state == "stopped"
+
+        let exec_blocked = try {
+            let _r = poseidon.services.ProviderService.exec_vm(created.id, "echo hi", "", 10)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "vm_stopped"
+        }
+        assert exec_blocked
+
+        let resumed = poseidon.services.ProviderService.resume_vm(created.id, 5400)?
+        assert resumed.state == "running"
+        assert resumed.ttl_seconds == .Some(5400)
+
+        let extended = poseidon.services.ProviderService.extend_vm(created.id, 10800)?
+        assert extended.ttl_seconds == .Some(10800)
+
+        poseidon.services.ProviderService.delete_vm(created.id)?
+        let after_del = poseidon.services.ProviderService.list_vms()?
+        assert after_del.len() == 2
+    }
+
+    let snap = poseidon.provider.mock.snapshot_state(st)
+    assert snap.vms.len() == 2
+    assert snap.call_log.len() >= 10
+    assert snap.uploaded_files.len() == 1
+    assert snap.downloaded_files.len() == 1
+}
+
+test "MockProvider with restricted capabilities rejects extend_vm and host_port" {
+    let st = poseidon.provider.mock.new_mock_state_with(
+        "mock-docker",
+        poseidon.provider.mock.mock_restricted_capabilities(),
+    )
+    defer poseidon.provider.mock.release_mock_state(move st)
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st)) } {
+        let vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_r1",
+            name: "restricted-box",
+        })?
+        assert vm.ttl_seconds.is_none()
+
+        let ext_failed = try {
+            let _v = poseidon.services.ProviderService.extend_vm(vm.id, 3600)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert ext_failed
+
+        let host_failed = try {
+            let _u = poseidon.services.ProviderService.host_port(vm.id, 3000, false, "")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert host_failed
+    }
+}

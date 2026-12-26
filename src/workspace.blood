@@ -1,0 +1,1117 @@
+/// Git adapter (`GitLive`), deterministic mock forwarding (`GitMock`),
+/// workspace transport (`ship_repository`), safe export (`export_session_work`),
+/// and post-export drift protection (`verify_clean_for_destroy`).
+namespace poseidon.workspace
+
+priv const GIT_TIMEOUT_NS: u64 = 120_000_000_000
+priv const REMOTE_SHIP_BUNDLE: str = "/tmp/poseidon-ship.bundle"
+priv const REMOTE_EXPORT_BUNDLE: str = "/tmp/poseidon-export.bundle"
+priv const REMOTE_EXPORT_PATCH: str = "/tmp/poseidon-changes.patch"
+
+/// Manifest written alongside `changes.patch` and `untracked/` on every export.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportManifest {
+    pub session_id: str
+    pub base_commit: str
+    pub remote_head: str
+    pub worktree_digest: str
+    pub local_ref: str
+    pub commit_count: u64
+    pub patch_file: str
+    pub patch_bytes: u64
+    pub untracked_files: Vec<str>
+    pub exported_at: str
+}
+
+priv fn strip_trailing_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' {
+        let sub: view str = line[0..line.len() - 1]
+        return sub.to_owned()
+    }
+    line.clone()
+}
+
+priv fn unquote_git_path(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        let inner: view str = raw[1..raw.len() - 1]
+        return inner.to_owned()
+    }
+    raw.clone()
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code { code } => .Some(code),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+    }
+}
+
+priv fn map_io_err(code: str, action: str, e: std.sys.IoError) -> poseidon.types.PoseidonError {
+    let reason = io_kind_label(e.kind)
+    poseidon.types.err_fail(code, "$action failed ($reason): ${e.path}")
+}
+
+priv fn strip_win_extended_prefix(p: str) -> str {
+    if p.starts_with("\\\\?\\UNC\\") {
+        let rest: view str = p[8..]
+        return "\\\\${rest.to_owned()}"
+    }
+    if p.starts_with("\\\\?\\") {
+        let rest: view str = p[4..]
+        return rest.to_owned()
+    }
+    p.clone()
+}
+
+priv fn run_git(
+    args: Vec<str>,
+    cwd: str,
+) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let cmd = std.sys.command("git")
+    if !cwd.is_empty() {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, strip_win_extended_prefix(cwd))
+    }
+    if std.os.target() is .Windows {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "core.longpaths=true")
+    }
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            let reason = io_kind_label(kind)
+            if kind is .TimedOut {
+                fail poseidon.types.err_timeout("git_timeout", "git command timed out ($reason): $path", "retry")
+            }
+            fail poseidon.types.err_fail("git_spawn_failed", "failed to execute git ($reason): $path")
+        }
+    }
+    if out.timed_out {
+        fail poseidon.types.err_timeout("git_timeout", "git command timed out", "retry")
+    }
+    out
+}
+
+priv fn run_git_ok(
+    args: Vec<str>,
+    cwd: str,
+    err_code: str,
+    context: str,
+) -> str needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let out = run_git(args, cwd)?
+    if !(exit_code_of(out.status) is .Some(0)) {
+        let stderr_msg = out.stderr.trim()
+        let detail = if stderr_msg.is_empty() { out.stdout.trim() } else { stderr_msg }
+        fail poseidon.types.err_fail(err_code, "$context: $detail")
+    }
+    out.stdout
+}
+
+priv fn repo_basename(path: str) -> str {
+    let norm = std.path.normalize(path.trim())
+    if std.path.file_name_view(norm) is .Some(name_view) {
+        let name = name_view.to_owned()
+        if !name.is_empty() {
+            return name
+        }
+    }
+    // Fallback splitting on both '/' and '\\'.
+    let end = norm.len()
+    let trimmed_end = loop (e: u64 = end) {
+        if e == 0 { break 0 }
+        let b = norm.byte(e - 1)
+        if b == '/' || b == '\\' {
+            continue(e - 1)
+        }
+        break e
+    }
+    if trimmed_end == 0 { return "repo" }
+    let start = loop (i: u64 = trimmed_end) {
+        if i == 0 { break 0 }
+        let b = norm.byte(i - 1)
+        if b == '/' || b == '\\' {
+            break i
+        }
+        continue(i - 1)
+    }
+    let sub: view str = norm[start..trimmed_end]
+    let out = sub.to_owned()
+    if out.is_empty() { "repo" } else { out }
+}
+
+priv fn resolve_output_path(path: str) -> str needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let norm = std.path.normalize(path)
+    let fname = match std.path.file_name_view(norm) {
+        .Some(v) => v.to_owned(),
+        .None => norm.clone(),
+    }
+    if std.path.parent_view(norm) is .Some(parent_view) {
+        let parent = parent_view.to_owned()
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail map_io_err("fs_error", "creating parent directory", e)
+            }
+            let resolved_parent = std.sys.Fs.resolve(parent) catch {
+                std.sys.IoError { .. } => parent.clone()
+            }
+            return std.path.join(resolved_parent, fname)
+        }
+    }
+    let cwd_res = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { .. } => return norm
+    }
+    std.path.join(cwd_res, fname)
+}
+
+priv fn delete_temp_ref(repo_root: str, tmp_ref: str) needs { std.sys.Process } {
+    let _ok: bool = try {
+        let _out = run_git(["update-ref", "-d", tmp_ref.clone()], repo_root)?
+        true
+    } catch {
+        poseidon.types.PoseidonError { .. } => false
+    }
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove_tree(path)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_vm_live_state(state: str) -> bool {
+    let lower = to_ascii_lower(state.trim())
+    lower == "running"
+        || lower == "idle"
+        || lower == "live"
+        || lower == "ready"
+        || lower == "active"
+        || lower == "started"
+        || lower == "up"
+}
+
+/// Parses `git worktree list --porcelain` output and returns the worktree path
+/// checked out on `branch` (matching `branch refs/heads/<branch>`).
+pub fn parse_worktree_list_for_branch(porcelain: str, branch: str) -> Option<str> {
+    let want = branch.trim()
+    if want.is_empty() {
+        return .None
+    }
+    let target_ref = if want.starts_with("refs/heads/") {
+        want.clone()
+    } else {
+        "refs/heads/$want"
+    }
+
+    let current_path: str = ""
+    let lines = porcelain.lines()
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i])
+        if line.trim().is_empty() {
+            current_path = ""
+            continue
+        }
+        if line.starts_with("worktree ") {
+            let sub: view str = line[9..line.len()]
+            current_path = sub.to_owned().trim()
+            continue
+        }
+        if line.starts_with("branch ") {
+            let sub: view str = line[7..line.len()]
+            let ref_name = sub.to_owned().trim()
+            if !current_path.is_empty() && ref_name == target_ref {
+                return .Some(current_path)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the actual working directory on the remote VM for `session`:
+/// 1. Explicit `session.remote_worktree_path` if already recorded.
+/// 2. Matching T3/Git worktree discovered via `git -C <remote_repo_path> worktree list --porcelain`.
+/// 3. Fallback to `session.remote_repo_path`.
+pub fn resolve_remote_worktree_path(
+    session: poseidon.types.SessionRecord,
+) -> str needs { poseidon.services.ProviderService } {
+    let recorded = session.remote_worktree_path.trim()
+    if !recorded.is_empty() {
+        return recorded
+    }
+    if session.vm_id is .Some(vm_id) {
+        let br = session.branch.trim()
+        if !br.is_empty() {
+            let q_repo = poseidon.util.sh_quote(session.remote_repo_path)
+            let cmd = "git -C $q_repo worktree list --porcelain"
+            let probe_res: Option<poseidon.types.ExecResult> = try {
+                Option<poseidon.types.ExecResult>.Some(
+                    poseidon.services.ProviderService.exec_vm(vm_id, cmd, session.remote_repo_path, 30)?
+                )
+            } catch {
+                poseidon.types.PoseidonError { .. } => Option<poseidon.types.ExecResult>.None
+            }
+            if probe_res is .Some(res) {
+                if !res.timed_out && res.exit_code == 0 {
+                    if parse_worktree_list_for_branch(res.stdout, br) is .Some(wt_path) {
+                        return wt_path
+                    }
+                }
+            }
+        }
+    }
+    session.remote_repo_path.clone()
+}
+
+/// Parses `git status --porcelain` output into `(dirty_files, untracked_files)`.
+/// Leading whitespace on each line is preserved because column 0 is significant in porcelain v1.
+pub fn parse_porcelain_status(stdout: str) -> (Vec<str>, Vec<str>) {
+    let dirty: Vec<str> = []
+    let untracked: Vec<str> = []
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i])
+        if line.len() < 4 {
+            continue
+        }
+        let x = line.byte(0)
+        let y = line.byte(1)
+        if x == '!' && y == '!' {
+            continue
+        }
+        let raw_view: view str = line[3..line.len()]
+        let path = unquote_git_path(raw_view.to_owned())
+        if path.is_empty() {
+            continue
+        }
+        if x == '?' && y == '?' {
+            untracked.push(path)
+        } else {
+            dirty.push(path)
+        }
+    }
+    (dirty, untracked)
+}
+
+/// Extracts the primary ref name from `git bundle list-heads <bundle>` output.
+pub fn parse_bundle_head_ref(stdout: str) -> str fails { poseidon.types.PoseidonError } {
+    let lines = stdout.lines()
+    let first_ref: str = ""
+    let preferred_ref: str = ""
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i]).trim()
+        if line.is_empty() {
+            continue
+        }
+        let sep_idx = line.find(" ") catch {
+            NotFound => continue
+        }
+        if sep_idx + 1 >= line.len() {
+            continue
+        }
+        let rest_view: view str = line[sep_idx + 1..line.len()]
+        let ref_name = rest_view.to_owned().trim()
+        if ref_name.is_empty() {
+            continue
+        }
+        if first_ref.is_empty() {
+            first_ref = ref_name.clone()
+        }
+        if preferred_ref.is_empty() && (ref_name == "HEAD" || ref_name.starts_with("refs/heads/")) {
+            preferred_ref = ref_name
+        }
+    }
+    if !preferred_ref.is_empty() {
+        return preferred_ref
+    }
+    if !first_ref.is_empty() {
+        return first_ref
+    }
+    fail poseidon.types.err_fail("empty_bundle", "git bundle contains no advertised refs")
+}
+
+/// Live `GitService` implementation invoking local `git` (and delegating merge detection to `poseidon.merge`).
+pub layer GitLive: poseidon.services.GitService needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    fn inspect_repo(cwd: str, base_ref: str) -> poseidon.types.GitPlanInfo fails { poseidon.types.PoseidonError } {
+        let eff_ref = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() }
+        let root_raw = run_git_ok(
+            ["rev-parse", "--show-toplevel"],
+            cwd,
+            "not_a_git_repo",
+            "failed to locate Git repository root",
+        )?
+        let repo_root = root_raw.trim()
+        let repo_name = repo_basename(repo_root)
+
+        let commit_raw = run_git_ok(
+            ["rev-parse", "--verify", "${eff_ref}^{commit}"],
+            repo_root,
+            "invalid_base_ref",
+            "failed to resolve base ref '$eff_ref' to a commit",
+        )?
+        let base_commit = commit_raw.trim()
+
+        let branch_out = run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo_root)?
+        let current_branch = if exit_code_of(branch_out.status) is .Some(0) {
+            let b = branch_out.stdout.trim()
+            if b.is_empty() { "HEAD" } else { b }
+        } else {
+            "HEAD"
+        }
+
+        let remote_out = run_git(["remote", "get-url", "origin"], repo_root)?
+        let raw_remote_url: str = if exit_code_of(remote_out.status) is .Some(0) {
+            remote_out.stdout.trim()
+        } else {
+            ""
+        }
+        let (remote_url, _had_creds) = poseidon.util.redact_url_credentials(raw_remote_url)
+        let has_remote = !remote_url.is_empty()
+
+        let status_raw = run_git_ok(
+            ["-c", "core.quotepath=false", "status", "--porcelain"],
+            repo_root,
+            "git_status_failed",
+            "failed to inspect git working tree status",
+        )?
+        let (dirty_files, untracked_files) = parse_porcelain_status(status_raw)
+
+        poseidon.types.GitPlanInfo {
+            repo_root,
+            repo_name,
+            base_ref: eff_ref,
+            base_commit,
+            current_branch,
+            remote_url,
+            has_remote,
+            dirty_files,
+            untracked_files,
+        }
+    }
+
+    fn create_bundle(
+        repo_root: str,
+        base_commit: str,
+        out_bundle_path: str,
+    ) fails { poseidon.types.PoseidonError } {
+        let abs_bundle = resolve_output_path(out_bundle_path)?
+        let tmp_id = poseidon.util.short_id("ship", base_commit)
+        let tmp_ref = "refs/poseidon-tmp/$tmp_id"
+
+        let _ = run_git_ok(
+            ["update-ref", tmp_ref.clone(), base_commit.clone()],
+            repo_root,
+            "git_bundle_failed",
+            "failed to create temporary ref '$tmp_ref' at $base_commit",
+        )?
+        defer delete_temp_ref(repo_root, tmp_ref)
+
+        let _ = run_git_ok(
+            ["bundle", "create", abs_bundle.clone(), tmp_ref.clone()],
+            repo_root,
+            "git_bundle_failed",
+            "failed to create git bundle at '$abs_bundle'",
+        )?
+
+        let exists = std.sys.Fs.exists(abs_bundle) catch {
+            e => fail map_io_err("git_bundle_failed", "checking created bundle", e)
+        }
+        if !exists {
+            fail poseidon.types.err_fail("git_bundle_failed", "git bundle was not created at '$abs_bundle'")
+        }
+    }
+
+    fn import_bundle_ref(
+        repo_root: str,
+        bundle_path: str,
+        local_ref: str,
+    ) fails { poseidon.types.PoseidonError } {
+        let target_ref = local_ref.trim()
+        if !target_ref.starts_with("refs/") {
+            fail poseidon.types.err_fail(
+                "invalid_local_ref",
+                "import target ref must start with 'refs/' (got '$target_ref')",
+            )
+        }
+        // Never allow overwriting the currently checked-out branch ref.
+        let head_sym = run_git(["symbolic-ref", "-q", "HEAD"], repo_root)?
+        if exit_code_of(head_sym.status) is .Some(0) {
+            let active_ref = head_sym.stdout.trim()
+            if !active_ref.is_empty() && active_ref == target_ref {
+                fail poseidon.types.err_conflict(
+                    "active_branch_protected",
+                    "refusing to import bundle directly over currently checked-out ref '$active_ref'",
+                    "export --ref refs/poseidon/...",
+                )
+            }
+        }
+
+        let abs_bundle_raw = std.sys.Fs.resolve(bundle_path) catch {
+            std.sys.IoError { .. } => bundle_path.clone()
+        }
+        let abs_bundle = strip_win_extended_prefix(abs_bundle_raw)
+        let heads_stdout = run_git_ok(
+            ["bundle", "list-heads", abs_bundle.clone()],
+            repo_root,
+            "git_import_failed",
+            "failed to inspect heads in git bundle '$abs_bundle'",
+        )?
+        let source_ref = parse_bundle_head_ref(heads_stdout)?
+        let refspec = "+${source_ref}:${target_ref}"
+        let _ = run_git_ok(
+            ["fetch", abs_bundle.clone(), refspec],
+            repo_root,
+            "git_import_failed",
+            "failed to fetch bundle '$abs_bundle' into '$target_ref'",
+        )?
+    }
+
+    fn verify_restore_patch(
+        repo_root: str,
+        base_commit: str,
+        patch_path: str,
+        scratch_dir: str,
+    ) -> bool fails { poseidon.types.PoseidonError } {
+        let abs_patch_raw = std.sys.Fs.resolve(patch_path) catch {
+            e => fail map_io_err("patch_not_found", "resolving patch file", e)
+        }
+        let abs_patch = strip_win_extended_prefix(abs_patch_raw)
+        let patch_bytes = std.sys.Fs.read(abs_patch) catch {
+            e => fail map_io_err("patch_read_failed", "reading patch file", e)
+        }
+        if patch_bytes.is_empty() {
+            return true
+        }
+
+        std.sys.Fs.make_dir_all(scratch_dir) catch {
+            e => fail map_io_err("fs_error", "creating patch verification scratch directory", e)
+        }
+        let abs_scratch_raw = std.sys.Fs.resolve(scratch_dir) catch {
+            std.sys.IoError { .. } => scratch_dir.clone()
+        }
+        let abs_scratch = strip_win_extended_prefix(abs_scratch_raw)
+        // On Windows, `git -C` / `chdir()` hits the 248-char directory limit if the scratch clone
+        // sits deep inside a long home path; prefer a short OS temp directory when needed.
+        let effective_scratch = if (std.os.target() is .Windows) && abs_scratch.len() > 120 {
+            let tmp_base = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? abs_scratch.clone())
+            let short_dir = std.path.join(strip_win_extended_prefix(tmp_base), "poseidon-vfy")
+            std.sys.Fs.make_dir_all(short_dir) catch {
+                e => fail map_io_err("fs_error", "creating short temp patch verification directory", e)
+            }
+            short_dir
+        } else {
+            abs_scratch
+        }
+        let verify_id = poseidon.util.short_id("vfy", base_commit)
+        let verify_tree = std.path.join(effective_scratch, verify_id)
+        remove_tree_best_effort(verify_tree)
+        defer remove_tree_best_effort(verify_tree)
+
+        // Isolate verification in a shared temporary clone so the main repo's
+        // working tree, index, refs, and worktree registry are never touched.
+        let _ = run_git_ok(
+            ["clone", "--no-checkout", "--shared", repo_root.clone(), verify_tree.clone()],
+            effective_scratch,
+            "patch_verify_setup_failed",
+            "failed to prepare isolated clone for patch verification",
+        )?
+        let _ = run_git_ok(
+            ["checkout", "--detach", base_commit.clone()],
+            verify_tree,
+            "patch_verify_setup_failed",
+            "failed to checkout base commit '$base_commit' in scratch directory",
+        )?
+
+        let apply_out = run_git(["apply", "--check", abs_patch.clone()], verify_tree)?
+        match exit_code_of(apply_out.status) {
+            .Some(c) => c == 0,
+            .None => false,
+        }
+    }
+
+    fn check_merged(
+        repo_root: str,
+        branch: str,
+        target_branch: str,
+        check_pr: bool,
+    ) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError } {
+        poseidon.merge.check_branch_merged(repo_root, branch, target_branch, check_pr)?
+    }
+}
+
+/// Deterministic `GitService` mock layer forwarding to `poseidon.merge.MockGitState`.
+pub layer GitMock(state: Shared<Mutex<poseidon.merge.MockGitState>>): poseidon.services.GitService {
+    fn inspect_repo(cwd: str, base_ref: str) -> poseidon.types.GitPlanInfo fails { poseidon.types.PoseidonError } {
+        poseidon.merge.mock_inspect_repo(state, cwd, base_ref)?
+    }
+
+    fn create_bundle(repo_root: str, base_commit: str, out_bundle_path: str) fails { poseidon.types.PoseidonError } {
+        poseidon.merge.mock_create_bundle(state, repo_root, base_commit, out_bundle_path)?
+    }
+
+    fn import_bundle_ref(repo_root: str, bundle_path: str, local_ref: str) fails { poseidon.types.PoseidonError } {
+        poseidon.merge.mock_import_bundle_ref(state, repo_root, bundle_path, local_ref)?
+    }
+
+    fn verify_restore_patch(
+        repo_root: str,
+        base_commit: str,
+        patch_path: str,
+        scratch_dir: str,
+    ) -> bool fails { poseidon.types.PoseidonError } {
+        poseidon.merge.mock_verify_restore_patch(state, repo_root, base_commit, patch_path, scratch_dir)?
+    }
+
+    fn check_merged(
+        repo_root: str,
+        branch: str,
+        target_branch: str,
+        check_pr: bool,
+    ) -> poseidon.types.MergeCheckResult fails { poseidon.types.PoseidonError } {
+        poseidon.merge.mock_check_merged(state, repo_root, branch, target_branch, check_pr)?
+    }
+}
+
+/// Validates that `source_mode` is supported and compatible with the local repository.
+pub fn validate_source_mode(
+    info: poseidon.types.GitPlanInfo,
+    source_mode: str,
+) fails { poseidon.types.PoseidonError } {
+    if source_mode != "remote" && source_mode != "bundle" {
+        fail poseidon.types.err_fail(
+            "invalid_source_mode",
+            "unsupported source mode '$source_mode'; expected 'remote' or 'bundle'",
+        )
+    }
+    if source_mode == "remote" && !info.has_remote {
+        fail poseidon.types.err_conflict(
+            "no_git_remote",
+            "repository '${info.repo_name}' has no 'origin' remote; re-run with --source bundle to ship a local commit",
+            "plan --source bundle",
+        )
+    }
+}
+
+/// Produces explicit transparency warnings shown during `poseidon plan`.
+pub fn build_plan_warnings(
+    info: poseidon.types.GitPlanInfo,
+    source_mode: str,
+) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if source_mode == "bundle" {
+        warnings.push(
+            "git bundle mode ships reachable commit history up to ${info.base_commit}, including files that were previously removed in history",
+        )
+    }
+    if !info.dirty_files.is_empty() {
+        warnings.push(
+            "${info.dirty_files.len()} uncommitted tracked modification(s) remain local and will NOT be shipped to the VM",
+        )
+    }
+    if !info.untracked_files.is_empty() {
+        warnings.push(
+            "${info.untracked_files.len()} untracked local file(s) remain local and will NOT be shipped to the VM",
+        )
+    }
+    if source_mode == "remote" && !info.has_remote {
+        warnings.push(
+            "repository '${info.repo_name}' has no 'origin' remote; re-run with --source bundle to ship local commit history",
+        )
+    }
+    warnings
+}
+
+priv fn ensure_exec_ok(
+    res: poseidon.types.ExecResult,
+    err_code: str,
+    context: str,
+) -> str fails { poseidon.types.PoseidonError } {
+    if res.timed_out {
+        fail poseidon.types.err_timeout("${err_code}_timeout", "$context timed out", "retry")
+    }
+    if res.exit_code != 0 {
+        let stderr_msg = res.stderr.trim()
+        let detail = if stderr_msg.is_empty() { res.stdout.trim() } else { stderr_msg }
+        fail poseidon.types.err_fail(err_code, "$context (exit ${res.exit_code}): $detail")
+    }
+    res.stdout.clone()
+}
+
+/// Ships the pinned `session.base_commit` to the remote VM according to `session.source_mode`.
+pub fn ship_repository(
+    session: poseidon.types.SessionRecord,
+    home: str,
+) needs { poseidon.services.ProviderService, poseidon.services.GitService, std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let .Some(vm_id) = session.vm_id else {
+        fail poseidon.types.err_conflict(
+            "vm_missing",
+            "session '${session.name}' has no provisioned VM",
+            "start",
+        )
+    }
+
+    let q_repo = poseidon.util.sh_quote(session.remote_repo_path)
+    let q_commit = poseidon.util.sh_quote(session.base_commit)
+
+    if session.source_mode == "remote" {
+        let info = poseidon.services.GitService.inspect_repo(session.repo_root, session.base_ref)?
+        validate_source_mode(info, "remote")?
+        let (safe_remote_url, _had_creds) = poseidon.util.redact_url_credentials(info.remote_url)
+        let q_url = poseidon.util.sh_quote(safe_remote_url)
+        let cmd = "set -e; rm -rf $q_repo && mkdir -p $q_repo && git clone $q_url $q_repo && cd $q_repo && git checkout --detach $q_commit"
+        let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, "", 300)?
+        let _ = ensure_exec_ok(res, "ship_remote_failed", "cloning remote repository inside VM")?
+        return
+    }
+
+    if session.source_mode == "bundle" {
+        let session_export_dir = std.path.join(std.path.join(home, "exports"), session.session_id)
+        std.sys.Fs.make_dir_all(session_export_dir) catch {
+            e => fail map_io_err("fs_error", "creating local ship bundle directory", e)
+        }
+        let local_bundle = std.path.join(session_export_dir, "ship.bundle")
+        poseidon.services.GitService.create_bundle(
+            session.repo_root,
+            session.base_commit,
+            local_bundle,
+        )?
+        poseidon.services.ProviderService.upload_file(vm_id, local_bundle, REMOTE_SHIP_BUNDLE)?
+
+        let q_bundle = poseidon.util.sh_quote(REMOTE_SHIP_BUNDLE)
+        let cmd = "set -e; rm -rf $q_repo && mkdir -p $q_repo && cd $q_repo && git init && REF=$$(git bundle list-heads $q_bundle | head -n 1 | awk '{print $$2}') && [ -n \"$$REF\" ] && git fetch $q_bundle \"+$$REF:refs/poseidon-ship/base\" && git checkout --detach $q_commit && rm -f $q_bundle"
+        let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, "", 300)?
+        let _ = ensure_exec_ok(res, "ship_bundle_failed", "unpacking git bundle inside VM")?
+        return
+    }
+
+    fail poseidon.types.err_fail(
+        "invalid_source_mode",
+        "unsupported source mode '${session.source_mode}'; expected 'remote' or 'bundle'",
+    )
+}
+
+/// Pure parser for the deterministic remote worktree probe output.
+/// Returns `(remote_head, worktree_digest, untracked_files)`.
+pub fn parse_worktree_probe(
+    stdout: str,
+) -> (str, str, Vec<str>) fails { poseidon.types.PoseidonError } {
+    let head: str = ""
+    let digest: str = ""
+    let untracked: Vec<str> = []
+    let in_untracked: bool = false
+
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let line = strip_trailing_cr(lines[i])
+        if in_untracked {
+            if line == "POSEIDON_UNTRACKED_END" {
+                in_untracked = false
+            } else if !line.is_empty() {
+                untracked.push(line)
+            }
+            continue
+        }
+        if line.starts_with("POSEIDON_HEAD=") {
+            let sub: view str = line[14..line.len()]
+            head = sub.to_owned().trim()
+        } else if line.starts_with("POSEIDON_DIGEST=") {
+            let sub: view str = line[16..line.len()]
+            digest = sub.to_owned().trim()
+        } else if line == "POSEIDON_UNTRACKED_BEGIN" {
+            in_untracked = true
+        }
+    }
+
+    if head.is_empty() || digest.is_empty() {
+        fail poseidon.types.err_fail(
+            "probe_parse_failed",
+            "malformed remote worktree probe output: missing POSEIDON_HEAD or POSEIDON_DIGEST",
+        )
+    }
+    (head, digest, untracked)
+}
+
+/// Runs a single deterministic shell probe inside the remote VM to capture
+/// `(remote_head, worktree_digest, untracked_files)`.
+pub fn compute_remote_worktree_state(
+    vm_id: str,
+    workdir: str,
+) -> (str, str, Vec<str>) needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    let probe = "set -e\n"
+    probe.push("HEAD=$$(git rev-parse HEAD)\n")
+    probe.push("UNTRACKED=$$(git -c core.quotepath=false ls-files --others --exclude-standard | LC_ALL=C sort)\n")
+    probe.push("HASH_CMD='sha256sum'\n")
+    probe.push("if ! command -v sha256sum >/dev/null 2>&1; then HASH_CMD='shasum -a 256'; fi\n")
+    probe.push("DIGEST=$$( (printf 'HEAD:%s\\n' \"$$HEAD\"; git diff HEAD --binary; printf '%s\\n' \"$$UNTRACKED\" | while IFS= read -r f; do if [ -n \"$$f\" ]; then $$HASH_CMD -- \"$$f\" 2>/dev/null || printf 'U:%s:%s\\n' \"$$f\" \"$$(wc -c < \"$$f\" 2>/dev/null || echo 0)\"; fi; done) | $$HASH_CMD | awk '{print $$1}' )\n")
+    probe.push("printf 'POSEIDON_HEAD=%s\\n' \"$$HEAD\"\n")
+    probe.push("printf 'POSEIDON_DIGEST=%s\\n' \"$$DIGEST\"\n")
+    probe.push("printf 'POSEIDON_UNTRACKED_BEGIN\\n'\n")
+    probe.push("if [ -n \"$$UNTRACKED\" ]; then printf '%s\\n' \"$$UNTRACKED\"; fi\n")
+    probe.push("printf 'POSEIDON_UNTRACKED_END\\n'\n")
+
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, probe, workdir, 60)?
+    let stdout = ensure_exec_ok(res, "worktree_probe_failed", "probing remote worktree state")?
+    parse_worktree_probe(stdout)?
+}
+
+priv fn validate_safe_rel_path(rel: str) fails { poseidon.types.PoseidonError } {
+    if rel.is_empty()
+        || rel.starts_with("/")
+        || rel.starts_with("\\")
+        || rel.contains("\\")
+        || rel.contains(":")
+    {
+        fail poseidon.types.err_fail("unsafe_untracked_path", "refusing unsafe untracked path: '$rel'")
+    }
+    let segs = rel.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".." {
+            fail poseidon.types.err_fail("unsafe_untracked_path", "refusing parent-traversal untracked path: '$rel'")
+        }
+    }
+}
+
+priv fn join_host_rel(base_dir: str, posix_rel: str) -> str {
+    let cur = base_dir.clone()
+    let segs = posix_rel.split("/")
+    for i in 0..segs.len() {
+        if !segs[i].is_empty() && segs[i] != "." {
+            cur = std.path.join(cur, segs[i])
+        }
+    }
+    cur
+}
+
+priv fn remove_remote_temp_file(
+    vm_id: str,
+    remote_path: str,
+    workdir: str,
+) needs { poseidon.services.ProviderService } {
+    let q_path = poseidon.util.sh_quote(remote_path)
+    let _cleaned: bool = try {
+        let _ = poseidon.services.ProviderService.exec_vm(vm_id, "rm -f $q_path", workdir, 15)?
+        true
+    } catch {
+        poseidon.types.PoseidonError { .. } => false
+    }
+}
+
+/// Safely exports commits, binary diff patch, and untracked files from a remote VM
+/// without touching the user's local checkout, verifying worktree stability across
+/// collection and optionally verifying patch restoration in an isolated scratch directory.
+pub fn export_session_work(
+    session: poseidon.types.SessionRecord,
+    home: str,
+    local_ref_override: str,
+    verify: bool,
+) -> poseidon.types.ExportReceipt needs { poseidon.services.ProviderService, poseidon.services.GitService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    if session.task == "running" {
+        fail poseidon.types.err_conflict(
+            "agent_busy",
+            "cannot export session '${session.name}' while the agent task is running",
+            "wait",
+        )
+    }
+    let .Some(vm_id) = session.vm_id else {
+        fail poseidon.types.err_conflict(
+            "vm_missing",
+            "session '${session.name}' has no provisioned VM to export from",
+            "status",
+        )
+    }
+
+    // 1. Resolve remote T3/Git worktree path and snapshot remote worktree before collection.
+    let workdir = resolve_remote_worktree_path(session)
+    let (head_before, digest_before, untracked_before) =
+        compute_remote_worktree_state(vm_id, workdir)?
+
+    // 2. Prepare local export directories (clearing stale untracked files from prior exports).
+    let export_dir = std.path.join(std.path.join(home, "exports"), session.session_id)
+    let untracked_dir = std.path.join(export_dir, "untracked")
+    std.sys.Fs.make_dir_all(export_dir) catch {
+        e => fail map_io_err("fs_error", "creating export directory", e)
+    }
+    let untracked_exists = std.sys.Fs.exists(untracked_dir) catch {
+        e => fail map_io_err("fs_error", "checking untracked export directory", e)
+    }
+    if untracked_exists {
+        std.sys.Fs.remove_tree(untracked_dir) catch {
+            e => fail map_io_err("fs_error", "clearing stale untracked export directory", e)
+        }
+    }
+    std.sys.Fs.make_dir_all(untracked_dir) catch {
+        e => fail map_io_err("fs_error", "creating untracked export directory", e)
+    }
+
+    // 3. Determine isolated local ref target.
+    let local_ref = if !local_ref_override.trim().is_empty() {
+        local_ref_override.trim()
+    } else {
+        let slug = poseidon.util.slugify(session.name)
+        "refs/poseidon/$slug/${session.session_id}"
+    }
+
+    // 4. Export new commits (base_commit..HEAD) via git bundle into isolated local ref.
+    let commit_count: u64 = 0
+    if head_before != session.base_commit {
+        let q_base = poseidon.util.sh_quote(session.base_commit)
+        let count_res = poseidon.services.ProviderService.exec_vm(
+            vm_id,
+            "git rev-list --count $q_base..HEAD",
+            workdir,
+            60,
+        )?
+        let count_stdout = ensure_exec_ok(count_res, "export_count_failed", "counting remote commits")?
+        commit_count = std.num.parse_u64(count_stdout.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                fail poseidon.types.err_fail(
+                    "export_count_failed",
+                    "invalid commit count returned from remote VM: '${count_stdout.trim()}'",
+                )
+            }
+        }
+
+        if commit_count > 0 {
+            let q_bundle = poseidon.util.sh_quote(REMOTE_EXPORT_BUNDLE)
+            let bundle_cmd = "rm -f $q_bundle && git bundle create $q_bundle $q_base..HEAD"
+            let bundle_res = poseidon.services.ProviderService.exec_vm(
+                vm_id,
+                bundle_cmd,
+                workdir,
+                180,
+            )?
+            let _ = ensure_exec_ok(bundle_res, "export_bundle_failed", "creating commit bundle on remote VM")?
+
+            let local_bundle = std.path.join(export_dir, "commits.bundle")
+            poseidon.services.ProviderService.download_file(vm_id, REMOTE_EXPORT_BUNDLE, local_bundle)?
+            remove_remote_temp_file(vm_id, REMOTE_EXPORT_BUNDLE, workdir)
+
+            poseidon.services.GitService.import_bundle_ref(
+                session.repo_root,
+                local_bundle,
+                local_ref,
+            )?
+        }
+    }
+
+    // 5. Capture uncommitted tracked binary diff into changes.patch.
+    let q_patch = poseidon.util.sh_quote(REMOTE_EXPORT_PATCH)
+    let diff_cmd = "rm -f $q_patch && git diff HEAD --binary > $q_patch"
+    let diff_res = poseidon.services.ProviderService.exec_vm(
+        vm_id,
+        diff_cmd,
+        workdir,
+        120,
+    )?
+    let _ = ensure_exec_ok(diff_res, "export_diff_failed", "capturing binary diff on remote VM")?
+
+    let local_patch = std.path.join(export_dir, "changes.patch")
+    poseidon.services.ProviderService.download_file(vm_id, REMOTE_EXPORT_PATCH, local_patch)?
+    remove_remote_temp_file(vm_id, REMOTE_EXPORT_PATCH, workdir)
+
+    let patch_exists = std.sys.Fs.exists(local_patch) catch {
+        e => fail map_io_err("fs_error", "checking downloaded patch file", e)
+    }
+    let patch_bytes: u64 = if patch_exists {
+        let content = std.sys.Fs.read(local_patch) catch {
+            e => fail map_io_err("fs_error", "reading downloaded patch file", e)
+        }
+        content.len()
+    } else {
+        0
+    }
+
+    // 6. Download untracked files into exports/<session_id>/untracked/.
+    for i in 0..untracked_before.len() {
+        let rel = untracked_before[i].clone()
+        validate_safe_rel_path(rel)?
+        let remote_file = std.path.join_in(.Posix, workdir, rel)
+        let local_file = join_host_rel(untracked_dir, rel)
+        if std.path.parent_view(local_file) is .Some(dir_view) {
+            let dir = dir_view.to_owned()
+            if !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir) catch {
+                    e => fail map_io_err("fs_error", "creating directory for untracked file", e)
+                }
+            }
+        }
+        poseidon.services.ProviderService.download_file(vm_id, remote_file, local_file)?
+    }
+
+    // 7. Write manifest.json.
+    let exported_at = poseidon.util.now_rfc3339()
+    let manifest = ExportManifest {
+        session_id: session.session_id.clone(),
+        base_commit: session.base_commit.clone(),
+        remote_head: head_before.clone(),
+        worktree_digest: digest_before.clone(),
+        local_ref: local_ref.clone(),
+        commit_count,
+        patch_file: "changes.patch",
+        patch_bytes,
+        untracked_files: untracked_before.clone(),
+        exported_at: exported_at.clone(),
+    }
+    let manifest_path = std.path.join(export_dir, "manifest.json")
+    std.sys.write_text(manifest_path, std.json.encode_pretty(manifest)) catch {
+        e => fail map_io_err("fs_error", "writing export manifest.json", e)
+    }
+
+    // 8. Re-probe remote worktree AFTER collection to guarantee stability during export.
+    let (head_after, digest_after, _untracked_after) =
+        compute_remote_worktree_state(vm_id, workdir)?
+    if head_after != head_before || digest_after != digest_before {
+        fail poseidon.types.err_conflict(
+            "export_unstable",
+            "remote workspace changed while export was in progress; stop background edits and retry export",
+            "export",
+        )
+    }
+
+    // 9. Optionally verify patch restoration in an isolated scratch checkout.
+    let verified: bool = false
+    if verify {
+        if patch_bytes > 0 {
+            let scratch_dir = std.path.join(export_dir, "verify-scratch")
+            let ok = poseidon.services.GitService.verify_restore_patch(
+                session.repo_root,
+                head_before,
+                local_patch,
+                scratch_dir,
+            )?
+            if !ok {
+                fail poseidon.types.err_conflict(
+                    "export_verify_failed",
+                    "exported changes.patch failed isolated git apply --check verification",
+                    "export",
+                )
+            }
+        }
+        verified = true
+    }
+
+    poseidon.types.ExportReceipt {
+        receipt_id: poseidon.util.short_id("exp", session.session_id),
+        session_id: session.session_id.clone(),
+        exported_at,
+        remote_head: head_before,
+        worktree_digest: digest_before,
+        local_ref,
+        export_dir,
+        commit_count,
+        patch_bytes,
+        untracked_files: untracked_before,
+        verified,
+    }
+}
+
+/// Guards destructive VM deletion against losing unexported work or post-export drift.
+pub fn verify_clean_for_destroy(
+    session: poseidon.types.SessionRecord,
+    force: bool,
+) needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    if force {
+        return
+    }
+    let .Some(receipt) = session.last_export else {
+        fail poseidon.types.err_conflict(
+            "export_required",
+            "export session before destroying or pass --force",
+            "export",
+        )
+    }
+    let .Some(vm_id) = session.vm_id else {
+        fail poseidon.types.err_conflict(
+            "remote_unconfirmed",
+            "cannot reconfirm remote state before destroy; pass --force to override",
+            "status",
+        )
+    }
+
+    // Check VM liveness BEFORE any exec_vm call so stopped VMs are never woken accidentally.
+    let vm = try {
+        poseidon.services.ProviderService.get_vm(vm_id)?
+    } catch {
+        poseidon.types.PoseidonError { .. } => {
+            fail poseidon.types.err_conflict(
+                "remote_unconfirmed",
+                "cannot reconfirm remote state before destroy; pass --force to override",
+                "status",
+            )
+        }
+    }
+    if !is_vm_live_state(vm.state) {
+        let lower_state = to_ascii_lower(vm.state.trim())
+        let msg = if lower_state == "stopped"
+            || lower_state == "stopping"
+            || lower_state == "paused"
+            || lower_state == "suspended"
+            || lower_state == "exited"
+            || lower_state == "hibernated"
+        {
+            "VM is stopped; cannot verify remote state without waking it — resume and re-export or pass --force"
+        } else {
+            "VM is not live (state '${vm.state}'); cannot verify remote state without waking it — resume and re-export or pass --force"
+        }
+        fail poseidon.types.err_conflict("remote_unconfirmed", msg, "resume")
+    }
+
+    let workdir = resolve_remote_worktree_path(session)
+    let (current_head, current_digest, _untracked) = try {
+        compute_remote_worktree_state(vm_id, workdir)?
+    } catch {
+        poseidon.types.PoseidonError { .. } => {
+            fail poseidon.types.err_conflict(
+                "remote_unconfirmed",
+                "cannot reconfirm remote state before destroy; pass --force to override",
+                "status",
+            )
+        }
+    }
+
+    if current_head != receipt.remote_head || current_digest != receipt.worktree_digest {
+        fail poseidon.types.err_conflict(
+            "dirty_since_export",
+            "remote workspace changed after last export; re-export before destroying",
+            "export",
+        )
+    }
+}

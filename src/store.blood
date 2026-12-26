@@ -1,0 +1,655 @@
+/// Durable local state store, per-session exclusive locking, idempotency ledger,
+/// metric history, and built-in/custom Olympian environment profiles.
+namespace poseidon.store
+
+priv const MAX_NOTIFICATIONS: u64 = 200
+priv const MAX_METRIC_SAMPLES: u64 = 60
+priv const MAX_IDEMPOTENCY_ENTRIES: u64 = 500
+priv const MAX_LOCK_KEY_LEN: u64 = 64
+
+/// Resolves the Poseidon home directory from `POSEIDON_HOME`, else `USERPROFILE` or `HOME` + `/.poseidon`.
+pub fn poseidon_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("POSEIDON_HOME") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, ".poseidon")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, ".poseidon")
+        }
+    }
+    ".poseidon"
+}
+
+/// Ensures the Poseidon state root and its `locks`, `exports`, and `logs` subdirectories exist.
+pub fn ensure_store_dirs(home: str) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    make_dir_checked(home, "create poseidon home")?
+    make_dir_checked(std.path.join(home, "locks"), "create locks directory")?
+    make_dir_checked(std.path.join(home, "exports"), "create exports directory")?
+    make_dir_checked(std.path.join(home, "logs"), "create logs directory")?
+}
+
+/// Loads `~/.poseidon/config.json`, returning defaults when missing.
+pub fn load_config(home: str) -> poseidon.types.PoseidonConfig needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let path = std.path.join(home, "config.json")
+    let text = read_optional_json_text(path, "config.json")?
+    if text.is_empty() {
+        return poseidon.types.PoseidonConfig {}
+    }
+    std.json.decode<poseidon.types.PoseidonConfig>(text) catch {
+        std.json.Bad { at, expected, .. } => fail poseidon.types.err_fail(
+            "store_corrupt",
+            "failed to decode config.json at byte $at (expected $expected): $path",
+        ),
+    }
+}
+
+/// Atomically persists `~/.poseidon/config.json` as pretty-printed JSON.
+pub fn save_config(home: str, cfg: poseidon.types.PoseidonConfig) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let path = std.path.join(home, "config.json")
+    write_json_atomic<poseidon.types.PoseidonConfig>(path, "config.json", cfg)?
+}
+
+/// Loads `~/.poseidon/index.json`, returning an empty `IndexState` when missing.
+pub fn load_index(home: str) -> poseidon.types.IndexState needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let path = std.path.join(home, "index.json")
+    let text = read_optional_json_text(path, "index.json")?
+    if text.is_empty() {
+        return poseidon.types.IndexState {}
+    }
+    std.json.decode<poseidon.types.IndexState>(text) catch {
+        std.json.Bad { at, expected, .. } => fail poseidon.types.err_fail(
+            "store_corrupt",
+            "failed to decode index.json at byte $at (expected $expected): $path",
+        ),
+    }
+}
+
+/// Atomically persists `~/.poseidon/index.json` as pretty-printed JSON.
+pub fn save_index(home: str, idx: poseidon.types.IndexState) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let path = std.path.join(home, "index.json")
+    write_json_atomic<poseidon.types.IndexState>(path, "index.json", idx)?
+}
+
+/// Loads `~/.poseidon/notifications.json`, returning an empty list when missing.
+pub fn load_notifications(home: str) -> Vec<poseidon.types.NotifyRecord> needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let path = std.path.join(home, "notifications.json")
+    let text = read_optional_json_text(path, "notifications.json")?
+    if text.is_empty() {
+        return []
+    }
+    std.json.decode<Vec<poseidon.types.NotifyRecord>>(text) catch {
+        std.json.Bad { at, expected, .. } => fail poseidon.types.err_fail(
+            "store_corrupt",
+            "failed to decode notifications.json at byte $at (expected $expected): $path",
+        ),
+    }
+}
+
+/// Appends a notification record, keeping at most the last 200 entries, and writes atomically.
+pub fn append_notification(home: str, rec: poseidon.types.NotifyRecord) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let items = load_notifications(home)?
+    items.push(rec.clone())
+    if items.len() > MAX_NOTIFICATIONS {
+        items.drop_front(items.len() - MAX_NOTIFICATIONS)
+    }
+    let path = std.path.join(home, "notifications.json")
+    write_json_atomic<Vec<poseidon.types.NotifyRecord>>(path, "notifications.json", items)?
+}
+
+/// Clears all stored notification records atomically.
+pub fn clear_notifications(home: str) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let empty: Vec<poseidon.types.NotifyRecord> = []
+    let path = std.path.join(home, "notifications.json")
+    write_json_atomic<Vec<poseidon.types.NotifyRecord>>(path, "notifications.json", empty)?
+}
+
+/// Looks up a session by exact `session_id`, `name` (preferring non-destroyed), or `vm_id`.
+pub fn find_session(idx: poseidon.types.IndexState, key: str) -> Option<poseidon.types.SessionRecord> {
+    if key.is_empty() {
+        return .None
+    }
+    for s in idx.sessions {
+        if s.session_id == key {
+            return .Some(s.clone())
+        }
+    }
+    let fallback_name: Option<poseidon.types.SessionRecord> = .None
+    for s in idx.sessions {
+        if s.name == key {
+            if s.machine != "destroyed" {
+                return .Some(s.clone())
+            }
+            if fallback_name.is_none() {
+                fallback_name = .Some(s.clone())
+            }
+        }
+    }
+    if fallback_name is .Some(found) {
+        return .Some(found.clone())
+    }
+    for s in idx.sessions {
+        if s.vm_id is .Some(vid) {
+            if vid == key {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Inserts or updates a session record keyed by `session_id`.
+pub fn upsert_session(mut idx: poseidon.types.IndexState, rec: poseidon.types.SessionRecord) {
+    for s in mut idx.sessions {
+        if s.session_id == rec.session_id {
+            s = rec.clone()
+            return
+        }
+    }
+    idx.sessions.push(rec.clone())
+}
+
+/// Looks up a persisted plan by `plan_id`.
+pub fn find_plan(idx: poseidon.types.IndexState, plan_id: str) -> Option<poseidon.types.PlanRecord> {
+    if plan_id.is_empty() {
+        return .None
+    }
+    for p in idx.plans {
+        if p.plan_id == plan_id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or updates a plan record keyed by `plan_id`.
+pub fn upsert_plan(mut idx: poseidon.types.IndexState, plan: poseidon.types.PlanRecord) {
+    for p in mut idx.plans {
+        if p.plan_id == plan.plan_id {
+            p = plan.clone()
+            return
+        }
+    }
+    idx.plans.push(plan.clone())
+}
+
+/// Allocates a collision-free local port in `DEFAULT_PORT_START..=DEFAULT_PORT_END`
+/// not currently reserved by any non-destroyed session.
+pub fn allocate_port(mut idx: poseidon.types.IndexState) -> u64 {
+    let start_bound = poseidon.types.DEFAULT_PORT_START
+    let end_bound = poseidon.types.DEFAULT_PORT_END
+    let span = end_bound - start_bound + 1
+    let start_port = if idx.next_port >= start_bound && idx.next_port <= end_bound {
+        idx.next_port
+    } else {
+        start_bound
+    }
+
+    for offset in 0..span {
+        let cand = start_bound + ((start_port - start_bound + offset) % span)
+        if !is_port_in_use(idx, cand) {
+            idx.next_port = if cand >= end_bound { start_bound } else { cand + 1 }
+            return cand
+        }
+    }
+
+    idx.next_port = if start_port >= end_bound { start_bound } else { start_port + 1 }
+    start_port
+}
+
+/// Checks whether a `request_id` was previously recorded.
+/// Returns `.Some(entry)` on exact command+fingerprint match, fails with `idempotency_conflict`
+/// on mismatch, and returns `.None` if unseen.
+pub fn check_idempotency(
+    idx: poseidon.types.IndexState,
+    request_id: str,
+    command: str,
+    fingerprint: str,
+) -> Option<poseidon.types.IdempotencyEntry> fails { poseidon.types.PoseidonError } {
+    if request_id.is_empty() {
+        return .None
+    }
+    for entry in idx.idempotency {
+        if entry.request_id == request_id {
+            if entry.command == command && entry.fingerprint == fingerprint {
+                return .Some(entry.clone())
+            }
+            fail poseidon.types.err_conflict(
+                "idempotency_conflict",
+                "request_id '$request_id' was already used for '${entry.command}' with different arguments",
+                "use a new --request-id or repeat the exact original request",
+            )
+        }
+    }
+    .None
+}
+
+/// Records or updates an idempotency entry, retaining the most recent entries.
+pub fn record_idempotency(mut idx: poseidon.types.IndexState, entry: poseidon.types.IdempotencyEntry) {
+    for existing in mut idx.idempotency {
+        if existing.request_id == entry.request_id {
+            existing = entry.clone()
+            return
+        }
+    }
+    idx.idempotency.push(entry.clone())
+    if idx.idempotency.len() > MAX_IDEMPOTENCY_ENTRIES {
+        idx.idempotency.drop_front(idx.idempotency.len() - MAX_IDEMPOTENCY_ENTRIES)
+    }
+}
+
+/// Appends a metric sample for `vm_id`, retaining at most the newest 60 samples per VM.
+pub fn record_metric_sample(mut idx: poseidon.types.IndexState, vm_id: str, sample: poseidon.types.MetricSample) {
+    if vm_id.is_empty() {
+        return
+    }
+    let samples: Vec<poseidon.types.MetricSample> = match idx.metrics_history.remove(vm_id) {
+        .Some(existing) => move existing,
+        .None => [],
+    }
+    samples.push(sample.clone())
+    if samples.len() > MAX_METRIC_SAMPLES {
+        samples.drop_front(samples.len() - MAX_METRIC_SAMPLES)
+    }
+    idx.metrics_history.insert(vm_id.clone(), move samples)
+}
+
+/// Marks an externally discovered VM ID as known.
+/// Returns `true` if newly discovered, `false` if already known or empty.
+pub fn mark_external_vm_known(mut idx: poseidon.types.IndexState, vm_id: str) -> bool {
+    if vm_id.is_empty() {
+        return false
+    }
+    for existing in idx.known_external_vm_ids {
+        if existing == vm_id {
+            return false
+        }
+    }
+    idx.known_external_vm_ids.push(vm_id.clone())
+    true
+}
+
+/// Acquires the global index lock under `<home>/locks/__index__.lock` with a bounded wait
+/// so parallel Poseidon invocations never lose updates or double-allocate ports/slots.
+pub fn acquire_index_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let lock_path = std.path.join(std.path.join(home, "locks"), "__index__.lock")
+    std.sys.Fs.lock_path_within(lock_path, std.time.seconds(5), .Exclusive) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                fail poseidon.types.err_conflict(
+                    "index_locked",
+                    "Poseidon index is busy with another concurrent command",
+                    "retry shortly",
+                )
+            }
+            fail io_err("acquire global index lock", kind, path)
+        }
+    }
+}
+
+/// Checks whether a notification for `(event_type, session_id, vm_id)` was already recorded
+/// within `cooldown_seconds` to avoid alert spam during polling.
+pub fn notification_within_cooldown(
+    home: str,
+    event_type: str,
+    session_id: str,
+    vm_id: str,
+    cooldown_seconds: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if cooldown_seconds == 0 || event_type == "test" { return false }
+    let recs = load_notifications(home) catch {
+        poseidon.types.PoseidonError { .. } => return false
+    }
+    let idx: u64 = recs.len()
+    loop (i: u64 = idx) {
+        if i == 0 { break false }
+        let rec = recs[i - 1].clone()
+        if rec.event.event_type == event_type
+            && rec.event.session_id == session_id
+            && rec.event.vm_id == vm_id
+        {
+            let age = poseidon.util.age_seconds(rec.event.timestamp)
+            if age < cooldown_seconds {
+                break true
+            }
+        }
+        continue(i - 1)
+    }
+}
+
+/// Acquires an exclusive non-blocking lock for a session key under `<home>/locks/`.
+/// Fails with `session_locked` (exit code 3) if another holder currently owns the lock.
+pub fn acquire_session_lock(home: str, key: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    ensure_store_dirs(home)?
+    let leaf = sanitize_lock_leaf(key)
+    let lock_path = std.path.join(std.path.join(home, "locks"), leaf)
+    let maybe_lock = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+        std.sys.IoError { kind, path } => fail io_err("acquire session lock for '$key'", kind, path),
+    }
+    match move maybe_lock {
+        .Some(lk) => move lk,
+        .None => fail poseidon.types.err_conflict(
+            "session_locked",
+            "session '$key' is currently locked by another Poseidon operation",
+            "wait for the active operation on '$key' to finish and retry",
+        ),
+    }
+}
+
+/// Releases an exclusive session lock acquired by `acquire_session_lock`.
+pub fn release_session_lock(move lk: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move lk)
+}
+
+/// Counts lock sentinel files currently present in `<home>/locks/`.
+pub fn count_lock_files(home: str) -> u64 needs { std.sys.Fs } {
+    let locks_dir = std.path.join(home, "locks")
+    let entries = std.sys.Fs.list(locks_dir) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let count: u64 = 0
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(".lock") {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Returns the 4 built-in Aquatic-Olympian sandbox environment recipes.
+pub fn builtin_profiles() -> Vec<poseidon.types.ProfileSpec> {
+    [
+        poseidon.types.ProfileSpec {
+            name: "aegean-web",
+            title: "Aegean Web",
+            description: "Node/Bun/Vite frontend & fullstack workspace (alias: web)",
+            vm_size: "default",
+            ttl_seconds: 7200,
+            environment: "",
+            setup_commands: [
+                "node -v || true",
+                "bun -v || pnpm -v || npm -v || true",
+            ],
+            default_ports: [3000, 5173],
+            auto_destroy_on_merge: false,
+            builtin: true,
+        },
+        poseidon.types.ProfileSpec {
+            name: "trident-fullstack",
+            title: "Trident Fullstack",
+            description: "Docker + Postgres + Redis + Node isolated stack (alias: postgres)",
+            vm_size: "large",
+            ttl_seconds: 10800,
+            environment: "",
+            setup_commands: [
+                "docker --version || true",
+                "psql --version || true",
+                "redis-cli --version || true",
+                "node -v || true",
+            ],
+            default_ports: [3000, 5432, 6379],
+            auto_destroy_on_merge: false,
+            builtin: true,
+        },
+        poseidon.types.ProfileSpec {
+            name: "pelagic-rust",
+            title: "Pelagic Rust",
+            description: "Rust/Blood/LLVM heavy native builds (alias: rust)",
+            vm_size: "large",
+            ttl_seconds: 10800,
+            environment: "",
+            setup_commands: [
+                "rustc --version || true",
+                "cargo --version || true",
+                "clang --version || true",
+            ],
+            default_ports: [8080],
+            auto_destroy_on_merge: false,
+            builtin: true,
+        },
+        poseidon.types.ProfileSpec {
+            name: "olympus-ai",
+            title: "Olympus AI",
+            description: "Parallel AI agent & Python/TypeScript sandbox with auto-destroy on merge (alias: ai)",
+            vm_size: "default",
+            ttl_seconds: 7200,
+            environment: "",
+            setup_commands: [
+                "python3 --version || true",
+                "uv --version || true",
+                "node -v || true",
+            ],
+            default_ports: [3000, 8000],
+            auto_destroy_on_merge: true,
+            builtin: true,
+        },
+    ]
+}
+
+/// Returns all available profiles (built-in recipes overlaid with user custom profiles).
+pub fn all_profiles(cfg: poseidon.types.PoseidonConfig) -> Vec<poseidon.types.ProfileSpec> {
+    let out = builtin_profiles()
+    for custom in cfg.custom_profiles {
+        let replaced = for existing in mut out {
+            if existing.name == custom.name {
+                existing = custom.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            out.push(custom.clone())
+        }
+    }
+    out
+}
+
+/// Finds a profile by canonical name, custom name, or built-in alias (`web`, `postgres`, `rust`, `ai`).
+pub fn find_profile(cfg: poseidon.types.PoseidonConfig, name: str) -> Option<poseidon.types.ProfileSpec> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for custom in cfg.custom_profiles {
+        if custom.name == trimmed {
+            return .Some(custom.clone())
+        }
+    }
+    let canonical = resolve_profile_alias(trimmed)
+    if canonical != trimmed {
+        for custom in cfg.custom_profiles {
+            if custom.name == canonical {
+                return .Some(custom.clone())
+            }
+        }
+    }
+    for bp in builtin_profiles() {
+        if bp.name == canonical || bp.name == trimmed {
+            return .Some(bp.clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or updates a user custom profile in `cfg.custom_profiles`.
+pub fn upsert_profile(mut cfg: poseidon.types.PoseidonConfig, spec: poseidon.types.ProfileSpec) {
+    let stored = poseidon.types.ProfileSpec {
+        name: spec.name.clone(),
+        title: spec.title.clone(),
+        description: spec.description.clone(),
+        vm_size: spec.vm_size.clone(),
+        ttl_seconds: spec.ttl_seconds,
+        environment: spec.environment.clone(),
+        setup_commands: spec.setup_commands.clone(),
+        default_ports: spec.default_ports.clone(),
+        auto_destroy_on_merge: spec.auto_destroy_on_merge,
+        builtin: false,
+    }
+    for existing in mut cfg.custom_profiles {
+        if existing.name == stored.name {
+            existing = stored.clone()
+            return
+        }
+    }
+    cfg.custom_profiles.push(move stored)
+}
+
+/// Deletes a user custom profile by name (or alias if overriding a built-in).
+/// Returns `true` if removed, `false` if not present in `cfg.custom_profiles`.
+pub fn delete_profile(mut cfg: poseidon.types.PoseidonConfig, name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    for i in 0..cfg.custom_profiles.len() {
+        if cfg.custom_profiles[i].name == trimmed {
+            let removed = cfg.custom_profiles.remove(i) catch {
+                std.NotFound { .. } => return false,
+            }
+            let _unused = removed.name.len()
+            return true
+        }
+    }
+    let canonical = resolve_profile_alias(trimmed)
+    if canonical != trimmed {
+        for i in 0..cfg.custom_profiles.len() {
+            if cfg.custom_profiles[i].name == canonical {
+                let removed = cfg.custom_profiles.remove(i) catch {
+                    std.NotFound { .. } => return false,
+                }
+                let _unused = removed.name.len()
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn make_dir_checked(path: str, action: str) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, path: ep } => fail io_err(action, kind, ep),
+    }
+}
+
+priv fn read_optional_json_text(path: str, label: str) -> str needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "",
+        std.sys.IoError { kind, path: ep } => fail io_err("read $label", kind, ep),
+        std.Malformed { .. } => fail poseidon.types.err_fail(
+            "store_corrupt",
+            "$label contains invalid UTF-8: $path",
+        ),
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    raw
+}
+
+priv fn write_json_atomic<T: std.Json>(path: str, label: str, value: T) needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<T>(value, std.json.PrettyOptions {}, mut buf)
+    buf.push_byte('\n')
+    std.sys.Fs.write_atomic(path, buf.view_of()) catch {
+        std.sys.IoError { kind, path: ep } => fail io_err("write $label", kind, ep),
+    }
+}
+
+priv fn io_err(action: str, kind: std.sys.IoKind, path: str) -> poseidon.types.PoseidonError {
+    let reason = io_kind_label(kind)
+    poseidon.types.err_fail("store_io_error", "failed to $action ($reason): $path")
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid path",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+    }
+}
+
+priv fn is_port_in_use(idx: poseidon.types.IndexState, port: u64) -> bool {
+    for s in idx.sessions {
+        if s.machine != "destroyed" && s.local_port == port {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sanitize_lock_leaf(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len())
+    for i in 0..key.len() {
+        if out.len() >= MAX_LOCK_KEY_LEN {
+            break
+        }
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let clean = out.to_str() ?? ""
+    if clean.is_empty() {
+        "session"
+    } else {
+        clean
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn resolve_profile_alias(name: str) -> str {
+    match ascii_lower(name) {
+        "web" => "aegean-web",
+        "postgres" => "trident-fullstack",
+        "rust" => "pelagic-rust",
+        "ai" => "olympus-ai",
+        "aegean-web" => "aegean-web",
+        "trident-fullstack" => "trident-fullstack",
+        "pelagic-rust" => "pelagic-rust",
+        "olympus-ai" => "olympus-ai",
+        _ => name.clone(),
+    }
+}

@@ -1,0 +1,500 @@
+/// Core domain models, JSON wire types, and error contracts for Poseidon.
+namespace poseidon.types
+
+/// Canonical schema version emitted in every `--json` response.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Exit codes defined by the Poseidon agent CLI contract.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_INTERVENTION: u8 = 2
+pub const EXIT_CONFLICT: u8 = 3
+pub const EXIT_TIMEOUT: u8 = 4
+
+/// Managed label keys stamped on remote sandboxes so Poseidon can reconcile
+/// lost creates and distinguish managed VMs from externally created VMs.
+pub const LABEL_MANAGED: str = "poseidon.managed"
+pub const LABEL_SESSION_ID: str = "poseidon.session_id"
+pub const LABEL_NAME: str = "poseidon.name"
+pub const LABEL_REPO: str = "poseidon.repo"
+pub const LABEL_BRANCH: str = "poseidon.branch"
+pub const LABEL_AUTO_DESTROY: str = "poseidon.auto_destroy_on_merge"
+
+/// Default guardrails from PLANO.md.
+pub const DEFAULT_MAX_CONCURRENT_VMS: u64 = 2
+pub const DEFAULT_TTL_SECONDS: u64 = 7200
+pub const DEFAULT_PORT_START: u64 = 19100
+pub const DEFAULT_PORT_END: u64 = 19999
+pub const DEFAULT_REMOTE_T3_PORT: u64 = 3773
+pub const DEFAULT_CPU_ALERT_PCT: u64 = 90
+pub const DEFAULT_MEM_ALERT_PCT: u64 = 85
+pub const DEFAULT_DISK_ALERT_PCT: u64 = 85
+
+/// Structured operational error carried across Poseidon modules.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PoseidonError {
+    pub code: str
+    pub message: str
+    pub exit_code: u8 = 1
+    pub retryable: bool = false
+    pub next_action: str = ""
+}
+
+/// Helper constructors for canonical error categories.
+pub fn err_fail(code: str, message: str) -> PoseidonError {
+    PoseidonError { code: code.clone(), message: message.clone(), exit_code: EXIT_ERROR, retryable: false, next_action: "" }
+}
+
+pub fn err_retryable(code: str, message: str, next_action: str) -> PoseidonError {
+    PoseidonError { code: code.clone(), message: message.clone(), exit_code: EXIT_ERROR, retryable: true, next_action: next_action.clone() }
+}
+
+pub fn err_intervention(code: str, message: str, next_action: str) -> PoseidonError {
+    PoseidonError { code: code.clone(), message: message.clone(), exit_code: EXIT_INTERVENTION, retryable: false, next_action: next_action.clone() }
+}
+
+pub fn err_conflict(code: str, message: str, next_action: str) -> PoseidonError {
+    PoseidonError { code: code.clone(), message: message.clone(), exit_code: EXIT_CONFLICT, retryable: false, next_action: next_action.clone() }
+}
+
+pub fn err_timeout(code: str, message: str, next_action: str) -> PoseidonError {
+    PoseidonError { code: code.clone(), message: message.clone(), exit_code: EXIT_TIMEOUT, retryable: true, next_action: next_action.clone() }
+}
+
+/// Capabilities declared by a sandbox provider before any resource is allocated.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderCapabilities {
+    pub preserves_disk: bool
+    pub supports_ttl: bool
+    pub supports_private_tunnel: bool
+    pub supports_labels: bool
+    pub supports_snapshots: bool
+    pub supports_metrics_exec: bool
+    pub supports_preview_host: bool
+    pub supports_no_env: bool
+}
+
+/// Requirement checklist checked before provisioning against a provider.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderRequirements {
+    pub need_preserves_disk: bool = false
+    pub need_ttl: bool = false
+    pub need_private_tunnel: bool = true
+    pub need_labels: bool = false
+    pub need_preview_host: bool = false
+    pub need_no_env: bool = false
+}
+
+/// Classification of a VM discovered on a remote provider.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum VmOrigin {
+    Managed
+    OrphanManaged
+    External
+}
+
+/// Remote sandbox descriptor normalized across Boat, Docker, and mock providers.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RemoteVm {
+    pub id: str
+    pub provider: str
+    pub name: str
+    pub state: str
+    pub health: str = "ok"
+    pub vm_type: str = "default"
+    pub vcpu: u64 = 4
+    pub memory_gb: u64 = 8
+    pub billing_multiplier: u64 = 1
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub stopped_at: str = ""
+    pub ttl_seconds: Option<u64> = .None
+    pub ssh_endpoint: str = ""
+    pub url: str = ""
+    pub environment: str = ""
+    pub team_id: str = ""
+    pub team_name: str = ""
+    pub snapshot_available: bool = false
+    pub labels: Map<str, str> = Map.new()
+}
+
+/// A discovered VM enriched with Poseidon ownership classification.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DiscoveredVm {
+    pub vm: RemoteVm
+    pub origin: VmOrigin
+    pub session_id: Option<str> = .None
+    pub session_name: Option<str> = .None
+    pub note: str = ""
+}
+
+/// Parameters for provisioning a new VM through a provider.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateVmRequest {
+    pub session_id: str
+    pub name: str
+    pub vm_type: str = "default"
+    pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub no_env: bool = true
+    pub no_auto_stop: bool = false
+    pub environment: str = ""
+    pub from_snapshot: str = ""
+    pub labels: Map<str, str> = Map.new()
+}
+
+/// Result of executing a command inside a remote VM.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExecResult {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool = false
+}
+
+/// Live CPU, memory, disk, and cost telemetry for one VM.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct VmMetrics {
+    pub session_id: str = ""
+    pub vm_id: str
+    pub name: str
+    pub provider: str
+    pub state: str
+    pub sampled_at: str
+    pub vcpu: u64 = 0
+    pub memory_gb: u64 = 0
+    pub cpu_pct: u64 = 0
+    pub load_1m: str = "0.00"
+    pub load_5m: str = "0.00"
+    pub load_15m: str = "0.00"
+    pub mem_used_mb: u64 = 0
+    pub mem_total_mb: u64 = 0
+    pub mem_pct: u64 = 0
+    pub disk_used_mb: u64 = 0
+    pub disk_total_mb: u64 = 0
+    pub disk_pct: u64 = 0
+    pub uptime_seconds: u64 = 0
+    pub process_count: u64 = 0
+    pub usage_seconds: u64 = 0
+    pub estimated_cost_cents: u64 = 0
+    pub hourly_rate_cents: u64 = 0
+    pub alerts: Vec<str> = []
+}
+
+/// Compact historical metric point stored for sparklines and trend analysis.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricSample {
+    pub sampled_at: str
+    pub cpu_pct: u64
+    pub mem_pct: u64
+    pub disk_pct: u64
+}
+
+/// Resource alert threshold configuration.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceThresholds {
+    pub cpu_warn_pct: u64 = DEFAULT_CPU_ALERT_PCT
+    pub mem_warn_pct: u64 = DEFAULT_MEM_ALERT_PCT
+    pub disk_warn_pct: u64 = DEFAULT_DISK_ALERT_PCT
+}
+
+/// Local Git repository snapshot captured during `plan`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitPlanInfo {
+    pub repo_root: str
+    pub repo_name: str
+    pub base_ref: str
+    pub base_commit: str
+    pub current_branch: str
+    pub remote_url: str = ""
+    pub has_remote: bool = false
+    pub dirty_files: Vec<str> = []
+    pub untracked_files: Vec<str> = []
+}
+
+/// Immutable plan artifact persisted before `start` allocates any VM.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlanRecord {
+    pub plan_id: str
+    pub name: str
+    pub provider: str
+    pub source_mode: str
+    pub repo_root: str
+    pub repo_name: str
+    pub base_ref: str
+    pub base_commit: str
+    pub target_branch: str
+    pub remote_url: str = ""
+    pub vm_size: str = "default"
+    pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub profile: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub dirty_excluded: Vec<str> = []
+    pub untracked_excluded: Vec<str> = []
+    pub warnings: Vec<str> = []
+    pub estimated_hourly_cents: u64 = 4
+    pub estimated_max_cents: u64 = 8
+    pub created_at: str
+    pub consumed_by_session: Option<str> = .None
+}
+
+/// Tamper-evident receipt recorded when code is exported from a VM.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportReceipt {
+    pub receipt_id: str
+    pub session_id: str
+    pub exported_at: str
+    pub remote_head: str
+    pub worktree_digest: str
+    pub local_ref: str
+    pub export_dir: str
+    pub commit_count: u64 = 0
+    pub patch_bytes: u64 = 0
+    pub untracked_files: Vec<str> = []
+    pub verified: bool = false
+}
+
+/// Merge detection verdict for `auto_destroy_on_merge`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MergeCheckResult {
+    pub session_id: str
+    pub branch: str
+    pub target_branch: str
+    pub merged: bool
+    pub source: str = "none"
+    pub pr_number: Option<u64> = .None
+    pub merged_at: str = ""
+    pub detail: str = ""
+}
+
+/// Request idempotency ledger entry preventing duplicate VMs or turns.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IdempotencyEntry {
+    pub request_id: str
+    pub command: str
+    pub fingerprint: str
+    pub session_id: str
+    pub thread_id: Option<str> = .None
+    pub recorded_at: str
+    pub status: str
+}
+
+/// Durable session binding VM, Git base, worktree, T3 thread, port, and receipts.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionRecord {
+    pub session_id: str
+    pub name: str
+    pub provider: str
+    pub account_scope: str = "default"
+    pub vm_id: Option<str> = .None
+    pub vm_size: str = "default"
+    pub machine: str = "planned"
+    pub task: str = "pending"
+    pub repo_root: str
+    pub repo_name: str
+    pub source_mode: str = "bundle"
+    pub base_ref: str
+    pub base_commit: str
+    pub branch: str
+    pub remote_repo_path: str = "/home/user/workspace"
+    pub remote_worktree_path: str = ""
+    pub project_id: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub local_port: u64 = DEFAULT_PORT_START
+    pub remote_t3_port: u64 = DEFAULT_REMOTE_T3_PORT
+    pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub expires_at: str = ""
+    pub created_at: str
+    pub updated_at: str
+    pub last_t3_observed_at: str = ""
+    pub last_request_id: str = ""
+    pub profile: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub merged_detected_at: str = ""
+    pub origin: VmOrigin = .Managed
+    pub last_export: Option<ExportReceipt> = .None
+    pub preview_urls: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
+/// Budget & concurrency guardrails persisted in `~/.poseidon/config.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BudgetPolicy {
+    pub max_concurrent_vms: u64 = DEFAULT_MAX_CONCURRENT_VMS
+    pub default_ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub max_ttl_seconds: u64 = 28800
+    pub warn_remaining_minutes: u64 = 15
+    pub max_session_spend_cents: u64 = 200
+    pub max_daily_spend_cents: u64 = 1000
+    pub thresholds: ResourceThresholds = ResourceThresholds {}
+}
+
+/// Provider account quota/wallet snapshot (e.g. from `boat limits --all --json`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AccountLimits {
+    pub provider: str
+    pub active_sandboxes: u64 = 0
+    pub max_active_sandboxes: u64 = 0
+    pub can_start: bool = true
+    pub blocked_reason: str = ""
+    pub credit_balance_cents: u64 = 0
+    pub credit_balance_hours_tenths: u64 = 0
+    pub vm_hour_cents: u64 = 4
+    pub starts_today_used: u64 = 0
+    pub starts_today_limit: u64 = 0
+    pub account_plan: str = ""
+}
+
+/// Reusable environment profile recipe.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProfileSpec {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub vm_size: str = "default"
+    pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub environment: str = ""
+    pub setup_commands: Vec<str> = []
+    pub default_ports: Vec<u64> = []
+    pub auto_destroy_on_merge: bool = false
+    pub builtin: bool = false
+}
+
+/// Notification delivery channel preference.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotifyConfig {
+    pub enabled: bool = true
+    pub desktop_toast: bool = true
+    pub terminal_bell: bool = true
+    pub webhook_url: str = ""
+    pub command_hook: str = ""
+    pub cooldown_seconds: u64 = 30
+    pub muted_events: Vec<str> = []
+}
+
+/// Event emitted to the Notification engine.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotifyEvent {
+    pub event_type: str
+    pub severity: str = "info"
+    pub title: str
+    pub body: str
+    pub session_id: str = ""
+    pub session_name: str = ""
+    pub vm_id: str = ""
+    pub timestamp: str = ""
+}
+
+/// Historical notification delivery record stored on disk.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotifyRecord {
+    pub id: str
+    pub event: NotifyEvent
+    pub channels_delivered: Vec<str> = []
+    pub channels_failed: Vec<str> = []
+}
+
+/// Remote T3 thread observation normalized for `status` and `wait`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RemoteThreadState {
+    pub thread_id: str
+    pub status: str
+    pub needs_auth: bool = false
+    pub waiting_for_input: bool = false
+    pub last_message: str = ""
+    pub observed_at: str = ""
+    pub t3_version: str = ""
+    pub worktree_path: str = ""
+}
+
+/// Preview URL entry returned by `poseidon preview`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PreviewEndpoint {
+    pub session_id: str
+    pub vm_id: str
+    pub port: u64
+    pub url: str
+    pub is_public: bool
+    pub title: str = ""
+}
+
+/// Doctor check item for `poseidon doctor`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub detail: str
+    pub version: str = ""
+    pub hint: str = ""
+}
+
+/// Top-level persisted Poseidon configuration.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PoseidonConfig {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub default_provider: str = "boat"
+    pub budget: BudgetPolicy = BudgetPolicy {}
+    pub notify: NotifyConfig = NotifyConfig {}
+    pub custom_profiles: Vec<ProfileSpec> = []
+}
+
+/// Top-level persisted session & plan index (`~/.poseidon/index.json`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IndexState {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub sessions: Vec<SessionRecord> = []
+    pub plans: Vec<PlanRecord> = []
+    pub idempotency: Vec<IdempotencyEntry> = []
+    pub metrics_history: Map<str, Vec<MetricSample>> = Map.new()
+    pub known_external_vm_ids: Vec<str> = []
+    pub next_port: u64 = DEFAULT_PORT_START
+}
+
+/// Canonical single-object JSON envelope matching PLANO.md for agent orchestration.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CliEnvelope {
+    pub schema_version: u64 = SCHEMA_VERSION
+    pub ok: bool
+    pub command: str
+    pub exit_code: u8 = 0
+    pub session_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub machine: Option<str> = .None
+    pub task: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub next_action: Option<str> = .None
+    pub retryable: bool = false
+    pub error_code: Option<str> = .None
+    pub message: str = ""
+    @std.Json(raw: true, omit_empty: true)
+    pub data: str = ""
+}

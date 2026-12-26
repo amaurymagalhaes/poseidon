@@ -1,0 +1,658 @@
+/// End-to-end integration tests for the Poseidon orchestrator and CLI contract.
+/// Exercises real orchestrator workflows and security invariants using deterministic
+/// Blood service layers (`MockProvider`, `GitMock`, `NotifierMemory`, `TempDir`, `Clock.Fixed`, `Stdio.Capture`).
+namespace poseidon.orchestrator_tests
+
+priv fn setup_mock_execs(ms: std.sync.Shared<std.sync.Mutex<poseidon.provider.mock.MockState>>, auth_needed: bool) {
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 --version",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "t3 0.16.0\n", stderr: "" },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 project add",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "{\"id\":\"proj_01\"}\n", stderr: "" },
+    )
+    if auth_needed {
+        poseidon.provider.mock.set_exec_response(
+            ms,
+            "t3 thread start",
+            poseidon.types.ExecResult { exit_code: 2, stdout: "", stderr: "not authenticated: please sign in" },
+        )
+    } else {
+        poseidon.provider.mock.set_exec_response(
+            ms,
+            "t3 thread start",
+            poseidon.types.ExecResult {
+                exit_code: 0,
+                stdout: "{\"threadId\":\"thr_01\",\"status\":\"running\",\"worktreePath\":\"/home/user/.t3/wt/auth\"}\n",
+                stderr: "",
+            },
+        )
+    }
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 thread show",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "{\"threadId\":\"thr_01\",\"status\":\"completed\",\"lastMessage\":\"All tests green\",\"worktreePath\":\"/home/user/.t3/wt/auth\"}\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 thread send",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "{\"threadId\":\"thr_01\",\"status\":\"running\"}\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "POSEIDON_HEAD=",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "POSEIDON_HEAD=deadbeef1234567890abcdef1234567890abcdef\nPOSEIDON_DIGEST=1122334455667788\nPOSEIDON_UNTRACKED_BEGIN\nnew_file.txt\nPOSEIDON_UNTRACKED_END\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "git rev-list --count",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "2\n", stderr: "" },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "CPU_PCT=",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "CPU_PCT=94\nLOAD=3.20 2.50 1.80\nMEM_TOTAL_KB=8388608\nMEM_AVAIL_KB=1048576\nDISK_TOTAL_KB=41943040\nDISK_USED_KB=12582912\nUPTIME_SECS=3600\nPROCS=64\n",
+            stderr: "",
+        },
+    )
+}
+
+priv fn new_git_mock(merged: bool) -> std.sync.Shared<std.sync.Mutex<poseidon.merge.MockGitState>> {
+    let gs = poseidon.merge.MockGitState.with_defaults("C:/repo/demo", "demo", "aaaa111122223333444455556666777788889999")
+    gs.plan_info.has_remote = false
+    gs.plan_info.current_branch = "main"
+    gs.plan_info.dirty_files = ["README.md"]
+    if merged {
+        gs.merged_branches.insert(
+            "poseidon/auth",
+            poseidon.types.MergeCheckResult {
+                session_id: "",
+                branch: "poseidon/auth",
+                target_branch: "main",
+                merged: true,
+                source: "git_local",
+                detail: "branch merged into main",
+            },
+        )
+    }
+    std.sync.Shared.new(std.sync.Mutex.new(move gs))
+}
+
+test "end to end lifecycle: plan, start, status, wait, send, export, stop, resume, destroy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let plan_out = poseidon.orchestrator.cmd_plan(
+                home,
+                poseidon.orchestrator.PlanOptions {
+                    name: "auth",
+                    source_mode: "bundle",
+                    base_ref: "HEAD",
+                    vm_size: "default",
+                    ttl_seconds: 7200,
+                    auto_destroy_on_merge: true,
+                    auto_destroy_explicit: true,
+                },
+                pal,
+            )?
+            assert plan_out.envelope.ok
+            assert plan_out.envelope.exit_code == poseidon.types.EXIT_OK
+            let plan = std.json.decode<poseidon.types.PlanRecord>(plan_out.envelope.data)?
+            assert plan.source_mode == "bundle"
+            assert plan.base_ref == "main"
+            assert plan.auto_destroy_on_merge
+            assert plan.dirty_excluded.len() == 1
+
+            let start_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    plan_id: plan.plan_id.clone(),
+                    message: "Implement OAuth login",
+                    request_id: "req-auth-01",
+                },
+                pal,
+            )?
+            assert start_out.envelope.ok
+            assert start_out.envelope.thread_id == .Some("thr_01")
+            let session = std.json.decode<poseidon.types.SessionRecord>(start_out.envelope.data)?
+            assert session.vm_id is .Some(_)
+            assert session.remote_worktree_path == "/home/user/.t3/wt/auth"
+
+            let replay_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    plan_id: plan.plan_id.clone(),
+                    message: "Implement OAuth login",
+                    request_id: "req-auth-01",
+                },
+                pal,
+            )?
+            assert replay_out.envelope.ok
+            assert replay_out.envelope.session_id == start_out.envelope.session_id
+
+            let conflict_hit = try {
+                let _ = poseidon.orchestrator.cmd_start(
+                    home,
+                    poseidon.orchestrator.StartOptions {
+                        plan_id: plan.plan_id.clone(),
+                        message: "DIFFERENT PROMPT",
+                        request_id: "req-auth-01",
+                    },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { exit_code, code, .. } => {
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    assert code == "idempotency_conflict"
+                    true
+                }
+            }
+            assert conflict_hit
+
+            let wait_out = poseidon.orchestrator.cmd_wait(home, "auth", 10, 1, false, pal)?
+            assert wait_out.envelope.ok
+            assert wait_out.envelope.task == .Some("completed")
+
+            let send_out = poseidon.orchestrator.cmd_send(home, "auth", "Add token refresh tests", "req-send-01", pal)?
+            assert send_out.envelope.ok
+
+            let st_out = poseidon.orchestrator.cmd_status(home, "auth", true, pal)?
+            assert st_out.envelope.ok
+            let st_payload = std.json.decode<poseidon.orchestrator.StatusPayload>(st_out.envelope.data)?
+            assert st_payload.metrics is .Some(_)
+            if st_payload.metrics is .Some(m) {
+                assert m.cpu_pct == 94
+                assert m.alerts.len() >= 1
+            }
+
+            let exp_out = poseidon.orchestrator.cmd_export(home, "auth", "", true, false, pal)?
+            assert exp_out.envelope.ok
+            let receipt = std.json.decode<poseidon.types.ExportReceipt>(exp_out.envelope.data)?
+            assert receipt.verified
+            assert receipt.local_ref.starts_with("refs/poseidon/auth/")
+
+            let stop_out = poseidon.orchestrator.cmd_stop(home, "auth", false, pal)?
+            assert stop_out.envelope.machine == .Some("stopped")
+
+            let res_out = poseidon.orchestrator.cmd_resume(home, "auth", 3600, pal)?
+            assert res_out.envelope.machine == .Some("running")
+
+            let ext_out = poseidon.orchestrator.cmd_extend(home, "auth", 5400, pal)?
+            assert ext_out.envelope.ok
+
+            let missing_confirm = try {
+                let _ = poseidon.orchestrator.cmd_destroy(home, "auth", "wrong-name", false, pal)?
+                false
+            } catch {
+                poseidon.types.PoseidonError { exit_code, .. } => {
+                    assert exit_code == poseidon.types.EXIT_INTERVENTION
+                    true
+                }
+            }
+            assert missing_confirm
+
+            let del_out = poseidon.orchestrator.cmd_destroy(home, "auth", "auth", false, pal)?
+            assert del_out.envelope.ok
+            assert del_out.envelope.machine == .Some("destroyed")
+        }
+    }
+}
+
+test "lost create response reconciles existing VM by label without duplicate billing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_lost_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        poseidon.provider.mock.set_fail_next_create_after_insert(ms, true)
+        let ms_check = ms.share()
+        defer poseidon.provider.mock.release_mock_state(move ms_check)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let p_out = poseidon.orchestrator.cmd_plan(
+                home,
+                poseidon.orchestrator.PlanOptions { name: "reconcile-me", source_mode: "bundle", ttl_seconds: 3600 },
+                pal,
+            )?
+            let plan = std.json.decode<poseidon.types.PlanRecord>(p_out.envelope.data)?
+
+            let first_failed = try {
+                let _ = poseidon.orchestrator.cmd_start(
+                    home,
+                    poseidon.orchestrator.StartOptions { plan_id: plan.plan_id.clone(), request_id: "req-lost-1", message: "fix bug" },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { retryable, .. } => {
+                    assert retryable
+                    true
+                }
+            }
+            assert first_failed
+
+            let second_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions { plan_id: plan.plan_id.clone(), request_id: "req-lost-1", message: "fix bug" },
+                pal,
+            )?
+            assert second_out.envelope.ok
+        }
+
+        let snap = poseidon.provider.mock.snapshot_state(ms_check)
+        assert snap.vms.len() == 1
+    }
+}
+
+test "needs_auth returns exit 2 with connect nextAction and recovers on retry" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_auth_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, true)
+        let ms_ctrl = ms.share()
+        defer poseidon.provider.mock.release_mock_state(move ms_ctrl)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let p_out = poseidon.orchestrator.cmd_plan(
+                home,
+                poseidon.orchestrator.PlanOptions { name: "login-task", source_mode: "bundle", ttl_seconds: 3600 },
+                pal,
+            )?
+            let plan = std.json.decode<poseidon.types.PlanRecord>(p_out.envelope.data)?
+
+            let out1 = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions { plan_id: plan.plan_id.clone(), request_id: "req-auth", message: "do work" },
+                pal,
+            )?
+            assert !out1.envelope.ok
+            assert out1.envelope.exit_code == poseidon.types.EXIT_INTERVENTION
+            assert out1.envelope.task == .Some("needs_auth")
+            assert out1.envelope.next_action == .Some("connect")
+
+            setup_mock_execs(ms_ctrl, false)
+            let out2 = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions { plan_id: plan.plan_id.clone(), request_id: "req-auth", message: "do work" },
+                pal,
+            )?
+            assert out2.envelope.ok
+            assert out2.envelope.session_id == out1.envelope.session_id
+            assert out2.envelope.thread_id == .Some("thr_01")
+        }
+        let snap = poseidon.provider.mock.snapshot_state(ms_ctrl)
+        assert snap.vms.len() == 1
+    }
+}
+
+test "auto-destroy-on-merge detects merged branch, enforces clean check, destroys VM, and notifies" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_merge_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        // Clean remote worktree (zero unexported untracked files)
+        poseidon.provider.mock.set_exec_response(
+            ms,
+            "POSEIDON_HEAD=",
+            poseidon.types.ExecResult {
+                exit_code: 0,
+                stdout: "POSEIDON_HEAD=deadbeef1234567890abcdef1234567890abcdef\nPOSEIDON_DIGEST=1122334455667788\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n",
+                stderr: "",
+            },
+        )
+        let ms_check = ms.share()
+        defer poseidon.provider.mock.release_mock_state(move ms_check)
+        let gs = new_git_mock(true)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let _start = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    name: "auth",
+                    source_mode: "bundle",
+                    ttl_seconds: 3600,
+                    message: "Implement feature",
+                    auto_destroy_on_merge: true,
+                    auto_destroy_explicit: true,
+                },
+                pal,
+            )?
+            // Complete turn & export cleanly before auto-destroy-on-merge runs
+            let _w = poseidon.orchestrator.cmd_wait(home, "auth", 10, 1, true, pal)?
+            let _e = poseidon.orchestrator.cmd_export(home, "auth", "", true, true, pal)?
+
+            let rec = poseidon.orchestrator.cmd_reconcile(
+                home,
+                poseidon.orchestrator.ReconcileOptions { target_branch: "main", check_pr: false },
+                pal,
+            )?
+            assert rec.envelope.ok
+            let payload = std.json.decode<poseidon.orchestrator.ReconcilePayload>(rec.envelope.data)?
+            assert payload.merged_count == 1
+            assert payload.destroyed_count == 1
+            assert payload.actions[0].destroyed
+
+            let idx = poseidon.store.load_index(home)?
+            let s = poseidon.store.find_session(idx, "auth")
+            assert s is .Some(_)
+            if s is .Some(sr) {
+                assert sr.machine == "destroyed"
+                assert sr.task == "merged_and_destroyed"
+            }
+
+            let notifs = poseidon.store.load_notifications(home)?
+            let saw_merged: bool = false
+            for i in 0..notifs.len() {
+                if notifs[i].event.event_type == "merged_and_destroyed" { saw_merged = true }
+            }
+            assert saw_merged
+        }
+        let snap = poseidon.provider.mock.snapshot_state(ms_check)
+        assert snap.vms.is_empty()
+    }
+}
+
+test "external dashboard VM discovery, path-traversal adoption guard, and deduped notification" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_ext_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        let evil_labels: Map<str, str> = Map.new()
+        evil_labels.insert("poseidon.session_id", "../../.ssh")
+        poseidon.provider.mock.seed_external_vm(
+            ms,
+            poseidon.types.RemoteVm {
+                id: "bx_dash_999",
+                provider: "boat",
+                name: "manual-dashboard-box",
+                state: "running",
+                vm_type: "large",
+                vcpu: 8,
+                memory_gb: 16,
+                labels: evil_labels,
+            },
+        )
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let d1 = poseidon.orchestrator.cmd_discover(
+                home,
+                poseidon.orchestrator.DiscoverOptions { command_name: "discover", include_remote: true },
+                pal,
+            )?
+            assert d1.envelope.ok
+            let p1 = std.json.decode<poseidon.orchestrator.FleetPayload>(d1.envelope.data)?
+            assert p1.orphan_count == 1
+
+            // Adopting VM with malicious `../../.ssh` session_id label MUST sanitize to safe ps_ ID!
+            let ad = poseidon.orchestrator.cmd_discover(
+                home,
+                poseidon.orchestrator.DiscoverOptions {
+                    command_name: "discover",
+                    include_remote: true,
+                    adopt_vm_id: "bx_dash_999",
+                    adopt_name: "adopted-box",
+                },
+                pal,
+            )?
+            assert ad.envelope.ok
+            let adopted = std.json.decode<poseidon.types.SessionRecord>(ad.envelope.data)?
+            assert adopted.name == "adopted-box"
+            assert adopted.vm_id == .Some("bx_dash_999")
+            assert poseidon.util.is_safe_session_id(adopted.session_id)
+            assert !adopted.session_id.contains("..")
+            assert !adopted.session_id.contains("/")
+        }
+    }
+}
+
+test "security: direct start idempotency, notify secret redaction, and capability rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_sec_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            // 1. Direct start (no --plan) with --request-id replays idempotently without conflict!
+            let d1 = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    name: "direct-task",
+                    source_mode: "bundle",
+                    ttl_seconds: 3600,
+                    message: "run checks",
+                    request_id: "req-direct-1",
+                },
+                pal,
+            )?
+            assert d1.envelope.ok
+            let d2 = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    name: "direct-task",
+                    source_mode: "bundle",
+                    ttl_seconds: 3600,
+                    message: "run checks",
+                    request_id: "req-direct-1",
+                },
+                pal,
+            )?
+            assert d2.envelope.ok
+            assert d2.envelope.session_id == d1.envelope.session_id
+
+            // 2. Notify JSON redacts webhook bearer URL and command hook!
+            let n_out = poseidon.orchestrator.cmd_notify(
+                home,
+                "config",
+                "",
+                "",
+                "https://discord.com/api/webhooks/12345/SUPER_SECRET_TOKEN",
+                "my-secret-hook --token=abc",
+                .Some(true),
+                .Some(false),
+                .Some(true),
+                pal,
+            )?
+            assert n_out.envelope.ok
+            assert !n_out.envelope.data.contains("SUPER_SECRET_TOKEN")
+            assert !n_out.envelope.data.contains("my-secret-hook")
+            assert n_out.envelope.data.contains("\"webhookConfigured\":true")
+            assert n_out.envelope.data.contains("\"commandHookConfigured\":true")
+        }
+
+        // 3. Restricted provider lacking `supports_ttl` is rejected BEFORE creating any VM!
+        let ms_res = poseidon.provider.mock.new_mock_state_with("docker", poseidon.provider.mock.mock_restricted_capabilities())
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms_res),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let cap_blocked = try {
+                let _ = poseidon.orchestrator.cmd_plan(
+                    home,
+                    poseidon.orchestrator.PlanOptions {
+                        name: "cap-test",
+                        source_mode: "bundle",
+                        ttl_seconds: 3600,
+                        ttl_explicit: true,
+                    },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "capability_missing"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert cap_blocked
+        }
+    }
+}
+
+test "two parallel sessions get distinct ports and concurrency cap blocks third" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_par_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let s1_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions { name: "task-one", source_mode: "bundle", ttl_seconds: 3600, message: "one" },
+                pal,
+            )?
+            let s2_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions { name: "task-two", source_mode: "bundle", ttl_seconds: 3600, message: "two" },
+                pal,
+            )?
+            let s1 = std.json.decode<poseidon.types.SessionRecord>(s1_out.envelope.data)?
+            let s2 = std.json.decode<poseidon.types.SessionRecord>(s2_out.envelope.data)?
+            assert s1.local_port != s2.local_port
+
+            let blocked = try {
+                let _ = poseidon.orchestrator.cmd_start(
+                    home,
+                    poseidon.orchestrator.StartOptions { name: "task-three", source_mode: "bundle", ttl_seconds: 3600, message: "three" },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "concurrency_full"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert blocked
+        }
+    }
+}
+
+test "cli --json contract emits single valid json object with zero ANSI escapes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_cli_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+
+        provide {
+            std.sys.Clock.Fixed,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let parsed = poseidon.cli.parse_argv(["profiles", "list", "--json"])
+            let code = poseidon.cli.dispatch_with_services(home, parsed)
+            assert code == poseidon.types.EXIT_OK
+            let raw = std.sys.Stdio.Capture.stdout_text()?
+            assert !raw.contains("\x1b")
+            let env = std.json.decode<poseidon.types.CliEnvelope>(raw.trim())?
+            assert env.schema_version == 1
+            assert env.ok
+            assert env.command == "profile"
+        }
+    }
+}

@@ -1,0 +1,2926 @@
+/// Core Poseidon orchestrator engine coordinating Store, Budget, Providers,
+/// Git Workspace, Merge Guard, Remote T3 Code, Telemetry, Notifications, and Dashboard.
+namespace poseidon.orchestrator
+
+/// Options for `poseidon plan`.
+@derive(Eq, Show)
+pub struct PlanOptions {
+    pub name: str
+    pub cwd: str = "."
+    pub source_mode: str = ""
+    pub base_ref: str = "HEAD"
+    pub vm_size: str = ""
+    pub ttl_seconds: u64 = 0
+    pub ttl_explicit: bool = false
+    pub provider: str = ""
+    pub profile: str = ""
+    pub branch: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub auto_destroy_explicit: bool = false
+}
+
+/// Options for `poseidon start`.
+@derive(Eq, Show)
+pub struct StartOptions {
+    pub plan_id: str = ""
+    pub name: str = ""
+    pub cwd: str = "."
+    pub source_mode: str = ""
+    pub base_ref: str = "HEAD"
+    pub vm_size: str = ""
+    pub ttl_seconds: u64 = 0
+    pub ttl_explicit: bool = false
+    pub profile: str = ""
+    pub branch: str = ""
+    pub message: str = ""
+    pub request_id: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub auto_destroy_explicit: bool = false
+    pub no_notify: bool = false
+    pub no_env: bool = true
+}
+
+/// Options for `poseidon reconcile` / `poseidon merge-watch`.
+@derive(Eq, Show)
+pub struct ReconcileOptions {
+    pub session_key: str = ""
+    pub target_branch: str = ""
+    pub auto_destroy: bool = false
+    pub check_pr: bool = true
+    pub dry_run: bool = false
+    pub force: bool = false
+    pub no_notify: bool = false
+}
+
+/// Structured output payloads serialized inside `CliEnvelope.data`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DoctorPayload {
+    pub checks: Vec<poseidon.types.DoctorCheck>
+    pub provider: str
+    pub home: str
+    pub lock_files: u64
+    pub budget: poseidon.budget.BudgetReport
+    pub account_limits: Option<poseidon.types.AccountLimits> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConnectPayload {
+    pub session_id: str
+    pub name: str
+    pub vm_id: str
+    pub local_port: u64
+    pub remote_port: u64
+    pub local_url: str
+    pub forward_command: Vec<str>
+    pub pairing_hint: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StatusPayload {
+    pub session: poseidon.types.SessionRecord
+    pub last_t3_age_seconds: u64
+    pub ttl_remaining_seconds: u64
+    pub metrics: Option<poseidon.types.VmMetrics> = .None
+    pub ttl_warning: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FleetPayload {
+    pub sessions: Vec<poseidon.types.SessionRecord>
+    pub discovered: Vec<poseidon.types.DiscoveredVm>
+    pub external_count: u64
+    pub orphan_count: u64
+    pub managed_count: u64
+    pub newly_detected_external: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReconcileAction {
+    pub session_id: str
+    pub name: str
+    pub vm_id: str = ""
+    pub branch: str
+    pub target_branch: str
+    pub merged: bool
+    pub merge_source: str = "none"
+    pub auto_destroy_eligible: bool = false
+    pub destroyed: bool = false
+    pub dry_run: bool = false
+    pub note: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReconcilePayload {
+    pub checked: u64
+    pub merged_count: u64
+    pub destroyed_count: u64
+    pub external_vms_detected: u64
+    pub expiring_warnings: u64
+    pub actions: Vec<ReconcileAction>
+    pub discovered: Vec<poseidon.types.DiscoveredVm>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MetricsPayload {
+    pub items: Vec<poseidon.types.VmMetrics>
+    pub alert_count: u64
+}
+
+/// Redacted notification config emitted in `--json` so webhook tokens and hook commands never leak.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RedactedNotifyConfig {
+    pub enabled: bool
+    pub desktop_toast: bool
+    pub terminal_bell: bool
+    pub webhook_configured: bool
+    pub command_hook_configured: bool
+    pub cooldown_seconds: u64
+    pub muted_events: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotifyPayload {
+    pub config: RedactedNotifyConfig
+    pub records: Vec<poseidon.types.NotifyRecord>
+    pub latest: Option<poseidon.types.NotifyRecord> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProfilePayload {
+    pub profiles: Vec<poseidon.types.ProfileSpec>
+    pub selected: Option<poseidon.types.ProfileSpec> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DashboardPayload {
+    pub output_path: str
+    pub served_url: str = ""
+    pub opened: bool = false
+    pub sessions_count: u64
+    pub external_vms_count: u64
+    pub metrics_count: u64
+}
+
+/// Unified command outcome returned by every orchestrator handler so the CLI can
+/// emit either strict `--json` (`envelope`) or rich Olympian-Aquatic human output.
+@derive(Eq, Show)
+pub struct CommandOutcome {
+    pub envelope: poseidon.types.CliEnvelope
+    pub human_text: str
+}
+
+priv fn redact_notify_config(cfg: poseidon.types.NotifyConfig) -> RedactedNotifyConfig {
+    RedactedNotifyConfig {
+        enabled: cfg.enabled,
+        desktop_toast: cfg.desktop_toast,
+        terminal_bell: cfg.terminal_bell,
+        webhook_configured: !cfg.webhook_url.is_empty(),
+        command_hook_configured: !cfg.command_hook.is_empty(),
+        cooldown_seconds: cfg.cooldown_seconds,
+        muted_events: cfg.muted_events.clone(),
+    }
+}
+
+/// Builds a successful `CliEnvelope` with optional session fields and raw JSON payload.
+pub fn ok_envelope(
+    command: str,
+    message: str,
+    data_json: str,
+    session: Option<poseidon.types.SessionRecord>,
+    next_action: Option<str>,
+) -> poseidon.types.CliEnvelope {
+    if session is .Some(s) {
+        return poseidon.types.CliEnvelope {
+            ok: true,
+            command: command.clone(),
+            exit_code: poseidon.types.EXIT_OK,
+            session_id: .Some(s.session_id.clone()),
+            name: .Some(s.name.clone()),
+            provider: .Some(s.provider.clone()),
+            machine: .Some(s.machine.clone()),
+            task: .Some(s.task.clone()),
+            thread_id: s.thread_id.clone(),
+            next_action: next_action.clone(),
+            retryable: false,
+            error_code: .None,
+            message: message.clone(),
+            data: data_json.clone(),
+        }
+    }
+    poseidon.types.CliEnvelope {
+        ok: true,
+        command: command.clone(),
+        exit_code: poseidon.types.EXIT_OK,
+        next_action: next_action.clone(),
+        retryable: false,
+        message: message.clone(),
+        data: data_json.clone(),
+    }
+}
+
+/// Builds an error or intervention `CliEnvelope` from a `PoseidonError`.
+pub fn error_envelope(
+    command: str,
+    err: poseidon.types.PoseidonError,
+    session: Option<poseidon.types.SessionRecord>,
+) -> poseidon.types.CliEnvelope {
+    let next_opt: Option<str> = if err.next_action.is_empty() {
+        .None
+    } else {
+        .Some(err.next_action.clone())
+    }
+    if session is .Some(s) {
+        return poseidon.types.CliEnvelope {
+            ok: false,
+            command: command.clone(),
+            exit_code: err.exit_code,
+            session_id: .Some(s.session_id.clone()),
+            name: .Some(s.name.clone()),
+            provider: .Some(s.provider.clone()),
+            machine: .Some(s.machine.clone()),
+            task: .Some(s.task.clone()),
+            thread_id: s.thread_id.clone(),
+            next_action: next_opt,
+            retryable: err.retryable,
+            error_code: .Some(err.code.clone()),
+            message: err.message.clone(),
+            data: "",
+        }
+    }
+    poseidon.types.CliEnvelope {
+        ok: false,
+        command: command.clone(),
+        exit_code: err.exit_code,
+        next_action: next_opt,
+        retryable: err.retryable,
+        error_code: .Some(err.code.clone()),
+        message: err.message.clone(),
+        data: "",
+    }
+}
+
+priv struct EventSpec {
+    pub event_type: str
+    pub severity: str
+    pub title: str
+    pub body: str
+    pub session_id: str
+    pub session_name: str
+    pub vm_id: str
+}
+
+/// Dispatches a notification respecting `cooldown_seconds` deduplication and appends to persistent log.
+priv fn emit_event(
+    home: str,
+    cfg: poseidon.types.PoseidonConfig,
+    spec: EventSpec,
+    suppress: bool,
+) needs { poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } {
+    if suppress || !cfg.notify.enabled { return }
+    if poseidon.store.notification_within_cooldown(
+        home,
+        spec.event_type,
+        spec.session_id,
+        spec.vm_id,
+        cfg.notify.cooldown_seconds,
+    ) {
+        return
+    }
+    let ev = poseidon.types.NotifyEvent {
+        event_type: spec.event_type.clone(),
+        severity: spec.severity.clone(),
+        title: spec.title.clone(),
+        body: spec.body.clone(),
+        session_id: spec.session_id.clone(),
+        session_name: spec.session_name.clone(),
+        vm_id: spec.vm_id.clone(),
+        timestamp: poseidon.util.now_rfc3339(),
+    }
+    let rec = poseidon.services.NotifyService.dispatch(cfg.notify, ev)
+    let _ = try {
+        poseidon.store.append_notification(home, rec)?
+        0u64
+    } catch {
+        poseidon.types.PoseidonError { .. } => 0u64
+    }
+}
+
+priv struct ToolProbeSpec {
+    pub name: str
+    pub program: str
+    pub arg: str
+    pub hint: str
+}
+
+priv fn check_tool_version(spec: ToolProbeSpec) -> poseidon.types.DoctorCheck needs { std.sys.Process } {
+    let cmd = std.sys.command(spec.program)
+    std.sys.arg(mut cmd, spec.arg)
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return poseidon.types.DoctorCheck {
+            name: spec.name.clone(),
+            status: "warn",
+            detail: "${spec.program} not found on PATH",
+            version: "",
+            hint: spec.hint.clone(),
+        }
+    }
+    let ok_exit = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok_exit {
+        return poseidon.types.DoctorCheck {
+            name: spec.name.clone(),
+            status: "warn",
+            detail: "${spec.program} exited non-zero",
+            version: "",
+            hint: spec.hint.clone(),
+        }
+    }
+    let lines = out.stdout.trim().lines()
+    let ver = if lines.is_empty() { out.stderr.trim() } else { lines[0].trim() }
+    poseidon.types.DoctorCheck {
+        name: spec.name.clone(),
+        status: "ok",
+        detail: "available",
+        version: ver,
+        hint: "",
+    }
+}
+
+/// 1. `poseidon doctor` — verifies tools, provider readiness, limits, and local state store.
+pub fn cmd_doctor(
+    home: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx = poseidon.store.load_index(home)?
+    let checks: Vec<poseidon.types.DoctorCheck> = []
+
+    checks.push(check_tool_version(ToolProbeSpec {
+        name: "git",
+        program: "git",
+        arg: "--version",
+        hint: "Install Git and add it to PATH",
+    }))
+    checks.push(poseidon.t3.check_local_t3())
+    checks.push(check_tool_version(ToolProbeSpec {
+        name: "blood",
+        program: "blood",
+        arg: "--version",
+        hint: "Optional: install Blood to rebuild poseidon",
+    }))
+
+    let prov_check = poseidon.services.ProviderService.check_ready() catch {
+        poseidon.types.PoseidonError { message, next_action, .. } => poseidon.types.DoctorCheck {
+            name: poseidon.services.ProviderService.provider_name(),
+            status: "error",
+            detail: message,
+            version: "",
+            hint: next_action,
+        }
+    }
+    checks.push(prov_check)
+
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+
+    let lock_files = poseidon.store.count_lock_files(home)
+    let store_status = if lock_files > 4 { "warn" } else { "ok" }
+    checks.push(poseidon.types.DoctorCheck {
+        name: "store",
+        status: store_status,
+        detail: "${idx.sessions.len()} sessions, ${idx.plans.len()} plans, $lock_files lock file(s)",
+        version: "v${poseidon.types.SCHEMA_VERSION}",
+        hint: if lock_files > 4 { "Check stale locks under $home/locks" } else { "" },
+    })
+
+    let report = poseidon.budget.evaluate_budget(idx, cfg.budget, limits_opt.clone())
+    let budget_status = if report.warnings.is_empty() { "ok" } else { "warn" }
+    checks.push(poseidon.types.DoctorCheck {
+        name: "budget",
+        status: budget_status,
+        detail: "${report.active_managed_vms}/${report.max_concurrent_vms} managed VMs active · ${poseidon.util.format_usd_cents(report.credit_balance_cents)} balance",
+        version: "",
+        hint: if report.warnings.is_empty() { report.cost_note.clone() } else { report.warnings[0].clone() },
+    })
+
+    let has_error: bool = false
+    for i in 0..checks.len() {
+        if checks[i].status == "error" {
+            has_error = true
+        }
+    }
+
+    let payload = DoctorPayload {
+        checks: checks.clone(),
+        provider: poseidon.services.ProviderService.provider_name(),
+        home: home.clone(),
+        lock_files,
+        budget: report,
+        account_limits: limits_opt,
+    }
+    let env = poseidon.types.CliEnvelope {
+        ok: !has_error,
+        command: "doctor",
+        exit_code: if has_error { poseidon.types.EXIT_ERROR } else { poseidon.types.EXIT_OK },
+        provider: .Some(poseidon.services.ProviderService.provider_name()),
+        message: if has_error { "one or more pre-flight checks failed" } else { "all required systems operational" },
+        data: std.json.encode(payload),
+    }
+    let human = poseidon.theme.render_doctor(palette, checks)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 2. `poseidon plan` — resolves Git commit, warnings, capabilities, and cost without creating a VM.
+pub fn cmd_plan(
+    home: str,
+    opts: PlanOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.GitService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let clean_name = poseidon.util.validate_name(opts.name)?
+    let cfg = poseidon.store.load_config(home)?
+
+    let profile_opt: Option<poseidon.types.ProfileSpec> = if opts.profile.is_empty() {
+        .None
+    } else {
+        match poseidon.store.find_profile(cfg, opts.profile) {
+            .Some(p) => .Some(p),
+            .None => fail poseidon.types.err_fail("profile_not_found", "profile '${opts.profile}' not found"),
+        }
+    }
+
+    let vm_size = if !opts.vm_size.is_empty() {
+        opts.vm_size.clone()
+    } else if profile_opt is .Some(p) {
+        p.vm_size.clone()
+    } else {
+        "default"
+    }
+
+    let ttl_seconds = if opts.ttl_seconds > 0 {
+        opts.ttl_seconds
+    } else if profile_opt is .Some(p) {
+        p.ttl_seconds
+    } else {
+        cfg.budget.default_ttl_seconds
+    }
+
+    let auto_destroy = if opts.auto_destroy_explicit {
+        opts.auto_destroy_on_merge
+    } else if profile_opt is .Some(p) {
+        p.auto_destroy_on_merge
+    } else {
+        false
+    }
+
+    // Unconditionally enforce declared capabilities BEFORE allocating anything!
+    let provider_name = poseidon.services.ProviderService.provider_name()
+    let caps = poseidon.services.ProviderService.capabilities()
+    let req = poseidon.types.ProviderRequirements {
+        need_preserves_disk: false,
+        need_ttl: opts.ttl_explicit || ttl_seconds > 0,
+        need_private_tunnel: true,
+        need_labels: true,
+        need_preview_host: false,
+        need_no_env: true,
+    }
+    poseidon.services.enforce_capabilities(provider_name, caps, req)?
+
+    let git_info = poseidon.services.GitService.inspect_repo(opts.cwd, opts.base_ref)?
+    let source_mode = if !opts.source_mode.is_empty() {
+        opts.source_mode.clone()
+    } else if git_info.has_remote {
+        "remote"
+    } else {
+        "bundle"
+    }
+    poseidon.workspace.validate_source_mode(git_info, source_mode)?
+
+    // Pin the concrete branch name when `--base HEAD` is used so `reconcile` never compares against literal HEAD!
+    let pinned_base_ref = if (git_info.base_ref == "HEAD" || git_info.base_ref.is_empty())
+        && !git_info.current_branch.is_empty()
+        && git_info.current_branch != "HEAD"
+    {
+        git_info.current_branch.clone()
+    } else {
+        git_info.base_ref.clone()
+    }
+
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+
+    let budget_warnings = poseidon.budget.check_start_allowed(idx, cfg.budget, limits_opt.clone(), vm_size, ttl_seconds, "")?
+
+    let warnings = poseidon.workspace.build_plan_warnings(git_info, source_mode)
+    for i in 0..budget_warnings.len() {
+        warnings.push(budget_warnings[i].clone())
+    }
+    if auto_destroy {
+        warnings.push("auto-destroy-on-merge is ARMED: VM will be destroyed automatically once branch merges into '$pinned_base_ref'.")
+    }
+
+    let base_hour = match limits_opt {
+        .Some(l) => l.vm_hour_cents,
+        .None => 4,
+    }
+    let hourly_cents = poseidon.util.estimated_vm_hourly_cents(vm_size, base_hour)
+    let max_cents = poseidon.util.estimated_ttl_cost_cents(ttl_seconds, hourly_cents)
+    let target_branch = if !opts.branch.is_empty() {
+        if opts.branch.starts_with("-") {
+            fail poseidon.types.err_fail("invalid_branch", "branch name cannot start with '-'")
+        }
+        opts.branch.clone()
+    } else {
+        "poseidon/${poseidon.util.slugify(clean_name)}"
+    }
+
+    let (clean_remote_url, had_creds) = poseidon.util.redact_url_credentials(git_info.remote_url)
+    if had_creds {
+        warnings.push("stripped embedded credentials from origin URL before saving plan; authenticate inside the VM instead")
+    }
+
+    let plan = poseidon.types.PlanRecord {
+        plan_id: poseidon.util.short_id("pl", "$clean_name:${git_info.base_commit}"),
+        name: clean_name.clone(),
+        provider: provider_name.clone(),
+        source_mode: source_mode.clone(),
+        repo_root: git_info.repo_root.clone(),
+        repo_name: git_info.repo_name.clone(),
+        base_ref: pinned_base_ref,
+        base_commit: git_info.base_commit.clone(),
+        target_branch,
+        remote_url: clean_remote_url,
+        vm_size,
+        ttl_seconds,
+        profile: opts.profile.clone(),
+        auto_destroy_on_merge: auto_destroy,
+        dirty_excluded: git_info.dirty_files,
+        untracked_excluded: git_info.untracked_files,
+        warnings,
+        estimated_hourly_cents: hourly_cents,
+        estimated_max_cents: max_cents,
+        created_at: poseidon.util.now_rfc3339(),
+        consumed_by_session: .None,
+    }
+
+    poseidon.store.upsert_plan(mut idx, plan.clone())
+    poseidon.store.save_index(home, idx)?
+
+    let env = ok_envelope(
+        "plan",
+        "plan ${plan.plan_id} ready for '${plan.name}' (${plan.base_commit})",
+        std.json.encode(plan),
+        .None,
+        .Some("start"),
+    )
+    let human = poseidon.theme.render_plan(palette, plan)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 3. `poseidon start` — idempotent provisioning, atomic slot reservation, lost-create recovery, repo shipping, T3 bootstrap.
+pub fn cmd_start(
+    home: str,
+    opts: StartOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let provider_name = poseidon.services.ProviderService.provider_name()
+
+    // Compute stable idempotency fingerprint BEFORE synthesizing any new plan_id!
+    let fp_key = if !opts.plan_id.is_empty() {
+        "plan:${opts.plan_id}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
+    } else {
+        "direct:${opts.name}:${opts.base_ref}:${opts.source_mode}:${opts.vm_size}:${opts.ttl_seconds}:${opts.profile}:${opts.branch}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
+    }
+    let fp = poseidon.util.fingerprint(fp_key)
+
+    // Pre-check idempotency & synthesize plan if needed (without losing existing idempotent session!)
+    let synthetic_plan_opt: Option<poseidon.types.PlanRecord> = .None
+    if opts.plan_id.is_empty() {
+        // Check if this direct request_id already maps to a session before synthesizing a fresh plan
+        let pre_idx = poseidon.store.load_index(home)?
+        let already_mapped: bool = if !opts.request_id.is_empty() {
+            let hit = poseidon.store.check_idempotency(pre_idx, opts.request_id, "start", fp)?
+            hit is .Some(_)
+        } else {
+            false
+        }
+        if !already_mapped {
+            if opts.name.is_empty() {
+                fail poseidon.types.err_fail("missing_argument", "provide --plan <planId> or a session <name>")
+            }
+            let plan_outcome = cmd_plan(
+                home,
+                PlanOptions {
+                    name: opts.name.clone(),
+                    cwd: opts.cwd.clone(),
+                    source_mode: opts.source_mode.clone(),
+                    base_ref: opts.base_ref.clone(),
+                    vm_size: opts.vm_size.clone(),
+                    ttl_seconds: opts.ttl_seconds,
+                    ttl_explicit: opts.ttl_explicit,
+                    provider: "",
+                    profile: opts.profile.clone(),
+                    branch: opts.branch.clone(),
+                    auto_destroy_on_merge: opts.auto_destroy_on_merge,
+                    auto_destroy_explicit: opts.auto_destroy_explicit,
+                },
+                palette,
+            )?
+            let decoded_plan = std.json.decode<poseidon.types.PlanRecord>(plan_outcome.envelope.data) catch {
+                std.json.Bad { .. } => fail poseidon.types.err_fail("plan_decode", "internal plan decode failure")
+            }
+            synthetic_plan_opt = .Some(decoded_plan)
+        }
+    }
+
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+
+    // Atomic reservation phase under global index lock:
+    // resolves idempotency, verifies plan provider & consumption, checks concurrency cap,
+    // allocates unique port, writes intent BEFORE calling remote provider!
+    let reserved = reserve_session_for_start(home, cfg, opts, fp, provider_name, synthetic_plan_opt, limits_opt, palette)?
+    if reserved.replay_outcome is .Some(replay) {
+        return replay
+    }
+
+    let session = reserved.session
+
+    // Acquire exclusive per-session lock strictly keyed on `session.session_id`!
+    let lk = poseidon.store.acquire_session_lock(home, session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    // Step A: Provision or reconcile existing VM by session_id label (never duplicate cost!)
+    let vm: poseidon.types.RemoteVm = if session.vm_id is .Some(existing_vm_id) {
+        poseidon.services.ProviderService.get_vm(existing_vm_id)?
+    } else {
+        let found = poseidon.services.ProviderService.find_by_label(
+            poseidon.types.LABEL_SESSION_ID,
+            session.session_id,
+        )?
+        if found is .Some(recovered_vm) {
+            recovered_vm
+        } else {
+            let labels: Map<str, str> = Map.new()
+            labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+            labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), session.session_id.clone())
+            labels.insert(poseidon.types.LABEL_NAME.clone(), session.name.clone())
+            labels.insert(poseidon.types.LABEL_REPO.clone(), session.repo_name.clone())
+            labels.insert(poseidon.types.LABEL_BRANCH.clone(), session.branch.clone())
+            labels.insert(
+                poseidon.types.LABEL_AUTO_DESTROY.clone(),
+                if session.auto_destroy_on_merge { "true" } else { "false" },
+            )
+            let profile_env = if !session.profile.is_empty() {
+                match poseidon.store.find_profile(cfg, session.profile) {
+                    .Some(pr) => pr.environment,
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            let req = poseidon.types.CreateVmRequest {
+                session_id: session.session_id.clone(),
+                name: "poseidon-${session.name}",
+                vm_type: session.vm_size.clone(),
+                ttl_seconds: session.ttl_seconds,
+                no_env: opts.no_env,
+                no_auto_stop: false,
+                environment: profile_env,
+                from_snapshot: "",
+                labels,
+            }
+            poseidon.services.ProviderService.create_vm(req)?
+        }
+    }
+
+    session.vm_id = .Some(vm.id.clone())
+    session.machine = normalize_machine_state(vm.state)
+    session.expires_at = poseidon.util.future_rfc3339(session.ttl_seconds)
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    // Step B: Run profile setup commands if configured
+    if !session.profile.is_empty() {
+        if poseidon.store.find_profile(cfg, session.profile) is .Some(prof) {
+            for i in 0..prof.setup_commands.len() {
+                let res = poseidon.services.ProviderService.exec_vm(vm.id, prof.setup_commands[i], "", 180)?
+                if res.exit_code != 0 {
+                    fail poseidon.types.err_fail(
+                        "profile_setup_failed",
+                        "profile '${prof.name}' setup command failed: ${res.stderr}",
+                    )
+                }
+            }
+        }
+    }
+
+    // Step C: Ship repository if not already registered
+    if session.project_id is .None {
+        poseidon.workspace.ship_repository(session, home)?
+    }
+
+    // Step D: Verify remote T3 compatibility, boot loopback T3 server, register project
+    let _t3_ver = poseidon.t3.check_remote_t3_compat(vm.id)?
+    poseidon.t3.ensure_remote_t3_server(vm.id, session.remote_t3_port, session.remote_repo_path)?
+    if session.project_id is .None {
+        let reg_res = try {
+            Result<str, poseidon.types.PoseidonError>.Ok(
+                poseidon.t3.register_remote_project(vm.id, session.remote_repo_path, session.repo_name)?
+            )
+        } catch {
+            e => Result<str, poseidon.types.PoseidonError>.Err(e)
+        }
+        match reg_res {
+            .Ok(proj) => {
+                session.project_id = .Some(proj)
+                persist_session_atomic(home, session)?
+            },
+            .Err(err) => {
+                if err.code == "t3_needs_auth" || err.code == "needs_auth" {
+                    return finish_start_needs_auth(home, cfg, mut session, vm.id, opts.no_notify, palette)?
+                }
+                fail err
+            },
+        }
+    }
+
+    // Step E: Start remote T3 thread in isolated Git worktree (if not already started)
+    let prompt_text = if opts.message.trim().is_empty() {
+        "Prepare worktree for session '${session.name}' on branch '${session.branch}'."
+    } else {
+        opts.message.clone()
+    }
+
+    let thread_state = if session.thread_id is .Some(existing_tid) {
+        poseidon.t3.inspect_remote_thread(vm.id, existing_tid)?
+    } else {
+        poseidon.t3.start_remote_thread(
+            vm.id,
+            session.remote_repo_path,
+            session.base_commit,
+            session.branch,
+            session.name,
+            prompt_text,
+        )?
+    }
+
+    session.last_t3_observed_at = thread_state.observed_at.clone()
+    session.updated_at = poseidon.util.now_rfc3339()
+    if !thread_state.worktree_path.is_empty() {
+        session.remote_worktree_path = thread_state.worktree_path.clone()
+    }
+
+    if thread_state.needs_auth || thread_state.status == "needs_auth" {
+        if !thread_state.thread_id.is_empty() {
+            session.thread_id = .Some(thread_state.thread_id.clone())
+        }
+        return finish_start_needs_auth(home, cfg, mut session, vm.id, opts.no_notify, palette)?
+    }
+
+    if !thread_state.thread_id.is_empty() {
+        session.thread_id = .Some(thread_state.thread_id.clone())
+    }
+    session.task = thread_state.status.clone()
+
+    // Persist completed session & idempotency record atomically under index lock
+    let final_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move final_lk)
+    let final_idx = poseidon.store.load_index(home)?
+    if !opts.request_id.is_empty() {
+        poseidon.store.record_idempotency(
+            mut final_idx,
+            poseidon.types.IdempotencyEntry {
+                request_id: opts.request_id.clone(),
+                command: "start",
+                fingerprint: fp,
+                session_id: session.session_id.clone(),
+                thread_id: session.thread_id.clone(),
+                recorded_at: poseidon.util.now_rfc3339(),
+                status: "completed",
+            },
+        )
+    }
+    poseidon.store.upsert_session(mut final_idx, session.clone())
+    poseidon.store.save_index(home, final_idx)?
+
+    emit_event(
+        home,
+        cfg,
+        EventSpec {
+            event_type: "session_started",
+            severity: "info",
+            title: "Poseidon · Session Active (${session.name})",
+            body: "VM ${vm.id} is running branch ${session.branch}. Connect on localhost:${session.local_port}.",
+            session_id: session.session_id.clone(),
+            session_name: session.name.clone(),
+            vm_id: vm.id.clone(),
+        },
+        opts.no_notify,
+    )
+
+    let env = ok_envelope(
+        "start",
+        "session '${session.name}' running on VM ${vm.id}",
+        std.json.encode(session),
+        .Some(session.clone()),
+        .Some("wait"),
+    )
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+priv struct StartReservation {
+    pub session: poseidon.types.SessionRecord
+    pub replay_outcome: Option<CommandOutcome> = .None
+}
+
+priv fn reserve_session_for_start(
+    home: str,
+    cfg: poseidon.types.PoseidonConfig,
+    opts: StartOptions,
+    fp: str,
+    provider_name: str,
+    synthetic_plan_opt: Option<poseidon.types.PlanRecord>,
+    limits_opt: Option<poseidon.types.AccountLimits>,
+    palette: poseidon.theme.Palette,
+) -> StartReservation needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+
+    // 1. Check idempotency under global lock
+    let resume_existing_session_id: str = ""
+    if !opts.request_id.is_empty() {
+        let hit = poseidon.store.check_idempotency(idx, opts.request_id, "start", fp)?
+        if hit is .Some(entry) {
+            if entry.status == "completed" {
+                if poseidon.store.find_session(idx, entry.session_id) is .Some(existing) {
+                    let age = poseidon.util.age_seconds(existing.last_t3_observed_at)
+                    let rem = poseidon.util.remaining_seconds(existing.expires_at)
+                    let env = ok_envelope(
+                        "start",
+                        "replayed idempotent start for '${existing.name}'",
+                        std.json.encode(existing),
+                        .Some(existing.clone()),
+                        .Some("status"),
+                    )
+                    let human = poseidon.theme.render_session_card(palette, existing.clone(), .None, age, rem)
+                    return StartReservation {
+                        session: existing,
+                        replay_outcome: .Some(CommandOutcome { envelope: env, human_text: human }),
+                    }
+                }
+            }
+            resume_existing_session_id = entry.session_id.clone()
+        }
+    }
+
+    // 2. Resolve plan record (if not resuming directly from idempotency)
+    let plan_opt: Option<poseidon.types.PlanRecord> = if !opts.plan_id.is_empty() {
+        match poseidon.store.find_plan(idx, opts.plan_id) {
+            .Some(p) => .Some(p),
+            .None => fail poseidon.types.err_fail("plan_not_found", "plan '${opts.plan_id}' not found"),
+        }
+    } else {
+        synthetic_plan_opt.clone()
+    }
+
+    // Validate provider matches plan.provider!
+    if plan_opt is .Some(ref_plan) {
+        if ref_plan.provider != provider_name {
+            fail poseidon.types.err_conflict(
+                "provider_mismatch",
+                "plan '${ref_plan.plan_id}' was created for provider '${ref_plan.provider}', but active provider is '$provider_name'",
+                "pass --provider ${ref_plan.provider}",
+            )
+        }
+        // Prevent reusing an already-consumed plan under a DIFFERENT request_id!
+        if ref_plan.consumed_by_session is .Some(consumed_sid) {
+            if resume_existing_session_id.is_empty() {
+                if poseidon.store.find_session(idx, consumed_sid) is .Some(prev_s) {
+                    let can_resume_prev = opts.request_id.is_empty()
+                        && (prev_s.task == "needs_auth" || prev_s.task == "bootstrapping")
+                        && prev_s.machine != "destroyed"
+                    if can_resume_prev {
+                        resume_existing_session_id = consumed_sid.clone()
+                    } else {
+                        fail poseidon.types.err_conflict(
+                            "plan_already_consumed",
+                            "plan '${ref_plan.plan_id}' was already consumed by session '$consumed_sid'; create a new plan or replay the original --request-id",
+                            "plan",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Enforce capabilities unconditionally
+    let caps = poseidon.services.ProviderService.capabilities()
+    let eff_ttl = if plan_opt is .Some(p) { p.ttl_seconds } else if opts.ttl_seconds > 0 { opts.ttl_seconds } else { cfg.budget.default_ttl_seconds }
+    poseidon.services.enforce_capabilities(
+        provider_name,
+        caps,
+        poseidon.types.ProviderRequirements {
+            need_preserves_disk: false,
+            need_ttl: opts.ttl_explicit || eff_ttl > 0,
+            need_private_tunnel: true,
+            need_labels: true,
+            need_preview_host: false,
+            need_no_env: opts.no_env,
+        },
+    )?
+
+    let now = poseidon.util.now_rfc3339()
+    let session: poseidon.types.SessionRecord = if !resume_existing_session_id.is_empty() {
+        match poseidon.store.find_session(idx, resume_existing_session_id) {
+            .Some(existing) => existing,
+            .None => fail poseidon.types.err_fail("session_not_found", "referenced session '$resume_existing_session_id' missing from index"),
+        }
+    } else {
+        let .Some(plan) = plan_opt else {
+            fail poseidon.types.err_fail("plan_not_found", "missing plan for new session")
+        }
+        let effective_auto_destroy = if opts.auto_destroy_explicit {
+            opts.auto_destroy_on_merge
+        } else {
+            plan.auto_destroy_on_merge
+        }
+        new_planned_session(mut idx, plan, provider_name, effective_auto_destroy, now)
+    }
+
+    // 4. Re-check budget & concurrency cap atomically under index lock!
+    let _budget_warns = poseidon.budget.check_start_allowed(
+        idx,
+        cfg.budget,
+        limits_opt,
+        session.vm_size,
+        session.ttl_seconds,
+        session.session_id,
+    )?
+
+    // 5. Persist intent & idempotency marker BEFORE any remote call!
+    session.machine = if session.vm_id is .Some(_) { session.machine.clone() } else { "provisioning" }
+    session.task = "bootstrapping"
+    session.updated_at = poseidon.util.now_rfc3339()
+    if !opts.request_id.is_empty() {
+        session.last_request_id = opts.request_id.clone()
+        poseidon.store.record_idempotency(
+            mut idx,
+            poseidon.types.IdempotencyEntry {
+                request_id: opts.request_id.clone(),
+                command: "start",
+                fingerprint: fp.clone(),
+                session_id: session.session_id.clone(),
+                thread_id: session.thread_id.clone(),
+                recorded_at: poseidon.util.now_rfc3339(),
+                status: "in_progress",
+            },
+        )
+    }
+    if plan_opt is .Some(plan) {
+        let updated_plan = poseidon.types.PlanRecord {
+            consumed_by_session: .Some(session.session_id.clone()),
+            ..plan
+        }
+        poseidon.store.upsert_plan(mut idx, updated_plan)
+    }
+    poseidon.store.upsert_session(mut idx, session.clone())
+    poseidon.store.save_index(home, idx)?
+
+    StartReservation { session, replay_outcome: .None }
+}
+
+priv fn persist_session_atomic(
+    home: str,
+    session: poseidon.types.SessionRecord,
+) needs { std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+    poseidon.store.upsert_session(mut idx, session.clone())
+    poseidon.store.save_index(home, idx)?
+}
+
+priv fn finish_start_needs_auth(
+    home: str,
+    cfg: poseidon.types.PoseidonConfig,
+    mut session: poseidon.types.SessionRecord,
+    vm_id: str,
+    no_notify: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    session.task = "needs_auth"
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+    emit_event(
+        home,
+        cfg,
+        EventSpec {
+            event_type: "needs_auth",
+            severity: "warn",
+            title: "Poseidon · Auth Needed (${session.name})",
+            body: "Run `poseidon connect ${session.name}` to pair and authenticate the remote agent.",
+            session_id: session.session_id.clone(),
+            session_name: session.name.clone(),
+            vm_id: vm_id.clone(),
+        },
+        no_notify,
+    )
+    let env = poseidon.types.CliEnvelope {
+        ok: false,
+        command: "start",
+        exit_code: poseidon.types.EXIT_INTERVENTION,
+        session_id: .Some(session.session_id.clone()),
+        name: .Some(session.name.clone()),
+        provider: .Some(session.provider.clone()),
+        machine: .Some(session.machine.clone()),
+        task: .Some("needs_auth"),
+        thread_id: session.thread_id.clone(),
+        next_action: .Some("connect"),
+        retryable: false,
+        error_code: .Some("needs_auth"),
+        message: "remote agent requires authentication; connect and re-run start with the same requestId",
+        data: std.json.encode(session),
+    }
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+priv fn new_planned_session(
+    mut idx: poseidon.types.IndexState,
+    plan: poseidon.types.PlanRecord,
+    provider_name: str,
+    auto_destroy: bool,
+    now: str,
+) -> poseidon.types.SessionRecord needs { std.sys.Clock } {
+    let port = poseidon.store.allocate_port(mut idx)
+    poseidon.types.SessionRecord {
+        session_id: poseidon.util.short_id("ps", "${plan.name}:${plan.base_commit}"),
+        name: plan.name.clone(),
+        provider: provider_name.clone(),
+        vm_size: plan.vm_size.clone(),
+        machine: "provisioning",
+        task: "pending",
+        repo_root: plan.repo_root.clone(),
+        repo_name: plan.repo_name.clone(),
+        source_mode: plan.source_mode.clone(),
+        base_ref: plan.base_ref.clone(),
+        base_commit: plan.base_commit.clone(),
+        branch: plan.target_branch.clone(),
+        local_port: port,
+        remote_t3_port: poseidon.types.DEFAULT_REMOTE_T3_PORT,
+        ttl_seconds: plan.ttl_seconds,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        profile: plan.profile.clone(),
+        auto_destroy_on_merge: auto_destroy,
+        origin: .Managed,
+    }
+}
+
+priv fn normalize_machine_state(raw: str) -> str {
+    match raw {
+        "idle" | "ready" | "running" | "up" => "running",
+        "provisioned" | "cloning" | "pending" | "starting" => "provisioning",
+        "stopped" | "stopping" => "stopped",
+        "error" | "failed" => "error",
+        _ => raw.clone(),
+    }
+}
+
+priv fn is_vm_live(state: str) -> bool {
+    state == "running" || state == "idle" || state == "ready" || state == "up"
+}
+
+/// 4. `poseidon connect` — computes stable loopback tunnel & pairing guidance (never leaks tokens!).
+pub fn cmd_connect(
+    home: str,
+    key: str,
+    port_override: u64,
+    execute_tunnel: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { poseidon.types.PoseidonError } {
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, key)?
+    let vm_id = require_vm_id(session)?
+
+    let vm = poseidon.services.ProviderService.get_vm(vm_id)?
+    let norm = normalize_machine_state(vm.state)
+    if norm == "stopped" {
+        fail poseidon.types.err_conflict(
+            "vm_stopped",
+            "VM $vm_id for session '${session.name}' is stopped; resume it before connecting",
+            "resume",
+        )
+    }
+
+    let local_port = if port_override > 0 { port_override } else { session.local_port }
+    let fwd = poseidon.services.ProviderService.forward_command(vm_id, local_port, session.remote_t3_port)
+    let hint = poseidon.t3.mint_pairing_hint(vm_id, local_port)
+    let local_url = "http://127.0.0.1:$local_port"
+
+    let payload = ConnectPayload {
+        session_id: session.session_id.clone(),
+        name: session.name.clone(),
+        vm_id: vm_id.clone(),
+        local_port,
+        remote_port: session.remote_t3_port,
+        local_url: local_url.clone(),
+        forward_command: fwd.clone(),
+        pairing_hint: hint.clone(),
+    }
+
+    if execute_tunnel && !fwd.is_empty() {
+        std.sys.Stdio.eprintln(poseidon.theme.render_banner(palette, "Private Tunnel · ${session.name}"))
+        std.sys.Stdio.eprintln("Tunnel endpoint: $local_url -> VM $vm_id:${session.remote_t3_port}")
+        std.sys.Stdio.eprintln(hint)
+        let cmd = std.sys.command(fwd[0])
+        for i in 1..fwd.len() {
+            std.sys.arg(mut cmd, fwd[i])
+        }
+        cmd.stdout = std.sys.Stream.Inherit
+        cmd.stderr = std.sys.Stream.Inherit
+        let _out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { path, .. } => fail poseidon.types.err_fail("tunnel_failed", "failed to start tunnel via $path")
+        }
+    }
+
+    let env = ok_envelope(
+        "connect",
+        "private loopback tunnel ready at $local_url",
+        std.json.encode(payload),
+        .Some(session.clone()),
+        .None,
+    )
+    let cmd_str = palette.mist(std.text.join(fwd, " "))
+    let human: str = poseidon.theme.render_banner(palette, "Private Sanctuary Tunnel · ${session.name}")
+    human.push("  Endpoint   : ${palette.cyan(local_url)}\n")
+    human.push("  VM         : ${palette.marble(vm_id)} (remote loopback :${session.remote_t3_port})\n")
+    human.push("  Command    : $cmd_str\n")
+    human.push("  Pairing    : $hint\n")
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 5. `poseidon status` — inspects machine state, T3 thread age, TTL, and optional live metrics (never wakes stopped VMs!).
+pub fn cmd_status(
+    home: str,
+    key: str,
+    include_metrics: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx_read = poseidon.store.load_index(home)?
+    let session = require_session(idx_read, key)?
+    let metrics_opt: Option<poseidon.types.VmMetrics> = .None
+    let live_sample_opt: Option<(str, poseidon.types.MetricSample)> = .None
+
+    if session.vm_id is .Some(vm_id) {
+        let vm_res: Option<poseidon.types.RemoteVm> = try {
+            Option<poseidon.types.RemoteVm>.Some(poseidon.services.ProviderService.get_vm(vm_id)?)
+        } catch {
+            poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteVm>.None
+        }
+        if vm_res is .Some(vm) {
+            session.machine = normalize_machine_state(vm.state)
+            if session.machine == "running" {
+                if session.thread_id is .Some(tid) {
+                    let t_res: Option<poseidon.types.RemoteThreadState> = try {
+                        Option<poseidon.types.RemoteThreadState>.Some(poseidon.t3.inspect_remote_thread(vm.id, tid)?)
+                    } catch {
+                        poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteThreadState>.None
+                    }
+                    if t_res is .Some(ts) {
+                        session.task = ts.status.clone()
+                        session.last_t3_observed_at = ts.observed_at.clone()
+                        if !ts.worktree_path.is_empty() {
+                            session.remote_worktree_path = ts.worktree_path.clone()
+                        }
+                    }
+                }
+            }
+            if include_metrics {
+                let m = poseidon.metrics.collect_vm_metrics(vm, session.session_id, cfg.budget.thresholds)
+                // Only record sparkline sample for live VMs (never pollute trends with 0s from stopped VMs!)
+                if is_vm_live(vm.state) {
+                    live_sample_opt = .Some((vm.id.clone(), poseidon.metrics.to_metric_sample(m)))
+                }
+                if !m.alerts.is_empty() {
+                    let alert_str = std.text.join(m.alerts, ", ")
+                    emit_event(
+                        home,
+                        cfg,
+                        EventSpec {
+                            event_type: "resource_alert",
+                            severity: "warn",
+                            title: "Poseidon · Resource Alert (${session.name})",
+                            body: "VM ${vm.id} triggered alerts: $alert_str (CPU ${m.cpu_pct}%, RAM ${m.mem_pct}%, Disk ${m.disk_pct}%)",
+                            session_id: session.session_id.clone(),
+                            session_name: session.name.clone(),
+                            vm_id: vm.id.clone(),
+                        },
+                        false,
+                    )
+                }
+                metrics_opt = .Some(m)
+            }
+        } else if session.machine != "destroyed" {
+            session.machine = "missing"
+        }
+        session.updated_at = poseidon.util.now_rfc3339()
+
+        let idx_lk = poseidon.store.acquire_index_lock(home)?
+        defer poseidon.store.release_session_lock(move idx_lk)
+        let idx_w = poseidon.store.load_index(home)?
+        poseidon.store.upsert_session(mut idx_w, session.clone())
+        if live_sample_opt is .Some((sample_vm_id, sample)) {
+            poseidon.store.record_metric_sample(mut idx_w, sample_vm_id, sample)
+        }
+        poseidon.store.save_index(home, idx_w)?
+    }
+
+    let age = poseidon.util.age_seconds(session.last_t3_observed_at)
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let ttl_warn = session.machine == "running" && rem > 0 && rem <= cfg.budget.warn_remaining_minutes * 60
+    let payload = StatusPayload {
+        session: session.clone(),
+        last_t3_age_seconds: age,
+        ttl_remaining_seconds: rem,
+        metrics: metrics_opt.clone(),
+        ttl_warning: ttl_warn,
+    }
+    let next_act: Option<str> = match session.task {
+        "needs_auth" => .Some("connect"),
+        "waiting_input" => .Some("send"),
+        "completed" => .Some("export"),
+        "delivery_unknown" => .Some("status"),
+        _ => if session.machine == "stopped" { .Some("resume") } else { .None },
+    }
+    let env = ok_envelope(
+        "status",
+        "session '${session.name}': machine=${session.machine} task=${session.task}",
+        std.json.encode(payload),
+        .Some(session.clone()),
+        next_act,
+    )
+    let human = poseidon.theme.render_session_card(palette, session, metrics_opt, age, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// Options for `poseidon list` / `poseidon discover` / `poseidon adopt`.
+@derive(Eq, Show)
+pub struct DiscoverOptions {
+    pub command_name: str = "discover"
+    pub include_remote: bool = true
+    pub external_only: bool = false
+    pub adopt_vm_id: str = ""
+    pub adopt_name: str = ""
+    pub no_notify: bool = false
+}
+
+/// 6 & 7. `poseidon list` and `poseidon discover` — fleet ledger + external/dashboard VM detection + safe adoption!
+pub fn cmd_discover(
+    home: str,
+    opts: DiscoverOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+
+    let remote_vms: Vec<poseidon.types.RemoteVm> = if opts.include_remote || !opts.adopt_vm_id.is_empty() {
+        poseidon.services.ProviderService.list_vms()?
+    } else {
+        []
+    }
+
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+
+    // Refresh local session machine states from live remote VMs
+    let index_dirty: bool = false
+    if !remote_vms.is_empty() {
+        for i in 0..idx.sessions.len() {
+            let s = idx.sessions[i].clone()
+            if s.machine == "destroyed" { continue }
+            if s.vm_id is .Some(vid) {
+                for j in 0..remote_vms.len() {
+                    if remote_vms[j].id == vid {
+                        let norm = normalize_machine_state(remote_vms[j].state)
+                        if s.machine != norm {
+                            s.machine = norm
+                            s.updated_at = poseidon.util.now_rfc3339()
+                            poseidon.store.upsert_session(mut idx, s)
+                            index_dirty = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let discovered = poseidon.provider.boat.classify_remote_vms(remote_vms, idx.sessions)
+
+    let newly_detected: Vec<str> = []
+    let external_count: u64 = 0
+    let orphan_count: u64 = 0
+    let managed_count: u64 = 0
+
+    for i in 0..discovered.len() {
+        let d = discovered[i].clone()
+        match d.origin {
+            .Managed => { managed_count += 1 },
+            .OrphanManaged => { orphan_count += 1 },
+            .External => {
+                external_count += 1
+                if poseidon.store.mark_external_vm_known(mut idx, d.vm.id) {
+                    index_dirty = true
+                    newly_detected.push(d.vm.id.clone())
+                    emit_event(
+                        home,
+                        cfg,
+                        EventSpec {
+                            event_type: "external_vm_detected",
+                            severity: "info",
+                            title: "Poseidon · Uncharted VM Detected (${d.vm.id})",
+                            body: "Detected external VM '${d.vm.name}' (${d.vm.vm_type}, ${d.vm.state}) created outside Poseidon. Run `poseidon discover --adopt ${d.vm.id} --as <name>` to manage it.",
+                            session_id: "",
+                            session_name: d.vm.name.clone(),
+                            vm_id: d.vm.id.clone(),
+                        },
+                        opts.no_notify,
+                    )
+                }
+            },
+        }
+    }
+
+    // Handle optional --adopt <vmId> --as <name> with strict path-traversal & duplicate-name guards!
+    if !opts.adopt_vm_id.is_empty() {
+        let matched: Option<poseidon.types.DiscoveredVm> = .None
+        for i in 0..discovered.len() {
+            if discovered[i].vm.id == opts.adopt_vm_id {
+                matched = .Some(discovered[i].clone())
+                break
+            }
+        }
+        let target_d = match matched {
+            .Some(d) => d,
+            .None => fail poseidon.types.err_fail("vm_not_found", "remote VM '${opts.adopt_vm_id}' not found on provider"),
+        }
+        if target_d.origin is .Managed {
+            fail poseidon.types.err_conflict(
+                "already_managed",
+                "VM '${opts.adopt_vm_id}' is already tracked by Poseidon",
+                "status",
+            )
+        }
+        let chosen_name = if !opts.adopt_name.is_empty() {
+            poseidon.util.validate_name(opts.adopt_name)?
+        } else {
+            poseidon.util.slugify(if target_d.vm.name.is_empty() { target_d.vm.id } else { target_d.vm.name })
+        }
+        // Prevent colliding with an existing active session name
+        if poseidon.store.find_session(idx, chosen_name) is .Some(dup) {
+            if dup.machine != "destroyed" {
+                fail poseidon.types.err_conflict(
+                    "session_name_exists",
+                    "an active session named '$chosen_name' already exists (${dup.session_id}); choose a distinct --as <name>",
+                    "discover --adopt ${opts.adopt_vm_id} --as <new-name>",
+                )
+            }
+        }
+        let now = poseidon.util.now_rfc3339()
+        let port = poseidon.store.allocate_port(mut idx)
+        // Strictly validate untrusted `poseidon.session_id` label against path traversal!
+        let adopted_sid = match target_d.vm.labels.lookup(poseidon.types.LABEL_SESSION_ID) {
+            .Some(raw_sid) => {
+                let unique = poseidon.store.find_session(idx, raw_sid) is .None
+                if poseidon.util.is_safe_session_id(raw_sid) && unique {
+                    raw_sid
+                } else {
+                    poseidon.util.short_id("ps", "adopt:${target_d.vm.id}")
+                }
+            },
+            .None => poseidon.util.short_id("ps", "adopt:${target_d.vm.id}"),
+        }
+        let adopted = poseidon.types.SessionRecord {
+            session_id: adopted_sid,
+            name: chosen_name.clone(),
+            provider: target_d.vm.provider.clone(),
+            vm_id: .Some(target_d.vm.id.clone()),
+            vm_size: target_d.vm.vm_type.clone(),
+            machine: normalize_machine_state(target_d.vm.state),
+            task: "adopted",
+            repo_root: ".",
+            repo_name: chosen_name.clone(),
+            source_mode: "adopted",
+            base_ref: "main",
+            base_commit: "",
+            branch: "adopted/$chosen_name",
+            local_port: port,
+            ttl_seconds: target_d.vm.ttl_seconds ?? cfg.budget.default_ttl_seconds,
+            created_at: if target_d.vm.created_at.is_empty() { now.clone() } else { target_d.vm.created_at.clone() },
+            updated_at: now,
+            origin: target_d.origin,
+            notes: ["Adopted from provider without modifying VM disk or credentials"],
+        }
+        poseidon.store.upsert_session(mut idx, adopted.clone())
+        poseidon.store.save_index(home, idx)?
+        let env = ok_envelope(
+            "discover",
+            "adopted VM ${target_d.vm.id} as session '${adopted.name}'",
+            std.json.encode(adopted),
+            .Some(adopted.clone()),
+            .Some("status"),
+        )
+        let human = poseidon.theme.render_session_card(palette, adopted, .None, 0, 0)
+        return CommandOutcome { envelope: env, human_text: human }
+    }
+
+    if index_dirty {
+        poseidon.store.save_index(home, idx)?
+    }
+
+    let filtered_discovered: Vec<poseidon.types.DiscoveredVm> = if opts.external_only {
+        let out: Vec<poseidon.types.DiscoveredVm> = []
+        for i in 0..discovered.len() {
+            if !(discovered[i].origin is .Managed) {
+                out.push(discovered[i].clone())
+            }
+        }
+        out
+    } else {
+        discovered
+    }
+
+    let sessions_out: Vec<poseidon.types.SessionRecord> = if opts.external_only { [] } else { idx.sessions.clone() }
+
+    let payload = FleetPayload {
+        sessions: sessions_out.clone(),
+        discovered: filtered_discovered.clone(),
+        external_count,
+        orphan_count,
+        managed_count,
+        newly_detected_external: newly_detected,
+    }
+    let env = ok_envelope(
+        opts.command_name,
+        "${sessions_out.len()} tracked session(s), $external_count external VM(s), $orphan_count orphan VM(s)",
+        std.json.encode(payload),
+        .None,
+        if external_count > 0 || orphan_count > 0 { .Some("discover --adopt") } else { .None },
+    )
+    let human = poseidon.theme.render_fleet_table(palette, sessions_out, filtered_discovered)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 8. `poseidon send` — sends follow-up prompt with idempotency, `needs_auth`, and `delivery_unknown` safety.
+pub fn cmd_send(
+    home: str,
+    key: str,
+    message: str,
+    request_id: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    if message.trim().is_empty() {
+        fail poseidon.types.err_fail("empty_message", "provide a message via --message or --stdin")
+    }
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    // Reload index under session lock
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+    let vm_id = require_vm_id(session)?
+    let thread_id = match session.thread_id {
+        .Some(tid) => tid.clone(),
+        .None => fail poseidon.types.err_conflict(
+            "thread_missing",
+            "session '${session.name}' has no active T3 thread yet",
+            "start",
+        ),
+    }
+
+    let fp = poseidon.util.fingerprint("${session.session_id}:$thread_id:$message")
+    if !request_id.is_empty() {
+        let hit = poseidon.store.check_idempotency(idx, request_id, "send", fp)?
+        if hit is .Some(entry) {
+            if entry.status == "completed" {
+                let env = ok_envelope(
+                    "send",
+                    "replayed idempotent send for '${session.name}'",
+                    std.json.encode(session),
+                    .Some(session.clone()),
+                    .Some("wait"),
+                )
+                let rem = poseidon.util.remaining_seconds(session.expires_at)
+                let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+                return CommandOutcome { envelope: env, human_text: human }
+            }
+            if entry.status == "delivery_unknown" {
+                let err = poseidon.types.err_conflict(
+                    "delivery_unknown",
+                    "prior send with requestId '$request_id' ended in delivery_unknown; inspect `poseidon status ${session.name}` before retrying with a new requestId",
+                    "status",
+                )
+                let env = error_envelope("send", err.clone(), .Some(session.clone()))
+                return CommandOutcome { envelope: env, human_text: poseidon.theme.render_error(palette, err) }
+            }
+        }
+    }
+
+    let ts = poseidon.t3.send_remote_message(vm_id, thread_id, message)?
+    session.task = ts.status.clone()
+    session.last_t3_observed_at = ts.observed_at.clone()
+    session.updated_at = poseidon.util.now_rfc3339()
+    if !ts.worktree_path.is_empty() {
+        session.remote_worktree_path = ts.worktree_path.clone()
+    }
+
+    if ts.needs_auth || ts.status == "needs_auth" {
+        session.task = "needs_auth"
+        persist_session_atomic(home, session)?
+        emit_event(
+            home,
+            cfg,
+            EventSpec {
+                event_type: "needs_auth",
+                severity: "warn",
+                title: "Poseidon · Auth Needed (${session.name})",
+                body: "Connect and authenticate remote agent before retrying `poseidon send`.",
+                session_id: session.session_id.clone(),
+                session_name: session.name.clone(),
+                vm_id: vm_id.clone(),
+            },
+            false,
+        )
+        let err = poseidon.types.err_intervention(
+            "needs_auth",
+            "remote agent requires authentication; connect and retry send with the same requestId",
+            "connect",
+        )
+        let env = error_envelope("send", err, .Some(session.clone()))
+        let rem = poseidon.util.remaining_seconds(session.expires_at)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_session_card(palette, session, .None, 0, rem) }
+    }
+
+    if ts.status == "delivery_unknown" {
+        let idx_lk = poseidon.store.acquire_index_lock(home)?
+        defer poseidon.store.release_session_lock(move idx_lk)
+        let idx_w = poseidon.store.load_index(home)?
+        if !request_id.is_empty() {
+            poseidon.store.record_idempotency(
+                mut idx_w,
+                poseidon.types.IdempotencyEntry {
+                    request_id: request_id.clone(),
+                    command: "send",
+                    fingerprint: fp,
+                    session_id: session.session_id.clone(),
+                    thread_id: .Some(thread_id),
+                    recorded_at: poseidon.util.now_rfc3339(),
+                    status: "delivery_unknown",
+                },
+            )
+        }
+        poseidon.store.upsert_session(mut idx_w, session.clone())
+        poseidon.store.save_index(home, idx_w)?
+        let err = poseidon.types.err_conflict(
+            "delivery_unknown",
+            "transport failed before T3 confirmed message receipt; inspect thread with `poseidon status ${session.name}` before resending",
+            "status",
+        )
+        let env = error_envelope("send", err.clone(), .Some(session.clone()))
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_error(palette, err) }
+    }
+
+    let idx_lk2 = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk2)
+    let idx_w2 = poseidon.store.load_index(home)?
+    if !request_id.is_empty() {
+        poseidon.store.record_idempotency(
+            mut idx_w2,
+            poseidon.types.IdempotencyEntry {
+                request_id: request_id.clone(),
+                command: "send",
+                fingerprint: fp,
+                session_id: session.session_id.clone(),
+                thread_id: .Some(thread_id),
+                recorded_at: poseidon.util.now_rfc3339(),
+                status: "completed",
+            },
+        )
+    }
+    poseidon.store.upsert_session(mut idx_w2, session.clone())
+    poseidon.store.save_index(home, idx_w2)?
+
+    let env = ok_envelope(
+        "send",
+        "message delivered to session '${session.name}'",
+        std.json.encode(ts),
+        .Some(session.clone()),
+        .Some("wait"),
+    )
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 9. `poseidon wait` — waits until turn finishes, asks input, fails, or local timeout expires (never wakes stopped VMs!).
+pub fn cmd_wait(
+    home: str,
+    key: str,
+    timeout_secs: u64,
+    poll_secs: u64,
+    no_notify: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, key)?
+    let vm_id = require_vm_id(session)?
+    let thread_id = match session.thread_id {
+        .Some(tid) => tid.clone(),
+        .None => fail poseidon.types.err_conflict("thread_missing", "session has no T3 thread", "start"),
+    }
+
+    // Verify VM is live BEFORE polling T3 so stopped VMs are never woken!
+    let vm = poseidon.services.ProviderService.get_vm(vm_id)?
+    if !is_vm_live(vm.state) {
+        fail poseidon.types.err_conflict(
+            "vm_not_running",
+            "VM $vm_id is '${vm.state}'; resume it before waiting for the remote agent",
+            "resume",
+        )
+    }
+
+    let step = if poll_secs == 0 { 2 } else { poll_secs }
+    let budget = if timeout_secs == 0 { 300 } else { timeout_secs }
+    let max_polls = (budget / step) + 1
+
+    loop (attempt: u64 = 0) {
+        let ts = poseidon.t3.inspect_remote_thread(vm_id, thread_id)?
+        session.task = ts.status.clone()
+        session.last_t3_observed_at = ts.observed_at.clone()
+        session.updated_at = poseidon.util.now_rfc3339()
+        if !ts.worktree_path.is_empty() {
+            session.remote_worktree_path = ts.worktree_path.clone()
+        }
+
+        if ts.status == "completed" {
+            persist_session_atomic(home, session)?
+            emit_event(
+                home,
+                cfg,
+                EventSpec {
+                    event_type: "turn_completed",
+                    severity: "info",
+                    title: "Poseidon · Turn Completed (${session.name})",
+                    body: if ts.last_message.is_empty() { "Agent turn finished on VM $vm_id." } else { poseidon.util.truncate_utf8(ts.last_message, 160) },
+                    session_id: session.session_id.clone(),
+                    session_name: session.name.clone(),
+                    vm_id: vm_id.clone(),
+                },
+                no_notify,
+            )
+            let env = ok_envelope("wait", "turn completed on '${session.name}'", std.json.encode(ts), .Some(session.clone()), .Some("export"))
+            let rem = poseidon.util.remaining_seconds(session.expires_at)
+            let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+            break CommandOutcome { envelope: env, human_text: human }
+        }
+
+        if ts.needs_auth || ts.status == "needs_auth" {
+            session.task = "needs_auth"
+            persist_session_atomic(home, session)?
+            emit_event(
+                home,
+                cfg,
+                EventSpec {
+                    event_type: "needs_auth",
+                    severity: "warn",
+                    title: "Poseidon · Auth Needed (${session.name})",
+                    body: "Connect to authenticate the remote agent.",
+                    session_id: session.session_id.clone(),
+                    session_name: session.name.clone(),
+                    vm_id: vm_id.clone(),
+                },
+                no_notify,
+            )
+            let env = error_envelope(
+                "wait",
+                poseidon.types.err_intervention("needs_auth", "agent requires authentication", "connect"),
+                .Some(session.clone()),
+            )
+            let rem = poseidon.util.remaining_seconds(session.expires_at)
+            break CommandOutcome { envelope: env, human_text: poseidon.theme.render_session_card(palette, session, .None, 0, rem) }
+        }
+
+        if ts.waiting_for_input || ts.status == "waiting_input" {
+            session.task = "waiting_input"
+            persist_session_atomic(home, session)?
+            emit_event(
+                home,
+                cfg,
+                EventSpec {
+                    event_type: "needs_input",
+                    severity: "warn",
+                    title: "Poseidon · Agent Question (${session.name})",
+                    body: poseidon.util.truncate_utf8(ts.last_message, 160),
+                    session_id: session.session_id.clone(),
+                    session_name: session.name.clone(),
+                    vm_id: vm_id.clone(),
+                },
+                no_notify,
+            )
+            let env = error_envelope(
+                "wait",
+                poseidon.types.err_intervention("waiting_input", "agent is waiting for a human answer", "send"),
+                .Some(session.clone()),
+            )
+            let rem = poseidon.util.remaining_seconds(session.expires_at)
+            break CommandOutcome { envelope: env, human_text: poseidon.theme.render_session_card(palette, session, .None, 0, rem) }
+        }
+
+        if ts.status == "failed" {
+            persist_session_atomic(home, session)?
+            emit_event(
+                home,
+                cfg,
+                EventSpec {
+                    event_type: "task_failed",
+                    severity: "error",
+                    title: "Poseidon · Task Failed (${session.name})",
+                    body: poseidon.util.truncate_utf8(ts.last_message, 160),
+                    session_id: session.session_id.clone(),
+                    session_name: session.name.clone(),
+                    vm_id: vm_id.clone(),
+                },
+                no_notify,
+            )
+            let env = error_envelope(
+                "wait",
+                poseidon.types.err_fail("task_failed", "remote agent run failed"),
+                .Some(session.clone()),
+            )
+            let rem = poseidon.util.remaining_seconds(session.expires_at)
+            break CommandOutcome { envelope: env, human_text: poseidon.theme.render_session_card(palette, session, .None, 0, rem) }
+        }
+
+        if attempt + 1 >= max_polls {
+            persist_session_atomic(home, session)?
+            let env = error_envelope(
+                "wait",
+                poseidon.types.err_timeout("wait_timeout", "local wait timeout (${budget}s) reached; remote agent is still running", "wait"),
+                .Some(session.clone()),
+            )
+            let rem = poseidon.util.remaining_seconds(session.expires_at)
+            break CommandOutcome { envelope: env, human_text: poseidon.theme.render_session_card(palette, session, .None, 0, rem) }
+        }
+
+        std.sys.Clock.sleep(std.time.seconds(step.to_i64()))
+        continue(attempt + 1)
+    }
+}
+
+/// 10. `poseidon export` — collects commits + binary patch + untracked files with tamper-evident receipt.
+pub fn cmd_export(
+    home: str,
+    key: str,
+    local_ref_override: str,
+    verify: bool,
+    no_notify: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+
+    let receipt = poseidon.workspace.export_session_work(session, home, local_ref_override, verify)?
+    session.last_export = .Some(receipt.clone())
+    session.task = "exported"
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let vm_id_str = session.vm_id.clone() ?? ""
+    emit_event(
+        home,
+        cfg,
+        EventSpec {
+            event_type: "export_ready",
+            severity: "info",
+            title: "Poseidon · Export Verified (${session.name})",
+            body: "Imported ${receipt.commit_count} commit(s) to ${receipt.local_ref} (${receipt.patch_bytes}B patch, ${receipt.untracked_files.len()} new files).",
+            session_id: session.session_id.clone(),
+            session_name: session.name.clone(),
+            vm_id: vm_id_str,
+        },
+        no_notify,
+    )
+
+    let env = ok_envelope(
+        "export",
+        "exported '${session.name}' to ${receipt.local_ref} (receipt ${receipt.receipt_id})",
+        std.json.encode(receipt),
+        .Some(session.clone()),
+        .Some("stop"),
+    )
+    let ver_lbl = if receipt.verified { palette.emerald("yes") } else { palette.amber("skipped") }
+    let human: str = poseidon.theme.render_banner(palette, "Export Receipt · ${session.name}")
+    human.push("  Receipt ID : ${palette.gold(receipt.receipt_id)}\n")
+    human.push("  Local Ref  : ${palette.cyan(receipt.local_ref)} (active branch untouched)\n")
+    human.push("  Remote HEAD: ${palette.marble(receipt.remote_head)}\n")
+    human.push("  Digest     : ${palette.mist(receipt.worktree_digest)}\n")
+    human.push("  Export Dir : ${palette.mist(receipt.export_dir)}\n")
+    human.push("  Commits    : ${receipt.commit_count} · Patch: ${receipt.patch_bytes} bytes · New files: ${receipt.untracked_files.len()}\n")
+    human.push("  Verified   : $ver_lbl\n")
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 11. `poseidon reconcile` / `poseidon merge-watch` — Auto-Destroy-on-Merge + External VM Scan + TTL Watchdog!
+pub fn cmd_reconcile(
+    home: str,
+    opts: ReconcileOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+
+    // 1. Scan remote VMs for external/orphan discovery
+    let remote_vms: Vec<poseidon.types.RemoteVm> = try {
+        poseidon.services.ProviderService.list_vms()?
+    } catch {
+        poseidon.types.PoseidonError { .. } => []
+    }
+    let idx_snapshot = poseidon.store.load_index(home)?
+    let discovered = poseidon.provider.boat.classify_remote_vms(remote_vms, idx_snapshot.sessions)
+    let ext_count: u64 = 0
+    for i in 0..discovered.len() {
+        if discovered[i].origin is .External {
+            ext_count += 1
+            let is_new = {
+                let idx_lk = poseidon.store.acquire_index_lock(home)?
+                defer poseidon.store.release_session_lock(move idx_lk)
+                let idx_w = poseidon.store.load_index(home)?
+                let marked = poseidon.store.mark_external_vm_known(mut idx_w, discovered[i].vm.id)
+                if marked { poseidon.store.save_index(home, idx_w)? }
+                marked
+            }
+            if is_new {
+                emit_event(
+                    home,
+                    cfg,
+                    EventSpec {
+                        event_type: "external_vm_detected",
+                        severity: "info",
+                        title: "Poseidon · External VM Detected (${discovered[i].vm.id})",
+                        body: "Detected VM '${discovered[i].vm.name}' created outside Poseidon.",
+                        session_id: "",
+                        session_name: discovered[i].vm.name.clone(),
+                        vm_id: discovered[i].vm.id.clone(),
+                    },
+                    opts.no_notify,
+                )
+            }
+        }
+    }
+
+    // 2. Check merge status & auto-destroy-on-merge for matching sessions
+    let actions: Vec<ReconcileAction> = []
+    let merged_count: u64 = 0
+    let destroyed_count: u64 = 0
+
+    for i in 0..idx_snapshot.sessions.len() {
+        let s = idx_snapshot.sessions[i].clone()
+        if s.machine == "destroyed" { continue }
+        if !opts.session_key.is_empty() && s.session_id != opts.session_key && s.name != opts.session_key {
+            continue
+        }
+        let target = if opts.target_branch.is_empty() { s.base_ref.clone() } else { opts.target_branch.clone() }
+        // Refuse unsafe literal "HEAD" target (checking out the feature branch would make HEAD an ancestor of itself!)
+        let merge_res = if target == "HEAD" || target.is_empty() {
+            poseidon.types.MergeCheckResult {
+                session_id: s.session_id.clone(),
+                branch: s.branch.clone(),
+                target_branch: target.clone(),
+                merged: false,
+                source: "skipped",
+                detail: "target branch is unresolved HEAD; pass --target <branch> (e.g. --target main)",
+            }
+        } else {
+            let raw_m = poseidon.merge.check_session_merged(s, target, opts.check_pr) catch {
+                poseidon.types.PoseidonError { message, .. } => poseidon.types.MergeCheckResult {
+                    session_id: s.session_id.clone(),
+                    branch: s.branch.clone(),
+                    target_branch: target.clone(),
+                    merged: false,
+                    source: "error",
+                    detail: message,
+                }
+            }
+            poseidon.merge.filter_merged_pr_by_session_age(raw_m, s.created_at)
+        }
+
+        if merge_res.merged { merged_count += 1 }
+        let eligible = poseidon.merge.should_auto_destroy(s, merge_res, opts.auto_destroy)
+        let did_destroy: bool = false
+        let note: str = merge_res.detail.clone()
+
+        if eligible {
+            if opts.dry_run {
+                note = "dry-run: eligible for automatic VM destruction after merge (${merge_res.source})"
+            } else if s.vm_id is .Some(vm_id) {
+                // Acquire per-session lock before verifying & destroying!
+                let lock_res = try {
+                    Result<std.sys.Fs.Lock, poseidon.types.PoseidonError>.Ok(
+                        poseidon.store.acquire_session_lock(home, s.session_id)?
+                    )
+                } catch {
+                    e => Result<std.sys.Fs.Lock, poseidon.types.PoseidonError>.Err(e)
+                }
+                match move lock_res {
+                    .Err(lerr) => {
+                        note = "skipped auto-destroy (locked): ${lerr.message}"
+                    },
+                    .Ok(slk) => {
+                        defer poseidon.store.release_session_lock(move slk)
+                        let clean_ok = if opts.force {
+                            true
+                        } else if s.last_export is .Some(_) {
+                            try {
+                                poseidon.workspace.verify_clean_for_destroy(s, false)?
+                                true
+                            } catch {
+                                poseidon.types.PoseidonError { message, .. } => {
+                                    note = "blocked auto-destroy: $message"
+                                    false
+                                }
+                            }
+                        } else {
+                            // No export receipt: refuse if agent is running or remote has unexported untracked files
+                            if s.task == "running" {
+                                note = "blocked auto-destroy: agent task is still running; wait or pass --force"
+                                false
+                            } else {
+                                let vm_state_ok = try {
+                                    let rvm = poseidon.services.ProviderService.get_vm(vm_id)?
+                                    if !is_vm_live(rvm.state) {
+                                        true
+                                    } else {
+                                        let wd = poseidon.workspace.resolve_remote_worktree_path(s)
+                                        let (_h, _d, untracked) = poseidon.workspace.compute_remote_worktree_state(vm_id, wd)?
+                                        if !untracked.is_empty() {
+                                            note = "blocked auto-destroy: remote VM has ${untracked.len()} unexported new file(s); export first or pass --force"
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                } catch {
+                                    poseidon.types.PoseidonError { message, .. } => {
+                                        note = "blocked auto-destroy: could not verify remote worktree ($message); pass --force"
+                                        false
+                                    }
+                                }
+                                vm_state_ok
+                            }
+                        }
+
+                        if clean_ok {
+                            let del_ok = try {
+                                poseidon.services.ProviderService.delete_vm(vm_id)?
+                                true
+                            } catch {
+                                poseidon.types.PoseidonError { message, .. } => {
+                                    note = "failed to destroy VM $vm_id: $message"
+                                    false
+                                }
+                            }
+                            if del_ok {
+                                did_destroy = true
+                                destroyed_count += 1
+                                let now = poseidon.util.now_rfc3339()
+                                s.machine = "destroyed"
+                                s.task = "merged_and_destroyed"
+                                s.merged_detected_at = now.clone()
+                                s.updated_at = now
+                                persist_session_atomic(home, s)?
+                                note = "automatically destroyed VM $vm_id after merge (${merge_res.source})"
+                                emit_event(
+                                    home,
+                                    cfg,
+                                    EventSpec {
+                                        event_type: "merged_and_destroyed",
+                                        severity: "info",
+                                        title: "Poseidon · Merged & Reclaimed (${s.name})",
+                                        body: "Branch '${s.branch}' merged (${merge_res.source}); VM $vm_id automatically destroyed.",
+                                        session_id: s.session_id.clone(),
+                                        session_name: s.name.clone(),
+                                        vm_id: vm_id.clone(),
+                                    },
+                                    opts.no_notify,
+                                )
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        actions.push(ReconcileAction {
+            session_id: s.session_id,
+            name: s.name,
+            vm_id: s.vm_id ?? "",
+            branch: s.branch,
+            target_branch: target,
+            merged: merge_res.merged,
+            merge_source: merge_res.source,
+            auto_destroy_eligible: eligible,
+            destroyed: did_destroy,
+            dry_run: opts.dry_run,
+            note,
+        })
+    }
+
+    // 3. TTL expiry warnings
+    let fresh_idx = poseidon.store.load_index(home)?
+    let expiring = poseidon.budget.find_expiring_sessions(fresh_idx, cfg.budget)
+    for i in 0..expiring.len() {
+        let es = expiring[i].clone()
+        let rem = poseidon.util.remaining_seconds(es.expires_at)
+        emit_event(
+            home,
+            cfg,
+            EventSpec {
+                event_type: "ttl_warning",
+                severity: "warn",
+                title: "Poseidon · TTL Expiring (${es.name})",
+                body: "Session '${es.name}' expires in ${poseidon.util.format_duration(rem)}. Run `poseidon extend ${es.name} --ttl 1h` to extend.",
+                session_id: es.session_id.clone(),
+                session_name: es.name.clone(),
+                vm_id: es.vm_id ?? "",
+            },
+            opts.no_notify,
+        )
+    }
+
+    let payload = ReconcilePayload {
+        checked: actions.len(),
+        merged_count,
+        destroyed_count,
+        external_vms_detected: ext_count,
+        expiring_warnings: expiring.len(),
+        actions: actions.clone(),
+        discovered,
+    }
+    let env = ok_envelope(
+        "reconcile",
+        "checked ${actions.len()} session(s): $merged_count merged, $destroyed_count auto-destroyed, $ext_count external VM(s)",
+        std.json.encode(payload),
+        .None,
+        .None,
+    )
+    let merged_s = palette.emerald("$merged_count")
+    let dest_s = palette.gold("$destroyed_count")
+    let ext_s = palette.cyan("$ext_count")
+    let exp_s = palette.amber("${expiring.len()}")
+    let human: str = poseidon.theme.render_banner(palette, "Olympus Reconciliation & Merge Guard")
+    human.push("  Checked    : ${actions.len()} session(s)\n")
+    human.push("  Merged     : $merged_s · Auto-destroyed: $dest_s\n")
+    human.push("  External   : $ext_s VM(s) · Expiring TTLs: $exp_s\n")
+    for i in 0..actions.len() {
+        let a = actions[i].clone()
+        let badge = if a.destroyed {
+            poseidon.theme.status_sigil(palette, "merged")
+        } else if a.merged {
+            palette.emerald("[MERGED]")
+        } else {
+            palette.mist("[ACTIVE]")
+        }
+        human.push("  $badge ${a.name} (${a.branch} -> ${a.target_branch}) · ${a.note}\n")
+    }
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 12. `poseidon stop` — stops VM preserving disk snapshot.
+pub fn cmd_stop(
+    home: str,
+    key: str,
+    exact: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+
+    let caps = poseidon.services.ProviderService.capabilities()
+    poseidon.services.enforce_capabilities(
+        poseidon.services.ProviderService.provider_name(),
+        caps,
+        poseidon.types.ProviderRequirements {
+            need_preserves_disk: true,
+            need_private_tunnel: false,
+        },
+    )?
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+    let vm_id = require_vm_id(session)?
+
+    let _vm = poseidon.services.ProviderService.stop_vm(vm_id, exact)?
+    session.machine = "stopped"
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let env = ok_envelope("stop", "stopped VM $vm_id preserving disk snapshot", std.json.encode(session), .Some(session.clone()), .Some("resume"))
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, 0)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 13. `poseidon resume` — resumes stopped VM, verifies T3 server + thread identifiers, sets TTL.
+pub fn cmd_resume(
+    home: str,
+    key: str,
+    ttl_seconds: u64,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let cfg = poseidon.store.load_config(home)?
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+    let vm_id = require_vm_id(session)?
+
+    let eff_ttl = if ttl_seconds > 0 { ttl_seconds } else { session.ttl_seconds }
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+    let _warns = poseidon.budget.check_start_allowed(idx, cfg.budget, limits_opt, session.vm_size, eff_ttl, session.session_id)?
+
+    let vm = poseidon.services.ProviderService.resume_vm(vm_id, eff_ttl)?
+    let _ver = poseidon.t3.check_remote_t3_compat(vm.id)?
+    poseidon.t3.ensure_remote_t3_server(vm.id, session.remote_t3_port, session.remote_repo_path)?
+
+    // Re-verify thread identifier & remote worktree after resume before allowing new messages!
+    if session.thread_id is .Some(tid) {
+        let ts = poseidon.t3.inspect_remote_thread(vm.id, tid)?
+        session.task = ts.status.clone()
+        session.last_t3_observed_at = ts.observed_at.clone()
+        if !ts.worktree_path.is_empty() {
+            session.remote_worktree_path = ts.worktree_path.clone()
+        }
+    }
+
+    session.machine = normalize_machine_state(vm.state)
+    session.ttl_seconds = eff_ttl
+    session.expires_at = poseidon.util.future_rfc3339(eff_ttl)
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let env = ok_envelope("resume", "resumed VM $vm_id with TTL ${poseidon.util.format_duration(eff_ttl)}", std.json.encode(session), .Some(session.clone()), .Some("status"))
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 14. `poseidon extend` — explicitly extends VM TTL on provider & updates local expiry.
+pub fn cmd_extend(
+    home: str,
+    key: str,
+    ttl_seconds: u64,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let cfg = poseidon.store.load_config(home)?
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+
+    if ttl_seconds == 0 || ttl_seconds > cfg.budget.max_ttl_seconds {
+        fail poseidon.types.err_conflict(
+            "ttl_exceeded",
+            "requested TTL exceeds policy max (${poseidon.util.format_duration(cfg.budget.max_ttl_seconds)})",
+            "budget",
+        )
+    }
+    let caps = poseidon.services.ProviderService.capabilities()
+    poseidon.services.enforce_capabilities(
+        poseidon.services.ProviderService.provider_name(),
+        caps,
+        poseidon.types.ProviderRequirements { need_ttl: true, need_private_tunnel: false },
+    )?
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+    let vm_id = require_vm_id(session)?
+
+    let _vm = poseidon.services.ProviderService.extend_vm(vm_id, ttl_seconds)?
+    session.ttl_seconds = ttl_seconds
+    session.expires_at = poseidon.util.future_rfc3339(ttl_seconds)
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let env = ok_envelope("extend", "extended VM $vm_id TTL to ${poseidon.util.format_duration(ttl_seconds)}", std.json.encode(session), .Some(session.clone()), .None)
+    let rem = poseidon.util.remaining_seconds(session.expires_at)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, rem)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 15. `poseidon destroy` — guarded destruction requiring explicit confirm + verified export receipt.
+pub fn cmd_destroy(
+    home: str,
+    key: str,
+    confirm: str,
+    force: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+
+    if confirm != pre_session.session_id && confirm != pre_session.name {
+        fail poseidon.types.err_intervention(
+            "confirmation_required",
+            "pass `--confirm ${pre_session.name}` (or `--confirm ${pre_session.session_id}`) to permanently destroy this VM",
+            "destroy --confirm ${pre_session.name}",
+        )
+    }
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+
+    poseidon.workspace.verify_clean_for_destroy(session, force)?
+
+    if session.vm_id is .Some(vm_id) {
+        poseidon.services.ProviderService.delete_vm(vm_id)?
+    }
+    session.machine = "destroyed"
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let env = ok_envelope("destroy", "destroyed session '${session.name}'", std.json.encode(session), .Some(session.clone()), .None)
+    let human = poseidon.theme.render_session_card(palette, session, .None, 0, 0)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 16. `poseidon metrics` — CPU / Memory / Disk telemetry board + rolling sparkline history + alerts.
+pub fn cmd_metrics(
+    home: str,
+    key: str,
+    all_remote: bool,
+    no_notify: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx_read = poseidon.store.load_index(home)?
+
+    let items: Vec<poseidon.types.VmMetrics> = []
+    let new_samples: Vec<(str, poseidon.types.MetricSample)> = []
+    let alert_count: u64 = 0
+
+    if !key.is_empty() {
+        let session = require_session(idx_read, key)?
+        let vm_id = require_vm_id(session)?
+        let vm = poseidon.services.ProviderService.get_vm(vm_id)?
+        let m = poseidon.metrics.collect_vm_metrics(vm, session.session_id, cfg.budget.thresholds)
+        if is_vm_live(vm.state) {
+            new_samples.push((vm.id.clone(), poseidon.metrics.to_metric_sample(m)))
+        }
+        alert_count += m.alerts.len()
+        maybe_alert_metrics(home, cfg, m, session.name, no_notify)
+        items.push(m)
+    } else if all_remote {
+        let vms = poseidon.services.ProviderService.list_vms()?
+        for i in 0..vms.len() {
+            let vm = vms[i].clone()
+            let sid = match poseidon.store.find_session(idx_read, vm.id) {
+                .Some(s) => s.session_id,
+                .None => "",
+            }
+            let m = poseidon.metrics.collect_vm_metrics(vm, sid, cfg.budget.thresholds)
+            if is_vm_live(vm.state) {
+                new_samples.push((vm.id.clone(), poseidon.metrics.to_metric_sample(m)))
+            }
+            alert_count += m.alerts.len()
+            maybe_alert_metrics(home, cfg, m, vm.name, no_notify)
+            items.push(m)
+        }
+    } else {
+        for i in 0..idx_read.sessions.len() {
+            let s = idx_read.sessions[i].clone()
+            if s.machine == "destroyed" { continue }
+            if s.vm_id is .Some(vm_id) {
+                let vm_res: Option<poseidon.types.RemoteVm> = try {
+                    Option<poseidon.types.RemoteVm>.Some(poseidon.services.ProviderService.get_vm(vm_id)?)
+                } catch {
+                    poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteVm>.None
+                }
+                if vm_res is .Some(vm) {
+                    let m = poseidon.metrics.collect_vm_metrics(vm, s.session_id, cfg.budget.thresholds)
+                    if is_vm_live(vm.state) {
+                        new_samples.push((vm.id.clone(), poseidon.metrics.to_metric_sample(m)))
+                    }
+                    alert_count += m.alerts.len()
+                    maybe_alert_metrics(home, cfg, m, s.name, no_notify)
+                    items.push(m)
+                }
+            }
+        }
+    }
+
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx_w = poseidon.store.load_index(home)?
+    for i in 0..new_samples.len() {
+        let (vid, smp) = new_samples[i].clone()
+        poseidon.store.record_metric_sample(mut idx_w, vid, smp)
+    }
+    if !new_samples.is_empty() {
+        poseidon.store.save_index(home, idx_w)?
+    }
+
+    let payload = MetricsPayload { items: items.clone(), alert_count }
+    let env = ok_envelope(
+        "metrics",
+        "sampled ${items.len()} VM(s) ($alert_count active alert(s))",
+        std.json.encode(payload),
+        .None,
+        .None,
+    )
+    let human = poseidon.theme.render_metrics_board(palette, items, idx_w.metrics_history)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+priv fn maybe_alert_metrics(
+    home: str,
+    cfg: poseidon.types.PoseidonConfig,
+    m: poseidon.types.VmMetrics,
+    label: str,
+    no_notify: bool,
+) needs { poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } {
+    if m.alerts.is_empty() { return }
+    let joined = std.text.join(m.alerts, ", ")
+    emit_event(
+        home,
+        cfg,
+        EventSpec {
+            event_type: "resource_alert",
+            severity: "warn",
+            title: "Poseidon · Resource Threshold ($label)",
+            body: "Alerts: $joined (CPU ${m.cpu_pct}%, RAM ${m.mem_pct}%, Disk ${m.disk_pct}%)",
+            session_id: m.session_id.clone(),
+            session_name: label.clone(),
+            vm_id: m.vm_id.clone(),
+        },
+        no_notify,
+    )
+}
+
+/// 17. `poseidon notify` — test, configure, inspect, or clear notifications (redacted in JSON!).
+pub fn cmd_notify(
+    home: str,
+    action: str,
+    title: str,
+    body: str,
+    webhook_url: str,
+    command_hook: str,
+    set_desktop: Option<bool>,
+    set_bell: Option<bool>,
+    set_enabled: Option<bool>,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.NotifyService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+
+    if action == "clear" {
+        poseidon.store.clear_notifications(home)?
+        let payload = NotifyPayload { config: redact_notify_config(cfg.notify), records: [] }
+        let env = ok_envelope("notify", "cleared notification history", std.json.encode(payload), .None, .None)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_notifications(palette, [], cfg.notify) }
+    }
+
+    if action == "config" {
+        if set_enabled is .Some(v) { cfg.notify.enabled = v }
+        if set_desktop is .Some(v) { cfg.notify.desktop_toast = v }
+        if set_bell is .Some(v) { cfg.notify.terminal_bell = v }
+        if !webhook_url.is_empty() {
+            if !webhook_url.starts_with("http://") && !webhook_url.starts_with("https://") {
+                fail poseidon.types.err_fail("invalid_webhook_url", "webhook URL must start with http:// or https://")
+            }
+            cfg.notify.webhook_url = webhook_url.clone()
+        }
+        if !command_hook.is_empty() { cfg.notify.command_hook = command_hook.clone() }
+        poseidon.store.save_config(home, cfg)?
+        let recs = poseidon.store.load_notifications(home)?
+        let payload = NotifyPayload { config: redact_notify_config(cfg.notify), records: recs.clone() }
+        let env = ok_envelope("notify", "updated notification settings", std.json.encode(payload), .None, .None)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_notifications(palette, recs, cfg.notify) }
+    }
+
+    if action == "test" {
+        let ev = poseidon.types.NotifyEvent {
+            event_type: "test",
+            severity: "info",
+            title: if title.is_empty() { "Ψ Poseidon · Herald Test" } else { title.clone() },
+            body: if body.is_empty() { "Olympian notification channels are online." } else { body.clone() },
+            timestamp: poseidon.util.now_rfc3339(),
+        }
+        let rec = poseidon.services.NotifyService.dispatch(cfg.notify, ev)
+        poseidon.store.append_notification(home, rec.clone())?
+        let recs = poseidon.store.load_notifications(home)?
+        let payload = NotifyPayload { config: redact_notify_config(cfg.notify), records: recs.clone(), latest: .Some(rec.clone()) }
+        let env = ok_envelope(
+            "notify",
+            "dispatched test notification (${rec.channels_delivered.len()} delivered, ${rec.channels_failed.len()} failed)",
+            std.json.encode(payload),
+            .None,
+            .None,
+        )
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_notifications(palette, recs, cfg.notify) }
+    }
+
+    let recs = poseidon.store.load_notifications(home)?
+    let payload = NotifyPayload { config: redact_notify_config(cfg.notify), records: recs.clone() }
+    let env = ok_envelope("notify", "${recs.len()} notification record(s)", std.json.encode(payload), .None, .None)
+    CommandOutcome { envelope: env, human_text: poseidon.theme.render_notifications(palette, recs, cfg.notify) }
+}
+
+/// 18. `poseidon profile` — list, show, save, or delete sanctuary environment profiles.
+pub fn cmd_profile(
+    home: str,
+    action: str,
+    name: str,
+    vm_size: str,
+    ttl_seconds: u64,
+    description: str,
+    auto_destroy: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+
+    if action == "save" {
+        let clean = poseidon.util.validate_name(name)?
+        let spec = poseidon.types.ProfileSpec {
+            name: clean.clone(),
+            title: clean.clone(),
+            description: if description.is_empty() { "Custom Poseidon profile" } else { description.clone() },
+            vm_size: if vm_size.is_empty() { "default" } else { vm_size.clone() },
+            ttl_seconds: if ttl_seconds == 0 { cfg.budget.default_ttl_seconds } else { ttl_seconds },
+            auto_destroy_on_merge: auto_destroy,
+            builtin: false,
+        }
+        poseidon.store.upsert_profile(mut cfg, spec.clone())
+        poseidon.store.save_config(home, cfg)?
+        let all = poseidon.store.all_profiles(cfg)
+        let payload = ProfilePayload { profiles: all.clone(), selected: .Some(spec) }
+        let env = ok_envelope("profile", "saved profile '$clean'", std.json.encode(payload), .None, .None)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_profiles(palette, all) }
+    }
+
+    if action == "delete" {
+        let removed = poseidon.store.delete_profile(mut cfg, name)
+        if !removed {
+            fail poseidon.types.err_fail("profile_not_found", "custom profile '$name' not found (built-ins cannot be deleted)")
+        }
+        poseidon.store.save_config(home, cfg)?
+        let all = poseidon.store.all_profiles(cfg)
+        let payload = ProfilePayload { profiles: all.clone() }
+        let env = ok_envelope("profile", "deleted custom profile '$name'", std.json.encode(payload), .None, .None)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_profiles(palette, all) }
+    }
+
+    if action == "show" && !name.is_empty() {
+        let found = match poseidon.store.find_profile(cfg, name) {
+            .Some(p) => p,
+            .None => fail poseidon.types.err_fail("profile_not_found", "profile '$name' not found"),
+        }
+        let one: Vec<poseidon.types.ProfileSpec> = [found.clone()]
+        let payload = ProfilePayload { profiles: one.clone(), selected: .Some(found) }
+        let env = ok_envelope("profile", "profile '$name'", std.json.encode(payload), .None, .None)
+        return CommandOutcome { envelope: env, human_text: poseidon.theme.render_profiles(palette, one) }
+    }
+
+    let all = poseidon.store.all_profiles(cfg)
+    let payload = ProfilePayload { profiles: all.clone() }
+    let env = ok_envelope("profile", "${all.len()} profile(s) available", std.json.encode(payload), .None, .None)
+    CommandOutcome { envelope: env, human_text: poseidon.theme.render_profiles(palette, all) }
+}
+
+/// 19. `poseidon preview` — private token-gated preview URL (public requires explicit `--public`).
+pub fn cmd_preview(
+    home: str,
+    key: str,
+    port: u64,
+    is_public: bool,
+    title: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    if port == 0 || port > 65535 {
+        fail poseidon.types.err_fail("invalid_port", "specify a valid --port between 1 and 65535")
+    }
+    let pre_idx = poseidon.store.load_index(home)?
+    let pre_session = require_session(pre_idx, key)?
+    let vm_id = require_vm_id(pre_session)?
+
+    let caps = poseidon.services.ProviderService.capabilities()
+    poseidon.services.enforce_capabilities(
+        poseidon.services.ProviderService.provider_name(),
+        caps,
+        poseidon.types.ProviderRequirements { need_preview_host: true, need_private_tunnel: false },
+    )?
+
+    let lk = poseidon.store.acquire_session_lock(home, pre_session.session_id)?
+    defer poseidon.store.release_session_lock(move lk)
+
+    let idx = poseidon.store.load_index(home)?
+    let session = require_session(idx, pre_session.session_id)?
+    let url = poseidon.services.ProviderService.host_port(vm_id, port, is_public, title)?
+    session.preview_urls.push(url.clone())
+    session.updated_at = poseidon.util.now_rfc3339()
+    persist_session_atomic(home, session)?
+
+    let ep = poseidon.types.PreviewEndpoint {
+        session_id: session.session_id.clone(),
+        vm_id: vm_id.clone(),
+        port,
+        url: url.clone(),
+        is_public,
+        title: title.clone(),
+    }
+    let env = ok_envelope("preview", "preview URL active on port $port", std.json.encode(ep), .Some(session.clone()), .None)
+    let vis = if is_public { palette.amber("PUBLIC") } else { palette.emerald("PRIVATE (token-gated)") }
+    let human: str = poseidon.theme.render_banner(palette, "Preview Gateway · ${session.name}")
+    human.push("  URL        : ${palette.cyan(url)}\n")
+    human.push("  Port       : $port · Visibility: $vis\n")
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// 20. `poseidon budget` — inspect or update concurrency, TTL, and spending guardrails.
+pub fn cmd_budget(
+    home: str,
+    set_max_vms: Option<u64>,
+    set_default_ttl: Option<u64>,
+    set_max_cents: Option<u64>,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx = poseidon.store.load_index(home)?
+    let changed: bool = false
+
+    if set_max_vms is .Some(v) {
+        if v == 0 { fail poseidon.types.err_fail("invalid_budget", "max VMs must be >= 1") }
+        cfg.budget.max_concurrent_vms = v
+        changed = true
+    }
+    if set_default_ttl is .Some(v) {
+        if v == 0 || v > cfg.budget.max_ttl_seconds {
+            fail poseidon.types.err_fail("invalid_budget", "default TTL must be between 1s and max TTL")
+        }
+        cfg.budget.default_ttl_seconds = v
+        changed = true
+    }
+    if set_max_cents is .Some(v) {
+        cfg.budget.max_session_spend_cents = v
+        changed = true
+    }
+    if changed {
+        poseidon.store.save_config(home, cfg)?
+    }
+
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+    let report = poseidon.budget.evaluate_budget(idx, cfg.budget, limits_opt)
+    let env = ok_envelope("budget", "${report.active_managed_vms}/${report.max_concurrent_vms} active VMs", std.json.encode(report), .None, .None)
+    let mg_s = palette.cyan("${report.active_managed_vms} / ${report.max_concurrent_vms}")
+    let warn_bang = palette.amber("!")
+    let human: str = poseidon.theme.render_banner(palette, "Olympian Treasury & Guardrails")
+    human.push("  Managed VMs: $mg_s (${report.slots_remaining} slot(s) free)\n")
+    human.push("  Account VMs: ${report.account_active_vms} / ${report.account_max_vms}\n")
+    human.push("  Default TTL: ${poseidon.util.format_duration(report.default_ttl_seconds)} (max ${poseidon.util.format_duration(report.max_ttl_seconds)})\n")
+    human.push("  Active Burn: ${palette.gold(poseidon.util.format_usd_cents(report.estimated_active_hourly_cents))}/hr · Balance: ${palette.emerald(poseidon.util.format_usd_cents(report.credit_balance_cents))}\n")
+    human.push("  Note       : ${palette.mist(report.cost_note)}\n")
+    for i in 0..report.warnings.len() {
+        human.push("  $warn_bang ${report.warnings[i]}\n")
+    }
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+/// Builds a live `DashboardSnapshot` combining local index, remote discovery, metrics, and notifications.
+pub fn build_dashboard_snapshot(
+    home: str,
+    probe_metrics: bool,
+) -> poseidon.dashboard.DashboardSnapshot needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let idx = poseidon.store.load_index(home)?
+    let notifs = poseidon.store.load_notifications(home)?
+
+    let remote_vms: Vec<poseidon.types.RemoteVm> = try {
+        poseidon.services.ProviderService.list_vms()?
+    } catch {
+        poseidon.types.PoseidonError { .. } => []
+    }
+    let discovered = poseidon.provider.boat.classify_remote_vms(remote_vms, idx.sessions)
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+
+    let metrics: Vec<poseidon.types.VmMetrics> = []
+    if probe_metrics {
+        let new_samples: Vec<(str, poseidon.types.MetricSample)> = []
+        for i in 0..remote_vms.len() {
+            let vm = remote_vms[i].clone()
+            let sid = match poseidon.store.find_session(idx, vm.id) {
+                .Some(s) => s.session_id,
+                .None => "",
+            }
+            let m = poseidon.metrics.collect_vm_metrics(vm, sid, cfg.budget.thresholds)
+            if is_vm_live(vm.state) {
+                new_samples.push((vm.id.clone(), poseidon.metrics.to_metric_sample(m)))
+            }
+            metrics.push(m)
+        }
+        if !new_samples.is_empty() {
+            let idx_lk = poseidon.store.acquire_index_lock(home)?
+            defer poseidon.store.release_session_lock(move idx_lk)
+            let idx_w = poseidon.store.load_index(home)?
+            for i in 0..new_samples.len() {
+                let (vid, smp) = new_samples[i].clone()
+                poseidon.store.record_metric_sample(mut idx_w, vid, smp)
+            }
+            poseidon.store.save_index(home, idx_w)?
+            idx = idx_w
+        }
+    } else {
+        // Hydrate latest recorded telemetry from metrics_history so gauges never zero out during HTTP polls!
+        for i in 0..remote_vms.len() {
+            let vm = remote_vms[i].clone()
+            let sid = match poseidon.store.find_session(idx, vm.id) {
+                .Some(s) => s.session_id,
+                .None => "",
+            }
+            let last_cpu: u64 = 0
+            let last_mem: u64 = 0
+            let last_disk: u64 = 0
+            let last_ts = poseidon.util.now_rfc3339()
+            if is_vm_live(vm.state) {
+                if idx.metrics_history.get_view(vm.id) is .Some(hist) {
+                    if !hist.is_empty() {
+                        let tail = hist[hist.len() - 1]
+                        last_cpu = tail.cpu_pct
+                        last_mem = tail.mem_pct
+                        last_disk = tail.disk_pct
+                        last_ts = tail.sampled_at.clone()
+                    }
+                }
+            }
+            let rate = if vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") {
+                0
+            } else {
+                poseidon.util.estimated_vm_hourly_cents(vm.vm_type, 4)
+            }
+            metrics.push(poseidon.types.VmMetrics {
+                session_id: sid,
+                vm_id: vm.id,
+                name: vm.name,
+                provider: vm.provider,
+                state: vm.state,
+                sampled_at: last_ts,
+                vcpu: vm.vcpu,
+                memory_gb: vm.memory_gb,
+                cpu_pct: last_cpu,
+                mem_pct: last_mem,
+                disk_pct: last_disk,
+                hourly_rate_cents: rate,
+            })
+        }
+    }
+
+    poseidon.dashboard.DashboardSnapshot {
+        generated_at: poseidon.util.now_rfc3339(),
+        sessions: idx.sessions,
+        discovered,
+        metrics,
+        metrics_history: idx.metrics_history,
+        notifications: notifs,
+        budget_policy: cfg.budget,
+        account_limits: limits_opt,
+    }
+}
+
+/// Options for `poseidon dashboard`.
+@derive(Eq, Show)
+pub struct DashboardOptions {
+    pub out_path: str = ""
+    pub serve: bool = false
+    pub port: u16 = 19090
+    pub probe_metrics: bool = false
+    pub open_browser: bool = false
+    pub json_mode: bool = false
+}
+
+priv fn launch_browser_target(target: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/d")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, target)
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let _out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => return false
+        }
+        return true
+    }
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, target)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let _out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+/// 21. `poseidon dashboard` — generates self-contained Aquatic-Olympian HTML console and optionally opens or serves it live.
+pub fn cmd_dashboard(
+    home: str,
+    opts: DashboardOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    if opts.serve && opts.json_mode {
+        fail poseidon.types.err_conflict(
+            "serve_incompatible_with_json",
+            "`poseidon dashboard --serve` runs a foreground HTTP server and cannot emit a single-shot `--json` response; omit `--serve` for JSON output",
+            "dashboard --out poseidon-olympus.html --json",
+        )
+    }
+
+    let snap = build_dashboard_snapshot(home, opts.probe_metrics)?
+    let target_path = if opts.out_path.is_empty() {
+        std.path.join(home, "poseidon-olympus.html")
+    } else {
+        opts.out_path.clone()
+    }
+    poseidon.dashboard.write_dashboard_file(target_path, snap)?
+
+    let ext_count: u64 = 0
+    for i in 0..snap.discovered.len() {
+        if snap.discovered[i].origin is .External {
+            ext_count += 1
+        }
+    }
+
+    let opened: bool = false
+    let served_url: str = ""
+    if opts.serve {
+        let p = if opts.port == 0 { 19090u16 } else { opts.port }
+        served_url = "http://127.0.0.1:$p"
+        if opts.open_browser && !opts.json_mode {
+            opened = launch_browser_target(served_url)
+        }
+        poseidon.dashboard_server.serve_loopback(p, 0, { =>
+            try {
+                Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Ok(
+                    build_dashboard_snapshot(home, opts.probe_metrics)?
+                )
+            } catch {
+                e => Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Err(e)
+            }
+        })?
+    } else if opts.open_browser && !opts.json_mode {
+        opened = launch_browser_target(target_path)
+    }
+
+    let payload = DashboardPayload {
+        output_path: target_path.clone(),
+        served_url: served_url.clone(),
+        opened,
+        sessions_count: snap.sessions.len(),
+        external_vms_count: ext_count,
+        metrics_count: snap.metrics.len(),
+    }
+    let env = ok_envelope(
+        "dashboard",
+        "rendered Aquatic-Olympian dashboard to $target_path",
+        std.json.encode(payload),
+        .None,
+        .None,
+    )
+    let human: str = poseidon.theme.render_banner(palette, "Olympus Control Sanctuary Generated")
+    human.push("  HTML File  : ${palette.cyan(target_path)}\n")
+    human.push("  Fleet      : ${snap.sessions.len()} managed · $ext_count external · ${snap.metrics.len()} metric snapshots\n")
+    if opened {
+        let opened_s = palette.emerald("opened")
+        human.push("  Browser    : $opened_s\n")
+    }
+    if !served_url.is_empty() {
+        human.push("  Live URL   : ${palette.gold(served_url)}\n")
+    }
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+priv fn require_session(idx: poseidon.types.IndexState, key: str) -> poseidon.types.SessionRecord fails { poseidon.types.PoseidonError } {
+    if key.trim().is_empty() {
+        fail poseidon.types.err_fail("missing_session", "provide a session name or id")
+    }
+    match poseidon.store.find_session(idx, key) {
+        .Some(s) => s,
+        .None => fail poseidon.types.err_fail("session_not_found", "session '$key' not found"),
+    }
+}
+
+priv fn require_vm_id(session: poseidon.types.SessionRecord) -> str fails { poseidon.types.PoseidonError } {
+    match session.vm_id {
+        .Some(id) => id.clone(),
+        .None => fail poseidon.types.err_conflict(
+            "vm_not_provisioned",
+            "session '${session.name}' does not have an assigned VM yet",
+            "start",
+        ),
+    }
+}

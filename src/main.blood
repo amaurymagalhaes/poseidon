@@ -1,0 +1,14 @@
+/// Poseidon native executable entry point.
+/// Zero `unsafe`, pure Blood v0.0.23, typed effect capabilities.
+namespace poseidon
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    poseidon.cli.run_live(std.os.args())
+}

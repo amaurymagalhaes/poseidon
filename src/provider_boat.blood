@@ -1,0 +1,1193 @@
+/// Boat sandbox provider adapter, pure Boat JSON wire parsers, and external VM
+/// discovery classifier for Poseidon.
+namespace poseidon.provider.boat
+
+/// Capability matrix declared by the Boat provider before resource allocation.
+pub fn boat_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: true,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: true,
+        supports_metrics_exec: true,
+        supports_preview_host: true,
+        supports_no_env: true,
+    }
+}
+
+/// Converts a non-negative decimal text into a fixed-point integer scaled by 10^decimals.
+/// Example: `parse_scaled_decimal("12.5", 2) == .Some(1250)`, `parse_scaled_decimal("0.04", 2) == .Some(4)`.
+priv fn parse_scaled_decimal(raw: str, decimals: u64) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.byte(0) == '-' { return .Some(0) }
+    if t.contains("e") || t.contains("E") {
+        let f = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+        if f <= 0.0 { return .Some(0) }
+        let mult: f64 = match decimals {
+            0 => 1.0,
+            1 => 10.0,
+            2 => 100.0,
+            _ => 100.0,
+        }
+        return .Some((f * mult + 0.5).to_u64())
+    }
+
+    let scale: u64 = match decimals {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        _ => 100,
+    }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let round_up: bool = false
+    let in_frac: bool = false
+    let saw_digit: bool = false
+
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '.' {
+            if in_frac { return .None }
+            in_frac = true
+        } else if b >= '0' && b <= '9' {
+            saw_digit = true
+            let d = (b - '0').to_u64()
+            if !in_frac {
+                whole = std.u64.checked_mul(whole, 10) catch { std.Overflow { .. } => return .None }
+                whole = std.u64.checked_add(whole, d) catch { std.Overflow { .. } => return .None }
+            } else if frac_digits < decimals {
+                frac = frac * 10 + d
+                frac_digits = frac_digits + 1
+            } else if frac_digits == decimals {
+                if d >= 5 { round_up = true }
+                frac_digits = frac_digits + 1
+            }
+        } else {
+            return .None
+        }
+    }
+
+    if !saw_digit { return .None }
+    let pad = if frac_digits < decimals { decimals - frac_digits } else { 0 }
+    loop (rem: u64 = pad, f: u64 = frac) {
+        if rem == 0 {
+            let scaled_whole = std.u64.checked_mul(whole, scale) catch { std.Overflow { .. } => return .None }
+            let base = std.u64.checked_add(scaled_whole, f) catch { std.Overflow { .. } => return .None }
+            let extra: u64 = if round_up { 1 } else { 0 }
+            let total = std.u64.checked_add(base, extra) catch { std.Overflow { .. } => return .None }
+            break .Some(total)
+        }
+        continue(rem - 1, f * 10)
+    }
+}
+
+priv fn value_to_scaled_u64(v: std.json.Value, decimals: u64) -> Option<u64> {
+    match v {
+        .Number { value } => parse_scaled_decimal(value.text, decimals),
+        .Str { value } => parse_scaled_decimal(value, decimals),
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn value_to_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_i64() is .Some(n) {
+        return .Some(if n < 0 { 0 } else { n.to_u64() })
+    }
+    if v.as_f64() is .Some(f) {
+        if f <= 0.0 { return .Some(0) }
+        return .Some((f + 0.5).to_u64())
+    }
+    if v.as_str() is .Some(s) {
+        let t = s.trim()
+        if t.is_empty() { return .None }
+        return try { .Some(std.num.parse_u64(t)?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(fv) = obj.get_view(key) else { return .None }
+    fv.as_str()
+}
+
+priv fn str_field(obj: std.json.Value, key: str, fallback: str) -> str {
+    opt_str_field(obj, key) ?? fallback.clone()
+}
+
+priv fn str_field_any(obj: std.json.Value, k1: str, k2: str, fallback: str) -> str {
+    if opt_str_field(obj, k1) is .Some(s) { return s }
+    if opt_str_field(obj, k2) is .Some(s) { return s }
+    fallback.clone()
+}
+
+priv fn opt_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = obj.get_view(key) else { return .None }
+    if fv.is_null() { return .None }
+    value_to_u64(fv)
+}
+
+priv fn u64_field(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    opt_u64_field(obj, key) ?? fallback
+}
+
+priv fn u64_field_any(obj: std.json.Value, k1: str, k2: str, fallback: u64) -> u64 {
+    if opt_u64_field(obj, k1) is .Some(n) { return n }
+    if opt_u64_field(obj, k2) is .Some(n) { return n }
+    fallback
+}
+
+priv fn bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(fv) = obj.get_view(key) else { return fallback }
+    fv.as_bool() ?? fallback
+}
+
+priv fn bool_field_any(obj: std.json.Value, k1: str, k2: str, fallback: bool) -> bool {
+    if obj.get_view(k1) is .Some(fv) {
+        if fv.as_bool() is .Some(b) { return b }
+    }
+    if obj.get_view(k2) is .Some(fv) {
+        if fv.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn opt_scaled_field(obj: std.json.Value, key: str, decimals: u64) -> Option<u64> {
+    let .Some(fv) = obj.get_view(key) else { return .None }
+    if fv.is_null() { return .None }
+    value_to_scaled_u64(fv, decimals)
+}
+
+priv fn parse_labels_object(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                let val = values.get(i)
+                match val {
+                    .Str { value } => out.insert(k.clone(), value.clone()),
+                    .Bool { value } => out.insert(k.clone(), if value { "true" } else { "false" }),
+                    .Number { value } => out.insert(k.clone(), value.text.clone()),
+                    .Null | .List { .. } | .Object { .. } => (),
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => (),
+    }
+    out
+}
+
+priv fn parse_vm_object(obj: std.json.Value) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    let id = str_field_any(obj, "id", "sandboxId", "")
+    if id.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "Boat VM JSON object missing required 'id' field")
+    }
+    let name = str_field(obj, "name", id)
+    let state = str_field_any(obj, "state", "status", "unknown")
+    let health = str_field(obj, "health", "ok")
+    let vm_type = str_field_any(obj, "type", "vmType", "default")
+    let vcpu = u64_field_any(obj, "vcpu", "vcpus", 4)
+    let memory_gb = if opt_u64_field(obj, "memoryGB") is .Some(m) {
+        m
+    } else if opt_u64_field(obj, "memoryGb") is .Some(m) {
+        m
+    } else {
+        u64_field(obj, "memory_gb", 8)
+    }
+    let billing_multiplier = u64_field_any(obj, "billingMultiplier", "billing_multiplier", 1)
+    let created_at = str_field_any(obj, "createdAt", "created_at", "")
+    let updated_at = str_field_any(obj, "updatedAt", "updated_at", "")
+    let stopped_at = str_field_any(obj, "stoppedAt", "stopped_at", "")
+    let ttl_seconds: Option<u64> = if opt_u64_field(obj, "ttlSeconds") is .Some(t) {
+        .Some(t)
+    } else {
+        opt_u64_field(obj, "ttl_seconds")
+    }
+    let ssh_endpoint = str_field_any(obj, "sshEndpoint", "ssh_endpoint", "")
+    let url = str_field(obj, "url", "")
+    let environment = str_field(obj, "environment", "")
+
+    let team_id: str = ""
+    let team_name: str = ""
+    if obj.get_view("team") is .Some(team_val) {
+        team_id = str_field(team_val, "id", "")
+        team_name = str_field(team_val, "name", "")
+    }
+    if team_id.is_empty() {
+        team_id = str_field_any(obj, "teamId", "team_id", "")
+    }
+    if team_name.is_empty() {
+        team_name = str_field_any(obj, "teamName", "team_name", "")
+    }
+
+    let snapshot_available = bool_field_any(obj, "snapshotAvailable", "snapshot_available", false)
+    let labels = if obj.get_view("labels") is .Some(lv) {
+        parse_labels_object(lv)
+    } else {
+        Map.new()
+    }
+
+    poseidon.types.RemoteVm {
+        id,
+        provider: "boat",
+        name,
+        state,
+        health,
+        vm_type,
+        vcpu,
+        memory_gb,
+        billing_multiplier,
+        created_at,
+        updated_at,
+        stopped_at,
+        ttl_seconds,
+        ssh_endpoint,
+        url,
+        environment,
+        team_id,
+        team_name,
+        snapshot_available,
+        labels,
+    }
+}
+
+/// Parses a single Boat sandbox `std.json.Value` (bare object or wrapped under `sandbox`/`data`).
+pub fn parse_boat_vm_value(v: std.json.Value) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    if !v.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object for Boat VM")
+    }
+    if v.get_view("id") is .Some(idv) {
+        if idv.as_str() is .Some(s) {
+            if !s.is_empty() {
+                return parse_vm_object(v)?
+            }
+        }
+    }
+    if v.get_view("sandbox") is .Some(sv) {
+        if sv.is_object() {
+            return parse_vm_object(sv)?
+        }
+    }
+    if v.get_view("data") is .Some(dv) {
+        if dv.is_object() {
+            return parse_vm_object(dv)?
+        }
+    }
+    parse_vm_object(v)?
+}
+
+/// Parses JSON or newline-delimited JSONL text representing a single Boat sandbox
+/// (`boat info`, `boat new`, `boat stop`, `boat resume`, `boat extend`).
+pub fn parse_boat_vm_json(json_text: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "empty response from Boat VM command")
+    }
+    // Fast path: single JSON object
+    let single_res: Option<poseidon.types.RemoteVm> = try {
+        let val = std.json.Value.parse(trimmed)?
+        Option<poseidon.types.RemoteVm>.Some(parse_boat_vm_value(val)?)
+    } catch {
+        std.json.Bad { .. } | poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteVm>.None
+    }
+    if single_res is .Some(vm) {
+        return vm
+    }
+    // JSONL path: `boat new --json` / `boat stop --json` may emit progress frames followed by the final sandbox object
+    let lines = trimmed.lines()
+    loop (idx: u64 = lines.len()) {
+        if idx == 0 {
+            fail poseidon.types.err_fail("boat_parse_error", "invalid JSON/JSONL from Boat VM response")
+        }
+        let line = lines[idx - 1].trim()
+        if !line.is_empty() && line.starts_with("{") {
+            let line_res: Option<poseidon.types.RemoteVm> = try {
+                let val = std.json.Value.parse(line)?
+                Option<poseidon.types.RemoteVm>.Some(parse_boat_vm_value(val)?)
+            } catch {
+                std.json.Bad { .. } | poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteVm>.None
+            }
+            if line_res is .Some(vm) {
+                break vm
+            }
+        }
+        continue(idx - 1)
+    }
+}
+
+/// Parses JSON output from `boat --no-update list --all --json`.
+pub fn parse_boat_list_json(json_text: str) -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+    let val = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail poseidon.types.err_fail("boat_parse_error", "invalid JSON from Boat list response")
+    }
+    let out: Vec<poseidon.types.RemoteVm> = []
+    if val.is_array() {
+        let n = val.len()
+        for i in 0..n {
+            if val.at_view(i) is .Some(item) {
+                out.push(parse_boat_vm_value(item)?)
+            }
+        }
+        return out
+    }
+    if !val.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object or array from Boat list response")
+    }
+
+    let arr_opt: Option<view std.json.Value> = if val.get_view("sandboxes") is .Some(sv) {
+        .Some(sv)
+    } else if val.get_view("vms") is .Some(vv) {
+        .Some(vv)
+    } else if val.get_view("items") is .Some(iv) {
+        .Some(iv)
+    } else if val.get_view("data") is .Some(dv) {
+        .Some(dv)
+    } else {
+        .None
+    }
+
+    let .Some(arr) = arr_opt else { return out }
+    if arr.is_null() { return out }
+    if !arr.is_array() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected 'sandboxes' field to be a JSON array")
+    }
+    let n = arr.len()
+    for i in 0..n {
+        if arr.at_view(i) is .Some(item) {
+            out.push(parse_boat_vm_value(item)?)
+        }
+    }
+    out
+}
+
+/// Parses JSON output from `boat --no-update limits --all --json`.
+pub fn parse_boat_limits_json(json_text: str) -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail poseidon.types.err_fail("boat_parse_error", "invalid JSON from Boat limits response")
+    }
+    if !root.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object from Boat limits response")
+    }
+
+    let active_sandboxes = u64_field(root, "activeSandboxes", 0)
+    let max_active_sandboxes = u64_field(root, "maxActiveSandboxes", 0)
+    let can_start = bool_field(root, "canStart", true)
+    let blocked_reason = str_field(root, "blockedReason", "")
+    let account_plan = str_field_any(root, "accountPlan", "plan", "")
+
+    let pack_cents = opt_scaled_field(root, "packBalanceDollars", 2)
+    let wallet_cents: Option<u64> = if root.get_view("wallet") is .Some(wv) {
+        opt_scaled_field(wv, "balanceDollars", 2)
+    } else {
+        .None
+    }
+    let credit_balance_cents: u64 = if pack_cents is .Some(pc) {
+        if pc > 0 {
+            pc
+        } else {
+            wallet_cents ?? pc
+        }
+    } else {
+        wallet_cents ?? 0
+    }
+
+    let credit_balance_hours_tenths = opt_scaled_field(root, "packBalanceHours", 1) ?? 0
+
+    let vm_hour_cents: u64 = if root.get_view("overagePrices") is .Some(ov) {
+        opt_scaled_field(ov, "vmHourDollars", 2) ?? 4
+    } else {
+        opt_scaled_field(root, "vmHourDollars", 2) ?? 4
+    }
+
+    let starts_today_used: u64 = 0
+    let starts_today_limit: u64 = 0
+    if root.get_view("starts") is .Some(sv) {
+        if sv.get_view("day") is .Some(dv) {
+            starts_today_used = u64_field(dv, "used", 0)
+            starts_today_limit = u64_field(dv, "limit", 0)
+        }
+    }
+
+    poseidon.types.AccountLimits {
+        provider: "boat",
+        active_sandboxes,
+        max_active_sandboxes,
+        can_start,
+        blocked_reason,
+        credit_balance_cents,
+        credit_balance_hours_tenths,
+        vm_hour_cents,
+        starts_today_used,
+        starts_today_limit,
+        account_plan,
+    }
+}
+
+/// Parses `boat exec --json` output, falling back cleanly to raw stdout/stderr if non-JSON.
+pub fn parse_boat_exec_json(
+    stdout: str,
+    stderr: str,
+    proc_exit_code: u8,
+    timed_out: bool,
+) -> poseidon.types.ExecResult {
+    let trimmed = stdout.trim()
+    if !trimmed.is_empty() && trimmed.starts_with("{") {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(obj) {
+            if obj.is_object() {
+                let has_exec_fields = obj.get_view("exitCode").is_some()
+                    || obj.get_view("exit_code").is_some()
+                    || obj.get_view("stdout").is_some()
+                    || obj.get_view("output").is_some()
+                if has_exec_fields {
+                    let code_u64 = u64_field_any(obj, "exitCode", "exit_code", proc_exit_code.to_u64())
+                    let code_u8 = std.num.clamp<u64>(code_u64, 0, 255).to_u8()
+                    let out_str = str_field_any(obj, "stdout", "output", "")
+                    let err_str = str_field(obj, "stderr", stderr)
+                    let to_flag = bool_field_any(obj, "timedOut", "timed_out", timed_out)
+                    return poseidon.types.ExecResult {
+                        exit_code: code_u8,
+                        stdout: out_str,
+                        stderr: err_str,
+                        timed_out: to_flag,
+                    }
+                }
+            }
+        }
+    }
+    poseidon.types.ExecResult {
+        exit_code: proc_exit_code,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        timed_out,
+    }
+}
+
+priv fn parse_usage_fields(target: std.json.Value) -> (u64, u64) {
+    let secs: u64 = if opt_u64_field(target, "usageSeconds") is .Some(s) {
+        s
+    } else if opt_u64_field(target, "totalSeconds") is .Some(s) {
+        s
+    } else if opt_u64_field(target, "runtimeSeconds") is .Some(s) {
+        s
+    } else if opt_u64_field(target, "durationSeconds") is .Some(s) {
+        s
+    } else if opt_u64_field(target, "seconds") is .Some(s) {
+        s
+    } else if opt_scaled_field(target, "hours", 2) is .Some(hundredths) {
+        hundredths * 36
+    } else {
+        0
+    }
+
+    let cents: u64 = if opt_u64_field(target, "costCents") is .Some(c) {
+        c
+    } else if opt_u64_field(target, "estimatedCostCents") is .Some(c) {
+        c
+    } else if opt_scaled_field(target, "dollars", 2) is .Some(c) {
+        c
+    } else if opt_scaled_field(target, "costDollars", 2) is .Some(c) {
+        c
+    } else if opt_scaled_field(target, "totalCostDollars", 2) is .Some(c) {
+        c
+    } else if opt_scaled_field(target, "estimatedCostDollars", 2) is .Some(c) {
+        c
+    } else if opt_scaled_field(target, "cost", 2) is .Some(c) {
+        c
+    } else {
+        0
+    }
+
+    (secs, cents)
+}
+
+/// Parses `boat usage <vm_id> --json` into `(usage_seconds, cost_cents)`.
+pub fn parse_boat_usage_json(json_text: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail poseidon.types.err_fail("boat_parse_error", "invalid JSON from Boat usage response")
+    }
+    if !root.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object from Boat usage response")
+    }
+    if root.get_view("usage") is .Some(uv) {
+        if uv.is_object() {
+            return parse_usage_fields(uv)
+        }
+    }
+    parse_usage_fields(root)
+}
+
+/// Parses `boat host <vm_id> <port> ... --json` to extract the hosted preview URL.
+pub fn parse_boat_host_json(json_text: str) -> str fails { poseidon.types.PoseidonError } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "empty response from Boat host command")
+    }
+    if trimmed.starts_with("{") {
+        let root = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail poseidon.types.err_fail("boat_parse_error", "invalid JSON from Boat host response")
+        }
+        if root.is_object() {
+            let direct = str_field_any(root, "url", "hostUrl", "")
+            if !direct.is_empty() { return direct }
+            let alt = str_field_any(root, "previewUrl", "endpoint", "")
+            if !alt.is_empty() { return alt }
+            if root.get_view("host") is .Some(hv) {
+                let nested = str_field(hv, "url", "")
+                if !nested.is_empty() { return nested }
+            }
+            if root.get_view("data") is .Some(dv) {
+                let nested = str_field(dv, "url", "")
+                if !nested.is_empty() { return nested }
+            }
+        }
+        fail poseidon.types.err_fail("boat_parse_error", "Boat host JSON response missing URL field")
+    }
+
+    let lines = trimmed.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("https://") || t.starts_with("http://") {
+            return t
+        }
+    }
+    fail poseidon.types.err_fail("boat_parse_error", "unable to extract preview URL from Boat host output")
+}
+
+/// Builds the exact Boat CLI argument list (after `--no-update`) for `create_vm`.
+/// Always stamps `poseidon.managed=true` and `poseidon.session_id=<req.session_id>`.
+pub fn build_boat_create_args(req: poseidon.types.CreateVmRequest) -> Vec<str> {
+    let vm_type = if req.vm_type.is_empty() { "default" } else { req.vm_type.clone() }
+    let ttl = if req.ttl_seconds == 0 { poseidon.types.DEFAULT_TTL_SECONDS } else { req.ttl_seconds }
+    let args: Vec<str> = [
+        "new",
+        "--json",
+        "--type",
+        vm_type,
+        "--ttl",
+        "$ttl",
+        "--name",
+        req.name.clone(),
+    ]
+    if req.no_env {
+        args.push("--no-env")
+    }
+    if req.no_auto_stop {
+        args.push("--no-auto-stop")
+    }
+    if !req.environment.is_empty() {
+        args.push("--environment")
+        args.push(req.environment.clone())
+    }
+    if !req.from_snapshot.is_empty() {
+        args.push("--from")
+        args.push(req.from_snapshot.clone())
+    }
+
+    let effective_labels: Map<str, str> = Map.new()
+    req.labels.for_each({ k, v =>
+        effective_labels.insert(k.clone(), v.clone())
+    })
+    effective_labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    if !req.session_id.is_empty() {
+        effective_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+    }
+    effective_labels.for_each({ k, v =>
+        args.push("--label")
+        args.push("${k}=${v}")
+    })
+    args
+}
+
+/// Selects a VM matching `key=val` from a filtered Boat list response.
+/// Never returns a VM whose `labels` map is non-empty without an exact
+/// `key == val` match; falls back to `vms[0]` only when `vms.len() == 1`
+/// and `vms[0].labels.is_empty()`.
+pub fn select_vm_by_label(
+    vms: Vec<poseidon.types.RemoteVm>,
+    key: str,
+    val: str,
+) -> Option<poseidon.types.RemoteVm> {
+    for vm in vms {
+        if vm.labels.get_view(key) is .Some(v) {
+            if v == val {
+                return .Some(vm.clone())
+            }
+        }
+    }
+    if vms.len() == 1 && vms[0].labels.is_empty() {
+        return .Some(vms[0].clone())
+    }
+    .None
+}
+
+/// Classifies every remote VM against Poseidon's local session index so users and agents
+/// clearly distinguish managed VMs, orphaned Poseidon VMs, and external dashboard VMs.
+pub fn classify_remote_vms(
+    vms: Vec<poseidon.types.RemoteVm>,
+    sessions: Vec<poseidon.types.SessionRecord>,
+) -> Vec<poseidon.types.DiscoveredVm> {
+    let out: Vec<poseidon.types.DiscoveredVm> = []
+    for vm in vms {
+        let label_sid: Option<str> = if vm.labels.get_view(poseidon.types.LABEL_SESSION_ID) is .Some(s) {
+            if s.is_empty() { .None } else { .Some(s.to_owned()) }
+        } else {
+            .None
+        }
+        let label_name: Option<str> = if vm.labels.get_view(poseidon.types.LABEL_NAME) is .Some(n) {
+            if n.is_empty() { .None } else { .Some(n.to_owned()) }
+        } else {
+            .None
+        }
+        let is_managed_label = if vm.labels.get_view(poseidon.types.LABEL_MANAGED) is .Some(m) {
+            m == "true"
+        } else {
+            false
+        }
+
+        let matched_session_id: Option<str> = .None
+        let matched_session_name: Option<str> = .None
+        for sess in sessions {
+            if to_ascii_lower(sess.machine.trim()) == "destroyed" {
+                continue
+            }
+            let by_vm_id = if sess.vm_id is .Some(svid) { svid == vm.id } else { false }
+            let by_label = if label_sid is .Some(lsid) { lsid == sess.session_id } else { false }
+            if by_vm_id || by_label {
+                matched_session_id = .Some(sess.session_id.clone())
+                matched_session_name = .Some(sess.name.clone())
+                break
+            }
+        }
+
+        if matched_session_id is .Some(sid) {
+            let sname = matched_session_name ?? vm.name.clone()
+            out.push(poseidon.types.DiscoveredVm {
+                vm: vm.clone(),
+                origin: .Managed,
+                session_id: .Some(sid.clone()),
+                session_name: .Some(sname.clone()),
+                note: "tracked by Poseidon session '$sname' ($sid)",
+            })
+        } else if is_managed_label || label_sid.is_some() {
+            out.push(poseidon.types.DiscoveredVm {
+                vm: vm.clone(),
+                origin: .OrphanManaged,
+                session_id: label_sid,
+                session_name: label_name,
+                note: "created by Poseidon elsewhere or after a lost create response; adopt with `poseidon discover --adopt ${vm.id} --as <name>`",
+            })
+        } else {
+            out.push(poseidon.types.DiscoveredVm {
+                vm: vm.clone(),
+                origin: .External,
+                session_id: .None,
+                session_name: .None,
+                note: "created outside Poseidon (e.g. Boat dashboard or another tool); monitor or adopt via `poseidon discover --adopt ${vm.id} --as <name>`",
+            })
+        }
+    }
+    out
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn extract_error_detail(out: std.sys.Output) -> str {
+    let err_t = out.stderr.trim()
+    let out_t = out.stdout.trim()
+    let candidate = if !err_t.is_empty() { err_t } else { out_t }
+    if candidate.starts_with("{") {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(candidate)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(obj) {
+            if obj.is_object() {
+                let m = str_field_any(obj, "error", "message", "")
+                if !m.is_empty() { return m }
+            }
+        }
+    }
+    poseidon.util.truncate_utf8(candidate, 400)
+}
+
+priv fn boat_error_from_output(op: str, out: std.sys.Output) -> poseidon.types.PoseidonError {
+    let code = exit_code_of(out.status)
+    let detail = extract_error_detail(out)
+    let lower = to_ascii_lower(detail)
+    if lower.contains("not logged in")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication")
+        || lower.contains("boat login")
+        || lower.contains("401")
+    {
+        return poseidon.types.err_intervention(
+            "boat_auth_required",
+            "boat $op failed: $detail",
+            "run `boat login` to authenticate with Boat",
+        )
+    }
+    if lower.contains("not found") || lower.contains("404") || lower.contains("no such sandbox") {
+        return poseidon.types.err_fail("vm_not_found", "boat $op: $detail")
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("429")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("connection")
+    {
+        return poseidon.types.err_retryable(
+            "boat_transient",
+            "boat $op encountered a transient error (exit $code): $detail",
+            "retry the operation or inspect remote VMs with `poseidon discover`",
+        )
+    }
+    poseidon.types.err_fail("boat_command_failed", "boat $op failed (exit $code): $detail")
+}
+
+priv fn run_boat_raw(args: Vec<str>, timeout_secs: u64) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let cmd = std.sys.command("boat")
+    std.sys.arg(mut cmd, "--no-update")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_secs > 0 {
+        std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail poseidon.types.err_intervention(
+                "boat_not_found",
+                "boat CLI executable not found on PATH",
+                "install Boat CLI and ensure `boat` is on PATH",
+            ),
+            .TimedOut => fail poseidon.types.err_timeout(
+                "boat_timeout",
+                "boat command timed out after ${timeout_secs}s",
+                "retry or reconcile remote state with `poseidon discover`",
+            ),
+            _ => fail poseidon.types.err_retryable(
+                "boat_io_error",
+                "failed to execute boat CLI ($path)",
+                "verify Boat CLI installation and retry",
+            ),
+        }
+    }
+    if out.timed_out {
+        fail poseidon.types.err_timeout(
+            "boat_timeout",
+            "boat command timed out after ${timeout_secs}s",
+            "retry or reconcile remote state with `poseidon discover`",
+        )
+    }
+    out
+}
+
+priv fn fetch_boat_vm(vm_id: str) -> poseidon.types.RemoteVm needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let out = run_boat_raw(["info", vm_id.clone(), "--json"], 20)?
+    let code = exit_code_of(out.status)
+    if code != 0 {
+        fail boat_error_from_output("info", out)
+    }
+    parse_boat_vm_json(out.stdout)?
+}
+
+/// Live Boat CLI provider implementing `poseidon.services.ProviderService`.
+pub layer BoatProvider: poseidon.services.ProviderService needs { std.sys.Process, std.sys.Clock } {
+    fn provider_name() -> str {
+        "boat"
+    }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        boat_capabilities()
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        let ver_res = try { run_boat_raw(["--version"], 15)? } catch {
+            poseidon.types.PoseidonError { code, message, .. } => {
+                if code == "boat_not_found" {
+                    return poseidon.types.DoctorCheck {
+                        name: "provider:boat",
+                        status: "error",
+                        detail: "boat CLI not found on PATH",
+                        version: "",
+                        hint: "install Boat CLI and run `boat login`",
+                    }
+                }
+                return poseidon.types.DoctorCheck {
+                    name: "provider:boat",
+                    status: "error",
+                    detail: message,
+                    version: "",
+                    hint: "verify Boat CLI installation",
+                }
+            }
+        }
+        let ver_code = exit_code_of(ver_res.status)
+        if ver_code != 0 {
+            return poseidon.types.DoctorCheck {
+                name: "provider:boat",
+                status: "error",
+                detail: "boat --version exited with code $ver_code: ${extract_error_detail(ver_res)}",
+                version: "",
+                hint: "reinstall or update Boat CLI",
+            }
+        }
+        let ver_lines = ver_res.stdout.trim().lines()
+        let version = if ver_lines.is_empty() { "unknown" } else { ver_lines[0].trim() }
+
+        let lim_res = try { run_boat_raw(["limits", "--json"], 20)? } catch {
+            poseidon.types.PoseidonError { message, .. } => {
+                return poseidon.types.DoctorCheck {
+                    name: "provider:boat",
+                    status: "warn",
+                    detail: "boat CLI found, but limits probe failed: $message",
+                    version,
+                    hint: "run `boat login` and check network connectivity",
+                }
+            }
+        }
+        let lim_code = exit_code_of(lim_res.status)
+        if lim_code != 0 {
+            let detail = extract_error_detail(lim_res)
+            let lower = to_ascii_lower(detail)
+            let is_auth = lower.contains("not logged in")
+                || lower.contains("unauthorized")
+                || lower.contains("unauthenticated")
+                || lower.contains("login")
+                || lower.contains("401")
+            return poseidon.types.DoctorCheck {
+                name: "provider:boat",
+                status: if is_auth { "error" } else { "warn" },
+                detail: "boat account check failed: $detail",
+                version,
+                hint: "run `boat login` to authenticate with Boat",
+            }
+        }
+
+        let parsed: Option<poseidon.types.AccountLimits> = try { .Some(parse_boat_limits_json(lim_res.stdout)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if parsed is .Some(limits) {
+            if !limits.can_start {
+                let reason = if limits.blocked_reason.is_empty() { "account start limit reached" } else { limits.blocked_reason }
+                return poseidon.types.DoctorCheck {
+                    name: "provider:boat",
+                    status: "warn",
+                    detail: "authenticated, but cannot start VMs: $reason",
+                    version,
+                    hint: "stop unused VMs or add Boat credits",
+                }
+            }
+            return poseidon.types.DoctorCheck {
+                name: "provider:boat",
+                status: "ok",
+                detail: "boat ready (${limits.active_sandboxes}/${limits.max_active_sandboxes} active sandboxes)",
+                version,
+                hint: "",
+            }
+        }
+        poseidon.types.DoctorCheck {
+            name: "provider:boat",
+            status: "ok",
+            detail: "boat CLI installed and authenticated",
+            version,
+            hint: "",
+        }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["limits", "--all", "--json"], 20)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("limits", out)
+        }
+        parse_boat_limits_json(out.stdout)?
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["list", "--all", "--json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("list", out)
+        }
+        parse_boat_list_json(out.stdout)?
+    }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["list", "--all", "--label", "${key}=${val}", "--json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("list --label", out)
+        }
+        let vms = parse_boat_list_json(out.stdout)?
+        select_vm_by_label(vms, key, val)
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        fetch_boat_vm(vm_id)?
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let args = build_boat_create_args(req)
+        let out = run_boat_raw(args, 180)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("new", out)
+        }
+        let vm = parse_boat_vm_json(out.stdout)?
+        // Ensure managed labels are reflected on the returned descriptor even if `boat new` omits them.
+        if !vm.labels.contains(poseidon.types.LABEL_MANAGED) {
+            vm.labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+        }
+        if !req.session_id.is_empty() && !vm.labels.contains(poseidon.types.LABEL_SESSION_ID) {
+            vm.labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+        }
+        vm
+    }
+
+    fn exec_vm(
+        vm_id: str,
+        command: str,
+        cwd: str,
+        timeout_secs: u64,
+    ) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        let cmd = std.sys.command("boat")
+        std.sys.arg(mut cmd, "--no-update")
+        std.sys.arg(mut cmd, "exec")
+        std.sys.arg(mut cmd, "--json")
+        let effective_cmd = command.clone()
+        if !cwd.is_empty() {
+            let safe_boat_cwd = cwd.starts_with("/home/user")
+                || cwd.starts_with("/tmp")
+                || !cwd.starts_with("/")
+            if safe_boat_cwd {
+                std.sys.arg(mut cmd, "--cwd")
+                std.sys.arg(mut cmd, cwd)
+            } else {
+                effective_cmd = "cd ${poseidon.util.sh_quote(cwd)} && $command"
+            }
+        }
+        if timeout_secs > 0 {
+            std.sys.arg(mut cmd, "--timeout")
+            std.sys.arg(mut cmd, "$timeout_secs")
+            // Allow Boat's remote timeout to trigger cleanly before host-side SIGKILL.
+            std.sys.timeout(mut cmd, (timeout_secs + 15) * 1_000_000_000)
+        }
+        std.sys.arg(mut cmd, vm_id)
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, effective_cmd)
+
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, path } => match kind {
+                .TimedOut => return poseidon.types.ExecResult {
+                    exit_code: 124,
+                    stdout: "",
+                    stderr: "boat exec timed out after ${timeout_secs}s",
+                    timed_out: true,
+                },
+                .NotFound => fail poseidon.types.err_intervention(
+                    "boat_not_found",
+                    "boat CLI executable not found on PATH",
+                    "install Boat CLI and ensure `boat` is on PATH",
+                ),
+                _ => fail poseidon.types.err_retryable(
+                    "boat_io_error",
+                    "failed to invoke boat exec ($path)",
+                    "retry the remote command",
+                ),
+            }
+        }
+        if out.timed_out {
+            return poseidon.types.ExecResult {
+                exit_code: 124,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                timed_out: true,
+            }
+        }
+        let code = exit_code_of(out.status)
+        parse_boat_exec_json(out.stdout, out.stderr, code, false)
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["files", "put", vm_id.clone(), local_path.clone(), remote_path.clone()], 120)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("files put", out)
+        }
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["files", "get", vm_id.clone(), remote_path.clone(), local_path.clone()], 120)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("files get", out)
+        }
+    }
+
+    fn stop_vm(vm_id: str, exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let args: Vec<str> = ["stop", "--yes"]
+        if exact {
+            args.push("--exact")
+        }
+        args.push(vm_id.clone())
+        args.push("--json")
+        let out = run_boat_raw(args, 60)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("stop", out)
+        }
+        let parsed: Option<poseidon.types.RemoteVm> = try { .Some(parse_boat_vm_json(out.stdout)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if parsed is .Some(vm) {
+            return vm
+        }
+        let refreshed: Option<poseidon.types.RemoteVm> = try { .Some(fetch_boat_vm(vm_id)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if refreshed is .Some(vm) {
+            return vm
+        }
+        let now = poseidon.util.now_rfc3339()
+        poseidon.types.RemoteVm {
+            id: vm_id.clone(),
+            provider: "boat",
+            name: vm_id.clone(),
+            state: "stopped",
+            stopped_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn resume_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["resume", vm_id.clone(), "--json"], 120)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("resume", out)
+        }
+        let vm = try { parse_boat_vm_json(out.stdout)? } catch {
+            poseidon.types.PoseidonError { .. } => {
+                let refreshed: Option<poseidon.types.RemoteVm> = try { .Some(fetch_boat_vm(vm_id)?) } catch {
+                    poseidon.types.PoseidonError { .. } => .None
+                }
+                refreshed ?? poseidon.types.RemoteVm {
+                    id: vm_id.clone(),
+                    provider: "boat",
+                    name: vm_id.clone(),
+                    state: "running",
+                    updated_at: poseidon.util.now_rfc3339(),
+                }
+            }
+        }
+        if ttl_seconds > 0 {
+            let ext = run_boat_raw(["extend", vm_id.clone(), "--ttl", "$ttl_seconds", "--json"], 30)?
+            if exit_code_of(ext.status) != 0 {
+                fail boat_error_from_output("extend", ext)
+            }
+            let extended: Option<poseidon.types.RemoteVm> = try { .Some(parse_boat_vm_json(ext.stdout)?) } catch {
+                poseidon.types.PoseidonError { .. } => .None
+            }
+            if extended is .Some(evm) {
+                return evm
+            }
+            vm.ttl_seconds = .Some(ttl_seconds)
+        }
+        vm
+    }
+
+    fn extend_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["extend", vm_id.clone(), "--ttl", "$ttl_seconds", "--json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("extend", out)
+        }
+        let parsed: Option<poseidon.types.RemoteVm> = try { .Some(parse_boat_vm_json(out.stdout)?) } catch {
+            poseidon.types.PoseidonError { .. } => .None
+        }
+        if parsed is .Some(vm) {
+            return vm
+        }
+        let vm = fetch_boat_vm(vm_id)?
+        if vm.ttl_seconds.is_none() {
+            vm.ttl_seconds = .Some(ttl_seconds)
+        }
+        vm
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["delete", "--yes", vm_id.clone(), "--json"], 60)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("delete", out)
+        }
+    }
+
+    fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["usage", vm_id.clone(), "--json"], 20)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("usage", out)
+        }
+        parse_boat_usage_json(out.stdout)?
+    }
+
+    fn host_port(
+        vm_id: str,
+        port: u64,
+        is_public: bool,
+        title: str,
+    ) -> str fails { poseidon.types.PoseidonError } {
+        let args: Vec<str> = [
+            "host",
+            vm_id.clone(),
+            "$port",
+            if is_public { "--public" } else { "--private" },
+        ]
+        if !title.is_empty() {
+            args.push("--title")
+            args.push(title.clone())
+        }
+        args.push("--json")
+        let out = run_boat_raw(args, 30)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("host", out)
+        }
+        parse_boat_host_json(out.stdout)?
+    }
+
+    fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str> {
+        [
+            "boat",
+            "--no-update",
+            "forward",
+            vm_id.clone(),
+            "--local",
+            "$local_port",
+            "--remote",
+            "$remote_port",
+        ]
+    }
+}

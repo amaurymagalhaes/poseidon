@@ -1,0 +1,551 @@
+/// Comprehensive unit tests for `poseidon.store` and `poseidon.budget`.
+namespace poseidon.store_budget_tests
+
+priv fn make_session(
+    id: str,
+    name: str,
+    vm_id: Option<str>,
+    machine: str,
+    vm_size: str,
+    port: u64,
+    expires_at: str,
+) -> poseidon.types.SessionRecord {
+    poseidon.types.SessionRecord {
+        session_id: id.clone(),
+        name: name.clone(),
+        provider: "boat",
+        vm_id: vm_id.clone(),
+        vm_size: vm_size.clone(),
+        machine: machine.clone(),
+        repo_root: "/tmp/repo",
+        repo_name: "repo",
+        base_ref: "main",
+        base_commit: "deadbeef",
+        branch: "poseidon/$name",
+        local_port: port,
+        expires_at: expires_at.clone(),
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+priv fn make_plan(plan_id: str, name: str) -> poseidon.types.PlanRecord {
+    poseidon.types.PlanRecord {
+        plan_id: plan_id.clone(),
+        name: name.clone(),
+        provider: "boat",
+        source_mode: "bundle",
+        repo_root: "/tmp/repo",
+        repo_name: "repo",
+        base_ref: "HEAD",
+        base_commit: "abc1234",
+        target_branch: "poseidon/$name",
+        created_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+priv fn make_notify(id: str, title: str) -> poseidon.types.NotifyRecord {
+    poseidon.types.NotifyRecord {
+        id: id.clone(),
+        event: poseidon.types.NotifyEvent {
+            event_type: "turn_done",
+            severity: "info",
+            title: title.clone(),
+            body: "body-$id",
+            session_id: "ps_1",
+            session_name: "login",
+            vm_id: "vm_1",
+            timestamp: "2026-01-01T00:00:00Z",
+        },
+        channels_delivered: ["bell"],
+        channels_failed: [],
+    }
+}
+
+test "poseidon_home honors POSEIDON_HOME, USERPROFILE, HOME, and fallback" {
+    provide { std.sys.Env.Test } {
+        assert poseidon.store.poseidon_home() == ".poseidon"
+
+        std.sys.Env.TestControl.set("HOME", "/home/odysseus")
+        assert poseidon.store.poseidon_home() == std.path.join("/home/odysseus", ".poseidon")
+
+        std.sys.Env.TestControl.set("USERPROFILE", "C:\\Users\\odysseus")
+        assert poseidon.store.poseidon_home() == std.path.join("C:\\Users\\odysseus", ".poseidon")
+
+        std.sys.Env.TestControl.set("POSEIDON_HOME", "C:\\custom\\poseidon-state")
+        assert poseidon.store.poseidon_home() == "C:\\custom\\poseidon-state"
+    }
+}
+
+test "atomic save and load config, index, and notifications in TempDir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon-store-")?
+        let home = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Missing files load cleanly with defaults
+        let def_cfg = poseidon.store.load_config(home)?
+        assert def_cfg.default_provider == "boat"
+        assert def_cfg.budget.max_concurrent_vms == poseidon.types.DEFAULT_MAX_CONCURRENT_VMS
+
+        let def_idx = poseidon.store.load_index(home)?
+        assert def_idx.sessions.is_empty()
+        assert def_idx.next_port == poseidon.types.DEFAULT_PORT_START
+
+        let def_notifs = poseidon.store.load_notifications(home)?
+        assert def_notifs.is_empty()
+
+        // Directories created cleanly
+        poseidon.store.ensure_store_dirs(home)?
+        assert std.sys.Fs.exists(std.path.join(home, "locks"))?
+        assert std.sys.Fs.exists(std.path.join(home, "exports"))?
+        assert std.sys.Fs.exists(std.path.join(home, "logs"))?
+
+        // Round-trip config
+        let cfg = poseidon.types.PoseidonConfig {
+            default_provider: "docker",
+            budget: poseidon.types.BudgetPolicy {
+                max_concurrent_vms: 4,
+                default_ttl_seconds: 3600,
+                max_ttl_seconds: 14400,
+                warn_remaining_minutes: 20,
+                max_session_spend_cents: 500,
+                max_daily_spend_cents: 2000,
+            },
+        }
+        poseidon.store.upsert_profile(mut cfg, poseidon.types.ProfileSpec {
+            name: "custom-gpu",
+            title: "Custom GPU",
+            description: "CUDA workspace",
+            vm_size: "xlarge",
+            ttl_seconds: 3600,
+            default_ports: [8888],
+        })
+        poseidon.store.save_config(home, cfg)?
+        let loaded_cfg = poseidon.store.load_config(home)?
+        assert loaded_cfg == cfg
+
+        // Round-trip index
+        let idx = poseidon.types.IndexState {}
+        let s1 = make_session("ps_01", "login", .Some("vm_101"), "running", "default", 19100, "2026-01-01T02:00:00Z")
+        poseidon.store.upsert_session(mut idx, s1)
+        poseidon.store.upsert_plan(mut idx, make_plan("pl_01", "login"))
+        poseidon.store.record_idempotency(mut idx, poseidon.types.IdempotencyEntry {
+            request_id: "req-1",
+            command: "start",
+            fingerprint: "abcd1234",
+            session_id: "ps_01",
+            recorded_at: "2026-01-01T00:00:00Z",
+            status: "ok",
+        })
+        poseidon.store.record_metric_sample(mut idx, "vm_101", poseidon.types.MetricSample {
+            sampled_at: "2026-01-01T00:01:00Z",
+            cpu_pct: 42,
+            mem_pct: 55,
+            disk_pct: 20,
+        })
+        let newly_seen = poseidon.store.mark_external_vm_known(mut idx, "vm_ext_9")
+        assert newly_seen
+        poseidon.store.save_index(home, idx)?
+        let loaded_idx = poseidon.store.load_index(home)?
+        assert loaded_idx == idx
+
+        // Notifications append + 200 cap + clear
+        for i in 0..205 {
+            poseidon.store.append_notification(home, make_notify("n_$i", "event-$i"))?
+        }
+        let stored_notifs = poseidon.store.load_notifications(home)?
+        assert stored_notifs.len() == 200
+        assert stored_notifs[0].id == "n_5"
+        assert stored_notifs[199].id == "n_204"
+
+        poseidon.store.clear_notifications(home)?
+        let cleared = poseidon.store.load_notifications(home)?
+        assert cleared.is_empty()
+    }
+}
+
+test "session and plan lookup and upsert helpers" {
+    let idx = poseidon.types.IndexState {}
+    let old_destroyed = make_session("ps_old", "auth", .Some("vm_old"), "destroyed", "default", 19100, "")
+    let active_same_name = make_session("ps_new", "auth", .Some("vm_new"), "running", "large", 19101, "")
+    poseidon.store.upsert_session(mut idx, old_destroyed)
+    poseidon.store.upsert_session(mut idx, active_same_name)
+
+    // Lookup by session_id
+    let by_id = poseidon.store.find_session(idx, "ps_old")
+    assert by_id is .Some(s) && s.session_id == "ps_old"
+
+    // Lookup by name prefers non-destroyed session
+    let by_name = poseidon.store.find_session(idx, "auth")
+    assert by_name is .Some(s) && s.session_id == "ps_new"
+
+    // Lookup by vm_id
+    let by_vm = poseidon.store.find_session(idx, "vm_new")
+    assert by_vm is .Some(s) && s.session_id == "ps_new"
+
+    assert poseidon.store.find_session(idx, "missing").is_none()
+
+    // Upsert updates existing session in place without duplicating
+    let updated = make_session("ps_new", "auth", .Some("vm_new"), "stopped", "large", 19101, "")
+    poseidon.store.upsert_session(mut idx, updated)
+    assert idx.sessions.len() == 2
+    let after = poseidon.store.find_session(idx, "ps_new")
+    assert after is .Some(s) && s.machine == "stopped"
+
+    // Plan lookup & upsert
+    let p1 = make_plan("pl_1", "auth")
+    poseidon.store.upsert_plan(mut idx, p1)
+    assert poseidon.store.find_plan(idx, "pl_1") is .Some(p) && p.consumed_by_session.is_none()
+    let p1_used = poseidon.types.PlanRecord {
+        consumed_by_session: .Some("ps_new"),
+        ..make_plan("pl_1", "auth")
+    }
+    poseidon.store.upsert_plan(mut idx, p1_used)
+    assert idx.plans.len() == 1
+    assert poseidon.store.find_plan(idx, "pl_1") is .Some(p) && p.consumed_by_session == .Some("ps_new")
+}
+
+test "allocate_port avoids active collisions, wraps range, and reuses destroyed ports" {
+    let idx = poseidon.types.IndexState {}
+    // Port 19100 held by running session, 19101 held by stopped session, 19102 held by destroyed session
+    poseidon.store.upsert_session(mut idx, make_session("ps_1", "a", .None, "running", "default", 19100, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_2", "b", .None, "stopped", "default", 19101, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_3", "c", .None, "destroyed", "default", 19102, ""))
+
+    let p1 = poseidon.store.allocate_port(mut idx)
+    assert p1 == 19102
+    assert idx.next_port == 19103
+
+    let p2 = poseidon.store.allocate_port(mut idx)
+    assert p2 == 19103
+
+    // Wrap around DEFAULT_PORT_END back to first free port
+    idx.next_port = poseidon.types.DEFAULT_PORT_END
+    poseidon.store.upsert_session(mut idx, make_session("ps_end", "z", .None, "running", "default", poseidon.types.DEFAULT_PORT_END, ""))
+    let wrapped = poseidon.store.allocate_port(mut idx)
+    assert wrapped == 19102
+}
+
+test "check_idempotency returns unseen, exact match, and conflict on mismatch" {
+    let idx = poseidon.types.IndexState {}
+
+    // Unseen request_id -> None
+    let unseen = poseidon.store.check_idempotency(idx, "req-42", "start", "fp-aaa")?
+    assert unseen.is_none()
+
+    poseidon.store.record_idempotency(mut idx, poseidon.types.IdempotencyEntry {
+        request_id: "req-42",
+        command: "start",
+        fingerprint: "fp-aaa",
+        session_id: "ps_42",
+        thread_id: .Some("th_1"),
+        recorded_at: "2026-01-01T00:00:00Z",
+        status: "running",
+    })
+
+    // Exact match -> Some(entry)
+    let matched = poseidon.store.check_idempotency(idx, "req-42", "start", "fp-aaa")?
+    assert matched is .Some(e) && e.session_id == "ps_42"
+
+    // Different fingerprint -> conflict
+    let fp_conflict = try {
+        let _res = poseidon.store.check_idempotency(idx, "req-42", "start", "fp-bbb")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "idempotency_conflict"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert fp_conflict
+
+    // Different command -> conflict
+    let cmd_conflict = try {
+        let _res = poseidon.store.check_idempotency(idx, "req-42", "send", "fp-aaa")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "idempotency_conflict"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert cmd_conflict
+}
+
+test "exclusive session lock blocks concurrent holder and releases cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon-lock-")?
+        let home = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        assert poseidon.store.count_lock_files(home) == 0
+
+        {
+            let lk1 = poseidon.store.acquire_session_lock(home, "ps_login:01")?
+            defer poseidon.store.release_session_lock(move lk1)
+            assert poseidon.store.count_lock_files(home) == 1
+
+            // Second acquire on same key must fail with session_locked conflict
+            let contended = try {
+                let lk_dup = poseidon.store.acquire_session_lock(home, "ps_login:01")?
+                poseidon.store.release_session_lock(move lk_dup)
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "session_locked"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert contended
+
+            // Distinct session key can lock concurrently
+            let lk_other = poseidon.store.acquire_session_lock(home, "ps_migration")?
+            defer poseidon.store.release_session_lock(move lk_other)
+            assert poseidon.store.count_lock_files(home) == 2
+        }
+
+        // Re-acquiring after release succeeds
+        let lk2 = poseidon.store.acquire_session_lock(home, "ps_login:01")?
+        poseidon.store.release_session_lock(move lk2)
+    }
+}
+
+test "mark_external_vm_known tracks first-seen external VMs without duplicates" {
+    let idx = poseidon.types.IndexState {}
+    assert !poseidon.store.mark_external_vm_known(mut idx, "")
+    assert poseidon.store.mark_external_vm_known(mut idx, "vm_ext_1")
+    assert !poseidon.store.mark_external_vm_known(mut idx, "vm_ext_1")
+    assert poseidon.store.mark_external_vm_known(mut idx, "vm_ext_2")
+    assert idx.known_external_vm_ids.len() == 2
+}
+
+test "record_metric_sample caps history at 60 newest samples per VM" {
+    let idx = poseidon.types.IndexState {}
+    for i in 0..75 {
+        poseidon.store.record_metric_sample(mut idx, "vm_a", poseidon.types.MetricSample {
+            sampled_at: "t_$i",
+            cpu_pct: i,
+            mem_pct: 50,
+            disk_pct: 30,
+        })
+    }
+    for j in 0..5 {
+        poseidon.store.record_metric_sample(mut idx, "vm_b", poseidon.types.MetricSample {
+            sampled_at: "b_$j",
+            cpu_pct: j,
+            mem_pct: 10,
+            disk_pct: 10,
+        })
+    }
+
+    let hist_a = idx.metrics_history.get_cloned("vm_a")
+    assert hist_a is .Some(xs) && xs.len() == 60 && xs[0].cpu_pct == 15 && xs[59].cpu_pct == 74
+
+    let hist_b = idx.metrics_history.get_cloned("vm_b")
+    assert hist_b is .Some(xs) && xs.len() == 5 && xs[4].cpu_pct == 4
+}
+
+test "builtin and custom profiles resolve canonical names, aliases, overrides, and deletes" {
+    let builtins = poseidon.store.builtin_profiles()
+    assert builtins.len() == 4
+
+    let cfg = poseidon.types.PoseidonConfig {}
+    let web = poseidon.store.find_profile(cfg, "web")
+    assert web is .Some(p) && p.name == "aegean-web" && p.vm_size == "default" && p.ttl_seconds == 7200 && p.default_ports == [3000, 5173]
+
+    let pg = poseidon.store.find_profile(cfg, "POSTGRES")
+    assert pg is .Some(p) && p.name == "trident-fullstack" && p.vm_size == "large" && p.ttl_seconds == 10800 && p.default_ports == [3000, 5432, 6379]
+
+    let rust = poseidon.store.find_profile(cfg, "rust")
+    assert rust is .Some(p) && p.name == "pelagic-rust" && p.vm_size == "large" && p.ttl_seconds == 10800 && p.default_ports == [8080]
+
+    let ai = poseidon.store.find_profile(cfg, "ai")
+    assert ai is .Some(p) && p.name == "olympus-ai" && p.vm_size == "default" && p.ttl_seconds == 7200 && p.auto_destroy_on_merge && p.default_ports == [3000, 8000]
+
+    // Built-in cannot be deleted when not customized
+    assert !poseidon.store.delete_profile(mut cfg, "web")
+
+    // Custom profile added and found
+    poseidon.store.upsert_profile(mut cfg, poseidon.types.ProfileSpec {
+        name: "poseidon-ml",
+        title: "Poseidon ML",
+        description: "ML training sandbox",
+        vm_size: "xlarge",
+        ttl_seconds: 14400,
+        default_ports: [8080, 8888],
+    })
+    assert poseidon.store.all_profiles(cfg).len() == 5
+    assert poseidon.store.find_profile(cfg, "poseidon-ml") is .Some(p) && !p.builtin && p.vm_size == "xlarge"
+
+    // Custom override of builtin replaces in all_profiles and resolves through alias
+    poseidon.store.upsert_profile(mut cfg, poseidon.types.ProfileSpec {
+        name: "aegean-web",
+        title: "Custom Aegean Web",
+        description: "Override with large VM",
+        vm_size: "large",
+        ttl_seconds: 10800,
+        default_ports: [3000],
+    })
+    assert poseidon.store.all_profiles(cfg).len() == 5
+    assert poseidon.store.find_profile(cfg, "web") is .Some(p) && p.vm_size == "large" && !p.builtin
+
+    // Delete custom profile and override
+    assert poseidon.store.delete_profile(mut cfg, "poseidon-ml")
+    assert !poseidon.store.delete_profile(mut cfg, "poseidon-ml")
+    assert poseidon.store.delete_profile(mut cfg, "web")
+    assert poseidon.store.all_profiles(cfg).len() == 4
+    assert poseidon.store.find_profile(cfg, "web") is .Some(p) && p.vm_size == "default" && p.builtin
+}
+
+test "budget concurrency cap counts only active machines and allows idempotent retry" {
+    let idx = poseidon.types.IndexState {}
+    poseidon.store.upsert_session(mut idx, make_session("ps_1", "a", .Some("vm_1"), "running", "default", 19100, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_2", "b", .Some("vm_2"), "provisioning", "default", 19101, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_3", "c", .Some("vm_3"), "stopped", "default", 19102, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_4", "d", .Some("vm_4"), "destroyed", "default", 19103, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_5", "e", .None, "planned", "default", 19104, ""))
+
+    assert poseidon.budget.count_active_sessions(idx) == 2
+
+    let policy = poseidon.types.BudgetPolicy {
+        max_concurrent_vms: 2,
+        default_ttl_seconds: 7200,
+        max_ttl_seconds: 28800,
+        max_session_spend_cents: 200,
+    }
+
+    // Starting a brand-new 3rd VM fails with concurrency_full
+    let blocked = try {
+        let _w = poseidon.budget.check_start_allowed(idx, policy, .None, "default", 7200, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "concurrency_full"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert blocked
+
+    // Idempotent retry ignoring ps_1 is permitted
+    let retry_warnings = poseidon.budget.check_start_allowed(idx, policy, .None, "default", 7200, "ps_1")?
+    assert retry_warnings.is_empty()
+}
+
+test "budget guardrails enforce TTL, session spend, provider quota, and report warnings" {
+    let idx = poseidon.types.IndexState {}
+    poseidon.store.upsert_session(mut idx, make_session("ps_1", "api", .Some("vm_1"), "ready", "large", 19100, ""))
+    poseidon.store.upsert_session(mut idx, make_session("ps_2", "idle-one", .Some("vm_2"), "idle", "small", 19101, ""))
+
+    assert poseidon.budget.count_active_sessions(idx) == 2
+
+    let policy = poseidon.types.BudgetPolicy {
+        max_concurrent_vms: 4,
+        default_ttl_seconds: 7200,
+        max_ttl_seconds: 14400,
+        max_session_spend_cents: 50,
+        max_daily_spend_cents: 1000,
+    }
+
+    // TTL > max_ttl_seconds -> ttl_exceeded
+    let ttl_err = try {
+        let _w = poseidon.budget.check_start_allowed(idx, policy, .None, "default", 18000, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "ttl_exceeded"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert ttl_err
+
+    // xlarge (20c/hr) * 4h = 80c > 50c cap -> budget_exceeded
+    let cost_err = try {
+        let _w = poseidon.budget.check_start_allowed(idx, policy, .None, "xlarge", 14400, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "budget_exceeded"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert cost_err
+
+    // Provider can_start == false -> provider_quota_blocked
+    let blocked_limits = poseidon.types.AccountLimits {
+        provider: "boat",
+        active_sandboxes: 2,
+        max_active_sandboxes: 5,
+        can_start: false,
+        blocked_reason: "insufficient wallet credits",
+        credit_balance_cents: 0,
+        vm_hour_cents: 4,
+    }
+    let quota_err = try {
+        let _w = poseidon.budget.check_start_allowed(idx, policy, .Some(blocked_limits), "default", 7200, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "provider_quota_blocked"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert quota_err
+
+    // Low wallet balance returns non-fatal warning when allowed
+    let low_wallet = poseidon.types.AccountLimits {
+        provider: "boat",
+        active_sandboxes: 3,
+        max_active_sandboxes: 5,
+        can_start: true,
+        credit_balance_cents: 40,
+        vm_hour_cents: 4,
+        starts_today_used: 9,
+        starts_today_limit: 10,
+    }
+    let warnings = poseidon.budget.check_start_allowed(idx, policy, .Some(low_wallet.clone()), "default", 7200, "")?
+    assert warnings.len() >= 2
+
+    // evaluate_budget sums active hourly cents (large=8c + small=2c = 10c), caps slots, and notes AI spend separation
+    let report = poseidon.budget.evaluate_budget(idx, policy, .Some(low_wallet))
+    assert report.active_managed_vms == 2
+    assert report.max_concurrent_vms == 4
+    assert report.slots_remaining == 2
+    assert report.estimated_active_hourly_cents == 10
+    assert report.account_active_vms == 3
+    assert report.account_max_vms == 5
+    assert report.credit_balance_cents == 40
+    assert report.cost_note.contains("AI model")
+    assert report.cost_note.contains("VM compute")
+    assert !report.warnings.is_empty()
+}
+
+test "find_expiring_sessions detects active sessions within warning window" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_700_000_000))
+
+        let soon_exp = poseidon.util.future_rfc3339(600)
+        let later_exp = poseidon.util.future_rfc3339(3600)
+        let already_exp = "2020-01-01T00:00:00Z"
+
+        let idx = poseidon.types.IndexState {}
+        poseidon.store.upsert_session(mut idx, make_session("ps_soon", "soon", .Some("vm_1"), "running", "default", 19100, soon_exp))
+        poseidon.store.upsert_session(mut idx, make_session("ps_later", "later", .Some("vm_2"), "running", "default", 19101, later_exp))
+        poseidon.store.upsert_session(mut idx, make_session("ps_expired", "expired", .Some("vm_3"), "running", "default", 19102, already_exp))
+        poseidon.store.upsert_session(mut idx, make_session("ps_stopped", "stopped", .Some("vm_4"), "stopped", "default", 19103, soon_exp))
+
+        let policy = poseidon.types.BudgetPolicy {
+            warn_remaining_minutes: 15,
+        }
+        let expiring = poseidon.budget.find_expiring_sessions(idx, policy)
+        assert expiring.len() == 1
+        assert expiring[0].session_id == "ps_soon"
+    }
+}

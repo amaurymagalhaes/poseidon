@@ -1,0 +1,285 @@
+/// Concurrency, TTL, and VM compute budget guardrails for Poseidon.
+namespace poseidon.budget
+
+priv const LOW_WALLET_WARN_CENTS: u64 = 100
+priv const VM_COST_NOTE: str = "Estimates reflect remote VM compute hours only; AI model and API token spend is billed separately by your model provider."
+
+/// Snapshot of local concurrency slots, active hourly VM burn, provider quota, and warnings.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BudgetReport {
+    pub active_managed_vms: u64
+    pub max_concurrent_vms: u64
+    pub slots_remaining: u64
+    pub default_ttl_seconds: u64
+    pub max_ttl_seconds: u64
+    pub estimated_active_hourly_cents: u64
+    pub account_active_vms: u64
+    pub account_max_vms: u64
+    pub credit_balance_cents: u64
+    pub warnings: Vec<str>
+    pub cost_note: str
+}
+
+/// Counts sessions whose machine state consumes an active VM concurrency slot.
+pub fn count_active_sessions(idx: poseidon.types.IndexState) -> u64 {
+    let count: u64 = 0
+    for s in idx.sessions {
+        if is_active_machine(s.machine) {
+            count = count + 1
+        }
+    }
+    count
+}
+
+/// Validates concurrency cap, TTL ceiling, estimated VM spend cap, and provider quota
+/// before provisioning or starting a session. Ignores `ignore_session_id` during idempotent
+/// retries of an already-counted session. Returns non-fatal advisory warnings.
+pub fn check_start_allowed(
+    idx: poseidon.types.IndexState,
+    policy: poseidon.types.BudgetPolicy,
+    limits: Option<poseidon.types.AccountLimits>,
+    vm_size: str,
+    ttl_seconds: u64,
+    ignore_session_id: str,
+) -> Vec<str> fails { poseidon.types.PoseidonError } {
+    if ttl_seconds > policy.max_ttl_seconds {
+        fail poseidon.types.err_conflict(
+            "ttl_exceeded",
+            "requested TTL ${poseidon.util.format_duration(ttl_seconds)} exceeds maxTtlSeconds (${poseidon.util.format_duration(policy.max_ttl_seconds)})",
+            "reduce --ttl or increase budget.maxTtlSeconds in Poseidon config",
+        )
+    }
+
+    let base_hour_cents = resolve_base_hour_cents(limits)
+    let hourly_cents = poseidon.util.estimated_vm_hourly_cents(vm_size, base_hour_cents)
+    let est_session_cents = poseidon.util.estimated_ttl_cost_cents(ttl_seconds, hourly_cents)
+
+    if policy.max_session_spend_cents > 0 && est_session_cents > policy.max_session_spend_cents {
+        fail poseidon.types.err_conflict(
+            "budget_exceeded",
+            "estimated VM compute cost ${poseidon.util.format_usd_cents(est_session_cents)} exceeds maxSessionSpendCents (${poseidon.util.format_usd_cents(policy.max_session_spend_cents)})",
+            "choose a smaller --size, shorter --ttl, or raise budget.maxSessionSpendCents",
+        )
+    }
+
+    let active_other = count_active_excluding(idx, ignore_session_id)
+    if active_other >= policy.max_concurrent_vms {
+        fail poseidon.types.err_conflict(
+            "concurrency_full",
+            "active managed VMs ($active_other) reached maxConcurrentVms (${policy.max_concurrent_vms})",
+            "stop or destroy an active session, or raise budget.maxConcurrentVms",
+        )
+    }
+
+    let is_retry_active = !ignore_session_id.is_empty() && has_active_session(idx, ignore_session_id)
+    let warnings: Vec<str> = []
+
+    if limits is .Some(lim) {
+        if !lim.can_start {
+            let detail = if lim.blocked_reason.trim().is_empty() {
+                "provider '${lim.provider}' blocked new sandbox starts"
+            } else {
+                lim.blocked_reason.clone()
+            }
+            fail poseidon.types.err_conflict(
+                "provider_quota_blocked",
+                detail,
+                "check provider account limits, stop unused VMs, or top up wallet credits",
+            )
+        }
+        if !is_retry_active && lim.max_active_sandboxes > 0 && lim.active_sandboxes >= lim.max_active_sandboxes {
+            fail poseidon.types.err_conflict(
+                "provider_quota_blocked",
+                "provider '${lim.provider}' active sandboxes (${lim.active_sandboxes}) reached account cap (${lim.max_active_sandboxes})",
+                "stop or delete an active sandbox on '${lim.provider}'",
+            )
+        }
+        if lim.credit_balance_cents < est_session_cents {
+            warnings.push(
+                "low provider wallet balance (${poseidon.util.format_usd_cents(lim.credit_balance_cents)}) is below estimated session VM compute cost (${poseidon.util.format_usd_cents(est_session_cents)})",
+            )
+        } else if lim.credit_balance_cents <= LOW_WALLET_WARN_CENTS {
+            warnings.push(
+                "low provider wallet balance: ${poseidon.util.format_usd_cents(lim.credit_balance_cents)} remaining",
+            )
+        }
+        if lim.starts_today_limit > 0 && lim.starts_today_used + 1 >= lim.starts_today_limit {
+            warnings.push(
+                "provider daily start quota nearly exhausted (${lim.starts_today_used}/${lim.starts_today_limit})",
+            )
+        }
+    }
+
+    if policy.max_daily_spend_cents > 0 {
+        let current_hourly = sum_active_hourly_cents(idx, base_hour_cents)
+        let projected_hourly = if is_retry_active { current_hourly } else { current_hourly + hourly_cents }
+        if projected_hourly * 24 > policy.max_daily_spend_cents {
+            warnings.push(
+                "projected 24h VM compute run rate (${poseidon.util.format_usd_cents(projected_hourly * 24)}/day) exceeds maxDailySpendCents (${poseidon.util.format_usd_cents(policy.max_daily_spend_cents)})",
+            )
+        }
+    }
+
+    warnings
+}
+
+/// Produces a structured budget and concurrency report combining local state and provider limits.
+pub fn evaluate_budget(
+    idx: poseidon.types.IndexState,
+    policy: poseidon.types.BudgetPolicy,
+    limits: Option<poseidon.types.AccountLimits>,
+) -> BudgetReport {
+    let active_managed = count_active_sessions(idx)
+    let local_remaining = if active_managed >= policy.max_concurrent_vms {
+        0
+    } else {
+        policy.max_concurrent_vms - active_managed
+    }
+    let base_hour_cents = resolve_base_hour_cents(limits)
+    let hourly_cents = sum_active_hourly_cents(idx, base_hour_cents)
+
+    let account_active: u64 = 0
+    let account_max: u64 = 0
+    let credit_balance: u64 = 0
+    let slots_remaining = local_remaining
+    let warnings: Vec<str> = []
+
+    if active_managed >= policy.max_concurrent_vms {
+        warnings.push(
+            "managed VM concurrency limit reached (${active_managed}/${policy.max_concurrent_vms})",
+        )
+    }
+
+    if limits is .Some(lim) {
+        account_active = lim.active_sandboxes
+        account_max = lim.max_active_sandboxes
+        credit_balance = lim.credit_balance_cents
+
+        if account_max > 0 {
+            let account_remaining = if account_active >= account_max {
+                0
+            } else {
+                account_max - account_active
+            }
+            if account_remaining < slots_remaining {
+                slots_remaining = account_remaining
+            }
+            if account_active >= account_max {
+                warnings.push(
+                    "provider '${lim.provider}' account VM limit reached (${account_active}/${account_max})",
+                )
+            }
+        }
+
+        if !lim.can_start {
+            let reason = if lim.blocked_reason.trim().is_empty() {
+                "provider '${lim.provider}' currently blocks new sandbox starts"
+            } else {
+                lim.blocked_reason.clone()
+            }
+            warnings.push(move reason)
+        }
+
+        if lim.credit_balance_cents <= LOW_WALLET_WARN_CENTS {
+            warnings.push(
+                "low provider wallet balance: ${poseidon.util.format_usd_cents(lim.credit_balance_cents)} remaining",
+            )
+        }
+
+        if lim.active_sandboxes > active_managed {
+            let external = lim.active_sandboxes - active_managed
+            warnings.push(
+                "$external external VM(s) on '${lim.provider}' share your account quota and wallet balance",
+            )
+        }
+    }
+
+    if policy.max_daily_spend_cents > 0 && hourly_cents > 0 && hourly_cents * 24 > policy.max_daily_spend_cents {
+        warnings.push(
+            "active VM compute burn (${poseidon.util.format_usd_cents(hourly_cents)}/hr) exceeds daily spend guardrail (${poseidon.util.format_usd_cents(policy.max_daily_spend_cents)}/day)",
+        )
+    }
+
+    BudgetReport {
+        active_managed_vms: active_managed,
+        max_concurrent_vms: policy.max_concurrent_vms,
+        slots_remaining,
+        default_ttl_seconds: policy.default_ttl_seconds,
+        max_ttl_seconds: policy.max_ttl_seconds,
+        estimated_active_hourly_cents: hourly_cents,
+        account_active_vms: account_active,
+        account_max_vms: account_max,
+        credit_balance_cents: credit_balance,
+        warnings,
+        cost_note: VM_COST_NOTE,
+    }
+}
+
+/// Returns active sessions whose remaining TTL is > 0 and <= `policy.warn_remaining_minutes * 60`.
+pub fn find_expiring_sessions(
+    idx: poseidon.types.IndexState,
+    policy: poseidon.types.BudgetPolicy,
+) -> Vec<poseidon.types.SessionRecord> needs { std.sys.Clock } {
+    let threshold_secs = std.u64.checked_mul(policy.warn_remaining_minutes, 60) catch {
+        std.Overflow { .. } => std.u64.MAX,
+    }
+    let out: Vec<poseidon.types.SessionRecord> = []
+    if threshold_secs == 0 {
+        return out
+    }
+    for s in idx.sessions {
+        if is_active_machine(s.machine) {
+            let rem = poseidon.util.remaining_seconds(s.expires_at)
+            if rem > 0 && rem <= threshold_secs {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn is_active_machine(machine: str) -> bool {
+    machine == "provisioning"
+        || machine == "running"
+        || machine == "idle"
+        || machine == "ready"
+}
+
+priv fn count_active_excluding(idx: poseidon.types.IndexState, ignore_session_id: str) -> u64 {
+    let count: u64 = 0
+    for s in idx.sessions {
+        if is_active_machine(s.machine) {
+            if ignore_session_id.is_empty() || s.session_id != ignore_session_id {
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+priv fn has_active_session(idx: poseidon.types.IndexState, session_id: str) -> bool {
+    for s in idx.sessions {
+        if s.session_id == session_id && is_active_machine(s.machine) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_base_hour_cents(limits: Option<poseidon.types.AccountLimits>) -> u64 {
+    match limits {
+        .Some(lim) => if lim.vm_hour_cents > 0 { lim.vm_hour_cents } else { 4 },
+        .None => 4,
+    }
+}
+
+priv fn sum_active_hourly_cents(idx: poseidon.types.IndexState, base_hour_cents: u64) -> u64 {
+    let total: u64 = 0
+    for s in idx.sessions {
+        if is_active_machine(s.machine) {
+            total = total + poseidon.util.estimated_vm_hourly_cents(s.vm_size, base_hour_cents)
+        }
+    }
+    total
+}

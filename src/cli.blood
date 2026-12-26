@@ -1,0 +1,558 @@
+/// Command-line parser and router for Poseidon.
+/// Enforces the strict single-object `--json` stdout contract for AI agents
+/// and renders Aquatic-Olympian styled output for human terminals.
+namespace poseidon.cli
+
+pub const VERSION: str = "0.1.0"
+
+/// Parsed CLI invocation structure.
+@derive(Eq, Show)
+pub struct ParsedArgs {
+    pub command: str = ""
+    pub positionals: Vec<str> = []
+    pub flags: Map<str, str> = Map.new()
+    pub bools: Set<str> = Set.new()
+}
+
+/// Parses raw argv into command, positionals, `--key value` / `--key=value` options, and boolean flags.
+pub fn parse_argv(args: Vec<str>) -> ParsedArgs {
+    let parsed = ParsedArgs {}
+    let end_flags: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if !end_flags && tok == "--" {
+            end_flags = true
+            i += 1
+            continue
+        }
+        if !end_flags && tok.starts_with("--") {
+            let body_view: view str = tok[2..]
+            let body = body_view.to_owned()
+            let eq_res: Option<u64> = try {
+                Option<u64>.Some(body.find("=")?)
+            } catch {
+                NotFound { .. } => Option<u64>.None
+            }
+            if eq_res is .Some(eq_idx) {
+                let k_v: view str = body[0..eq_idx]
+                let k_owned = k_v.to_owned()
+                let v_v: view str = body[(eq_idx + 1)..]
+                let v_owned = v_v.to_owned()
+                parsed.flags.insert(k_owned, v_owned)
+            } else if is_value_flag(body) && i + 1 < args.len() {
+                parsed.flags.insert(body, args[i + 1].clone())
+                i += 1
+            } else {
+                let _ = parsed.bools.insert(body)
+            }
+        } else if !end_flags && (tok == "-h" || tok == "-v") {
+            if tok == "-h" {
+                let _ = parsed.bools.insert("help")
+            } else {
+                let _ = parsed.bools.insert("version")
+            }
+        } else if parsed.command.is_empty() {
+            parsed.command = tok
+        } else {
+            parsed.positionals.push(tok)
+        }
+        i += 1
+    }
+    parsed
+}
+
+priv fn is_value_flag(name: str) -> bool {
+    match name {
+        "plan" | "source" | "base" | "size" | "ttl" | "provider" | "profile"
+        | "branch" | "message" | "request-id" | "cwd" | "port" | "timeout"
+        | "poll" | "ref" | "confirm" | "adopt" | "as" | "name" | "session"
+        | "target" | "title" | "body" | "webhook" | "url" | "cmd" | "hook"
+        | "out" | "description" | "set-max-vms" | "set-default-ttl"
+        | "set-max-cents" | "channel" => true,
+        _ => false,
+    }
+}
+
+pub fn flag_str(p: ParsedArgs, key: str) -> str {
+    p.flags.lookup(key) ?? ""
+}
+
+pub fn has_flag(p: ParsedArgs, key: str) -> bool {
+    p.bools.contains(key) || p.flags.contains(key)
+}
+
+pub fn pos_str(p: ParsedArgs, idx: u64) -> str {
+    p.positionals.get_cloned(idx) ?? ""
+}
+
+priv fn parse_opt_u64(raw: str, flag_name: str) -> Option<u64> fails { poseidon.types.PoseidonError } {
+    if raw.is_empty() { return .None }
+    let v = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail poseidon.types.err_fail("invalid_flag", "--$flag_name must be an unsigned integer: $raw"),
+        std.Overflow { .. } => fail poseidon.types.err_fail("invalid_flag", "--$flag_name overflow: $raw"),
+    }
+    .Some(v)
+}
+
+priv fn parse_opt_duration(raw: str) -> u64 fails { poseidon.types.PoseidonError } {
+    if raw.is_empty() { return 0 }
+    poseidon.util.parse_duration_seconds(raw)?
+}
+
+priv fn read_message(p: ParsedArgs) -> str needs { std.sys.Stdio } fails { poseidon.types.PoseidonError } {
+    let direct = flag_str(p, "message")
+    if !direct.is_empty() { return direct }
+    if has_flag(p, "stdin") {
+        let bytes = std.sys.Stdio.read_all_bytes(1_048_576) catch {
+            std.sys.IoError { .. } => fail poseidon.types.err_fail("stdin_error", "failed to read message from stdin")
+        }
+        let text = bytes.to_str() catch {
+            std.Malformed { .. } => fail poseidon.types.err_fail("stdin_utf8", "stdin message must be valid UTF-8")
+        }
+        return text.trim()
+    }
+    ""
+}
+
+/// Runs a parsed Poseidon command using the currently provided services (`ProviderService`,
+/// `GitService`, `NotifyService`, plus OS services) and writes formatted output to stdout.
+pub fn dispatch_with_services(
+    home: str,
+    p: ParsedArgs,
+) -> u8 needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let json_mode = has_flag(p, "json")
+    let no_color = has_flag(p, "no-color") || json_mode
+    let palette = poseidon.theme.Palette.detect(no_color)
+
+    if has_flag(p, "version") || p.command == "version" {
+        if json_mode {
+            let env = poseidon.orchestrator.ok_envelope("version", "poseidon $VERSION", "{\"version\":\"$VERSION\"}", .None, .None)
+            write_line_out(std.json.encode(env))
+        } else {
+            let logo = palette.gold("Ψ poseidon")
+            let ver = palette.cyan(VERSION)
+            write_line_out("$logo $ver")
+        }
+        return poseidon.types.EXIT_OK
+    }
+
+    if p.command.is_empty() || p.command == "help" || has_flag(p, "help") {
+        if json_mode {
+            let env = poseidon.orchestrator.ok_envelope(
+                "help",
+                "Poseidon CLI v$VERSION",
+                "{\"version\":\"$VERSION\",\"commands\":[\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
+                .None,
+                .None,
+            )
+            write_line_out(std.json.encode(env))
+        } else {
+            write_raw_out(poseidon.theme.render_help(palette))
+        }
+        return poseidon.types.EXIT_OK
+    }
+
+    let outcome_res = try {
+        Result<poseidon.orchestrator.CommandOutcome, poseidon.types.PoseidonError>.Ok(
+            execute_command(home, p, json_mode, palette)?
+        )
+    } catch {
+        e => Result<poseidon.orchestrator.CommandOutcome, poseidon.types.PoseidonError>.Err(e)
+    }
+
+    match outcome_res {
+        .Ok(out) => {
+            if json_mode {
+                write_line_out(std.json.encode(out.envelope))
+            } else {
+                write_raw_out(out.human_text)
+            }
+            out.envelope.exit_code
+        },
+        .Err(err) => {
+            if json_mode {
+                let env = poseidon.orchestrator.error_envelope(p.command, err.clone(), .None)
+                write_line_out(std.json.encode(env))
+            } else {
+                write_raw_out(poseidon.theme.render_error(palette, err.clone()))
+            }
+            err.exit_code
+        },
+    }
+}
+
+priv fn execute_command(
+    home: str,
+    p: ParsedArgs,
+    json_mode: bool,
+    palette: poseidon.theme.Palette,
+) -> poseidon.orchestrator.CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    let cmd = p.command.clone()
+    let cwd_flag = flag_str(p, "cwd")
+    let cwd = if cwd_flag.is_empty() { "." } else { cwd_flag }
+
+    if cmd == "doctor" {
+        return poseidon.orchestrator.cmd_doctor(home, palette)?
+    }
+
+    if cmd == "plan" {
+        let auto_on = has_flag(p, "auto-destroy-on-merge")
+        let auto_off = has_flag(p, "no-auto-destroy-on-merge")
+        let ttl_raw = flag_str(p, "ttl")
+        let opts = poseidon.orchestrator.PlanOptions {
+            name: pos_str(p, 0),
+            cwd,
+            source_mode: flag_str(p, "source"),
+            base_ref: if flag_str(p, "base").is_empty() { "HEAD" } else { flag_str(p, "base") },
+            vm_size: flag_str(p, "size"),
+            ttl_seconds: parse_opt_duration(ttl_raw)?,
+            ttl_explicit: !ttl_raw.is_empty(),
+            provider: flag_str(p, "provider"),
+            profile: flag_str(p, "profile"),
+            branch: flag_str(p, "branch"),
+            auto_destroy_on_merge: auto_on && !auto_off,
+            auto_destroy_explicit: auto_on || auto_off,
+        }
+        return poseidon.orchestrator.cmd_plan(home, opts, palette)?
+    }
+
+    if cmd == "start" {
+        let msg = read_message(p)?
+        let auto_on = has_flag(p, "auto-destroy-on-merge")
+        let auto_off = has_flag(p, "no-auto-destroy-on-merge")
+        let ttl_raw = flag_str(p, "ttl")
+        let opts = poseidon.orchestrator.StartOptions {
+            plan_id: flag_str(p, "plan"),
+            name: pos_str(p, 0),
+            cwd,
+            source_mode: flag_str(p, "source"),
+            base_ref: if flag_str(p, "base").is_empty() { "HEAD" } else { flag_str(p, "base") },
+            vm_size: flag_str(p, "size"),
+            ttl_seconds: parse_opt_duration(ttl_raw)?,
+            ttl_explicit: !ttl_raw.is_empty(),
+            profile: flag_str(p, "profile"),
+            branch: flag_str(p, "branch"),
+            message: msg,
+            request_id: flag_str(p, "request-id"),
+            auto_destroy_on_merge: auto_on && !auto_off,
+            auto_destroy_explicit: auto_on || auto_off,
+            no_notify: has_flag(p, "no-notify"),
+            no_env: !has_flag(p, "inherit-env"),
+        }
+        return poseidon.orchestrator.cmd_start(home, opts, palette)?
+    }
+
+    if cmd == "connect" {
+        let port = parse_opt_u64(flag_str(p, "port"), "port")? ?? 0
+        let run_tunnel = !json_mode && !has_flag(p, "dry-run") && !has_flag(p, "print-only")
+        return poseidon.orchestrator.cmd_connect(home, pos_str(p, 0), port, run_tunnel, palette)?
+    }
+
+    if cmd == "status" {
+        return poseidon.orchestrator.cmd_status(home, pos_str(p, 0), has_flag(p, "metrics"), palette)?
+    }
+
+    if cmd == "list" || cmd == "ls" {
+        return poseidon.orchestrator.cmd_discover(
+            home,
+            poseidon.orchestrator.DiscoverOptions {
+                command_name: "list",
+                include_remote: !has_flag(p, "local-only"),
+                external_only: has_flag(p, "external-only"),
+                adopt_vm_id: "",
+                adopt_name: "",
+                no_notify: has_flag(p, "no-notify"),
+            },
+            palette,
+        )?
+    }
+
+    if cmd == "discover" {
+        let adopt_id = flag_str(p, "adopt")
+        let adopt_as = if !flag_str(p, "as").is_empty() { flag_str(p, "as") } else { flag_str(p, "name") }
+        return poseidon.orchestrator.cmd_discover(
+            home,
+            poseidon.orchestrator.DiscoverOptions {
+                command_name: "discover",
+                include_remote: true,
+                external_only: has_flag(p, "external-only"),
+                adopt_vm_id: adopt_id,
+                adopt_name: adopt_as,
+                no_notify: has_flag(p, "no-notify"),
+            },
+            palette,
+        )?
+    }
+
+    if cmd == "adopt" {
+        let vm_id = pos_str(p, 0)
+        let adopt_as = if !flag_str(p, "as").is_empty() {
+            flag_str(p, "as")
+        } else if !flag_str(p, "name").is_empty() {
+            flag_str(p, "name")
+        } else {
+            pos_str(p, 1)
+        }
+        return poseidon.orchestrator.cmd_discover(
+            home,
+            poseidon.orchestrator.DiscoverOptions {
+                command_name: "adopt",
+                include_remote: true,
+                external_only: false,
+                adopt_vm_id: vm_id,
+                adopt_name: adopt_as,
+                no_notify: has_flag(p, "no-notify"),
+            },
+            palette,
+        )?
+    }
+
+    if cmd == "send" {
+        let msg = read_message(p)?
+        let final_msg = if msg.is_empty() { pos_str(p, 1) } else { msg }
+        return poseidon.orchestrator.cmd_send(home, pos_str(p, 0), final_msg, flag_str(p, "request-id"), palette)?
+    }
+
+    if cmd == "wait" {
+        let timeout_s = parse_opt_duration(flag_str(p, "timeout"))?
+        let poll_s = parse_opt_duration(flag_str(p, "poll"))?
+        return poseidon.orchestrator.cmd_wait(home, pos_str(p, 0), timeout_s, poll_s, has_flag(p, "no-notify"), palette)?
+    }
+
+    if cmd == "export" {
+        return poseidon.orchestrator.cmd_export(
+            home,
+            pos_str(p, 0),
+            flag_str(p, "ref"),
+            !has_flag(p, "no-verify"),
+            has_flag(p, "no-notify"),
+            palette,
+        )?
+    }
+
+    if cmd == "reconcile" || cmd == "merge-watch" {
+        let opts = poseidon.orchestrator.ReconcileOptions {
+            session_key: if !flag_str(p, "session").is_empty() { flag_str(p, "session") } else { pos_str(p, 0) },
+            target_branch: flag_str(p, "target"),
+            auto_destroy: has_flag(p, "auto-destroy"),
+            check_pr: !has_flag(p, "no-pr"),
+            dry_run: has_flag(p, "dry-run"),
+            force: has_flag(p, "force"),
+            no_notify: has_flag(p, "no-notify"),
+        }
+        return poseidon.orchestrator.cmd_reconcile(home, opts, palette)?
+    }
+
+    if cmd == "stop" {
+        return poseidon.orchestrator.cmd_stop(home, pos_str(p, 0), has_flag(p, "exact"), palette)?
+    }
+
+    if cmd == "resume" {
+        let ttl_s = parse_opt_duration(flag_str(p, "ttl"))?
+        return poseidon.orchestrator.cmd_resume(home, pos_str(p, 0), ttl_s, palette)?
+    }
+
+    if cmd == "extend" {
+        let ttl_s = parse_opt_duration(flag_str(p, "ttl"))?
+        return poseidon.orchestrator.cmd_extend(home, pos_str(p, 0), ttl_s, palette)?
+    }
+
+    if cmd == "destroy" {
+        return poseidon.orchestrator.cmd_destroy(home, pos_str(p, 0), flag_str(p, "confirm"), has_flag(p, "force"), palette)?
+    }
+
+    if cmd == "metrics" || cmd == "top" {
+        return poseidon.orchestrator.cmd_metrics(
+            home,
+            pos_str(p, 0),
+            has_flag(p, "all") || has_flag(p, "all-remote"),
+            has_flag(p, "no-notify"),
+            palette,
+        )?
+    }
+
+    if cmd == "notify" {
+        let sub = if pos_str(p, 0).is_empty() { "history" } else { pos_str(p, 0) }
+        let webhook = if !flag_str(p, "webhook").is_empty() { flag_str(p, "webhook") } else { flag_str(p, "url") }
+        let hook = if !flag_str(p, "cmd").is_empty() { flag_str(p, "cmd") } else { flag_str(p, "hook") }
+        let set_desktop: Option<bool> = if has_flag(p, "desktop") {
+            .Some(true)
+        } else if has_flag(p, "no-desktop") {
+            .Some(false)
+        } else {
+            .None
+        }
+        let set_bell: Option<bool> = if has_flag(p, "bell") {
+            .Some(true)
+        } else if has_flag(p, "no-bell") {
+            .Some(false)
+        } else {
+            .None
+        }
+        let set_enabled: Option<bool> = if has_flag(p, "enable") {
+            .Some(true)
+        } else if has_flag(p, "disable") {
+            .Some(false)
+        } else {
+            .None
+        }
+        return poseidon.orchestrator.cmd_notify(
+            home,
+            sub,
+            flag_str(p, "title"),
+            flag_str(p, "body"),
+            webhook,
+            hook,
+            set_desktop,
+            set_bell,
+            set_enabled,
+            palette,
+        )?
+    }
+
+    if cmd == "profile" || cmd == "profiles" {
+        let sub = if pos_str(p, 0).is_empty() { "list" } else { pos_str(p, 0) }
+        let pname = if !pos_str(p, 1).is_empty() { pos_str(p, 1) } else { flag_str(p, "name") }
+        let ttl_s = parse_opt_duration(flag_str(p, "ttl"))?
+        return poseidon.orchestrator.cmd_profile(
+            home,
+            sub,
+            pname,
+            flag_str(p, "size"),
+            ttl_s,
+            flag_str(p, "description"),
+            has_flag(p, "auto-destroy-on-merge"),
+            palette,
+        )?
+    }
+
+    if cmd == "preview" {
+        let port = parse_opt_u64(flag_str(p, "port"), "port")? ?? 0
+        return poseidon.orchestrator.cmd_preview(home, pos_str(p, 0), port, has_flag(p, "public"), flag_str(p, "title"), palette)?
+    }
+
+    if cmd == "budget" || cmd == "limits" {
+        let max_vms = parse_opt_u64(flag_str(p, "set-max-vms"), "set-max-vms")?
+        let def_ttl_raw = flag_str(p, "set-default-ttl")
+        let def_ttl: Option<u64> = if def_ttl_raw.is_empty() { .None } else { .Some(parse_opt_duration(def_ttl_raw)?) }
+        let max_cents = parse_opt_u64(flag_str(p, "set-max-cents"), "set-max-cents")?
+        return poseidon.orchestrator.cmd_budget(home, max_vms, def_ttl, max_cents, palette)?
+    }
+
+    if cmd == "dashboard" {
+        let port_u64 = parse_opt_u64(flag_str(p, "port"), "port")? ?? 19090
+        let port_u16 = if port_u64 > 65535 { 19090u16 } else { port_u64.to_u16() }
+        return poseidon.orchestrator.cmd_dashboard(
+            home,
+            poseidon.orchestrator.DashboardOptions {
+                out_path: flag_str(p, "out"),
+                serve: has_flag(p, "serve"),
+                port: port_u16,
+                probe_metrics: has_flag(p, "metrics"),
+                open_browser: has_flag(p, "open"),
+                json_mode,
+            },
+            palette,
+        )?
+    }
+
+    fail poseidon.types.err_fail("unknown_command", "unknown command '$cmd'; run `poseidon --help` for available commands")
+}
+
+priv fn write_raw_out(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+priv fn write_line_out(text: str) needs { std.sys.Stdio } {
+    write_raw_out("$text\n")
+}
+
+/// Top-level live runner selecting the configured provider (`boat` default, or `docker`).
+/// Fails closed on unknown providers rather than silently falling back to a paid provider!
+pub fn run_live(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let parsed = parse_argv(args)
+    let home = poseidon.store.poseidon_home()
+    let explicit_prov = flag_str(parsed, "provider")
+    let cfg_prov = try {
+        let c = poseidon.store.load_config(home)?
+        c.default_provider
+    } catch {
+        poseidon.types.PoseidonError { .. } => "boat"
+    }
+    let prov = if explicit_prov.is_empty() { cfg_prov } else { explicit_prov }
+
+    if prov == "docker" {
+        provide {
+            poseidon.provider.docker.DockerProvider,
+            poseidon.workspace.GitLive,
+            poseidon.notify.NotifierLive,
+        } {
+            return dispatch_with_services(home, parsed)
+        }
+    }
+
+    if prov == "boat" {
+        provide {
+            poseidon.provider.boat.BoatProvider,
+            poseidon.workspace.GitLive,
+            poseidon.notify.NotifierLive,
+        } {
+            return dispatch_with_services(home, parsed)
+        }
+    }
+
+    let err = poseidon.types.err_fail(
+        "unknown_provider",
+        "unknown provider '$prov'; supported providers: boat, docker",
+    )
+    if has_flag(parsed, "json") {
+        let env = poseidon.orchestrator.error_envelope(parsed.command, err, .None)
+        write_line_out(std.json.encode(env))
+    } else {
+        let pal = poseidon.theme.Palette.detect(has_flag(parsed, "no-color"))
+        write_raw_out(poseidon.theme.render_error(pal, err))
+    }
+    poseidon.types.EXIT_ERROR
+}
+
+test "parse_argv handles subcommands, --key=val, --key val, flags, and --" {
+    let p = parse_argv(["plan", "auth-fix", "--source", "bundle", "--ttl=2h", "--auto-destroy-on-merge", "--json"])
+    assert p.command == "plan"
+    assert pos_str(p, 0) == "auth-fix"
+    assert flag_str(p, "source") == "bundle"
+    assert flag_str(p, "ttl") == "2h"
+    assert has_flag(p, "auto-destroy-on-merge")
+    assert has_flag(p, "json")
+}

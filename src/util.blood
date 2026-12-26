@@ -1,0 +1,342 @@
+/// Pure utility helpers for Poseidon: durations, RFC3339 time, IDs, hashing,
+/// shell quoting, and string/JSON utilities.
+namespace poseidon.util
+
+/// Parses human durations like "2h", "30m", "90s", "1h30m", or bare seconds "120".
+pub fn parse_duration_seconds(input: str) -> u64 fails { poseidon.types.PoseidonError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("invalid_duration", "duration cannot be empty")
+    }
+    let total: u64 = 0
+    let cur: u64 = 0
+    let have_digit: bool = false
+    let have_unit: bool = false
+
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            let next = std.u64.checked_mul(cur, 10) catch {
+                std.Overflow { .. } => fail poseidon.types.err_fail("invalid_duration", "duration overflow: $input")
+            }
+            cur = std.u64.checked_add(next, d) catch {
+                std.Overflow { .. } => fail poseidon.types.err_fail("invalid_duration", "duration overflow: $input")
+            }
+            have_digit = true
+        } else {
+            if !have_digit {
+                fail poseidon.types.err_fail("invalid_duration", "unexpected unit in duration: $input")
+            }
+            let mult: u64 = match b {
+                's' | 'S' => 1,
+                'm' | 'M' => 60,
+                'h' | 'H' => 3600,
+                'd' | 'D' => 86400,
+                _ => fail poseidon.types.err_fail("invalid_duration", "unknown duration unit in: $input"),
+            }
+            let part = std.u64.checked_mul(cur, mult) catch {
+                std.Overflow { .. } => fail poseidon.types.err_fail("invalid_duration", "duration overflow: $input")
+            }
+            total = std.u64.checked_add(total, part) catch {
+                std.Overflow { .. } => fail poseidon.types.err_fail("invalid_duration", "duration overflow: $input")
+            }
+            cur = 0
+            have_digit = false
+            have_unit = true
+        }
+    }
+
+    if have_digit {
+        if have_unit {
+            fail poseidon.types.err_fail("invalid_duration", "trailing digits without unit in duration: $input")
+        }
+        total = cur
+    }
+    if total == 0 {
+        fail poseidon.types.err_fail("invalid_duration", "duration must be greater than zero")
+    }
+    total
+}
+
+/// Formats seconds into compact human text like "2h 15m", "45m", or "30s".
+pub fn format_duration(secs: u64) -> str {
+    if secs < 60 {
+        return "${secs}s"
+    }
+    let hours = secs / 3600
+    let rem = secs % 3600
+    let mins = rem / 60
+    let s = rem % 60
+    if hours > 0 {
+        if mins > 0 {
+            return "${hours}h ${mins}m"
+        }
+        return "${hours}h"
+    }
+    if s > 0 {
+        return "${mins}m ${s}s"
+    }
+    "${mins}m"
+}
+
+/// Formats integer cents into USD text like "$0.04" or "$12.50".
+pub fn format_usd_cents(cents: u64) -> str {
+    let dollars = cents / 100
+    let rem = cents % 100
+    if rem < 10 {
+        return "$$${dollars}.0${rem}"
+    }
+    "$$${dollars}.${rem}"
+}
+
+/// Formats current wall time as RFC3339 UTC string.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Computes an RFC3339 UTC timestamp offset by `delta_seconds` into the future.
+pub fn future_rfc3339(delta_seconds: u64) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let added = std.time.add(now, std.time.seconds(delta_seconds.to_i64())) catch {
+        std.Overflow { .. } => now
+    }
+    std.time.format_rfc3339(added)
+}
+
+/// Computes elapsed seconds between an RFC3339 timestamp and now (0 on parse failure or future time).
+pub fn age_seconds(rfc3339_ts: str) -> u64 needs { std.sys.Clock } {
+    if rfc3339_ts.is_empty() { return 0 }
+    let parsed = std.time.parse_rfc3339(rfc3339_ts) catch {
+        std.Malformed { .. } => return 0
+    }
+    let dur = std.time.between(parsed, std.sys.Clock.wall())
+    let ns = dur.ns
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000_000).to_u64()
+}
+
+/// Computes remaining seconds until an RFC3339 expiry timestamp (0 if already expired).
+pub fn remaining_seconds(expires_rfc3339: str) -> u64 needs { std.sys.Clock } {
+    if expires_rfc3339.is_empty() { return 0 }
+    let parsed = std.time.parse_rfc3339(expires_rfc3339) catch {
+        std.Malformed { .. } => return 0
+    }
+    let dur = std.time.between(std.sys.Clock.wall(), parsed)
+    let ns = dur.ns
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000_000).to_u64()
+}
+
+/// Formats a u64 as lowercase 16-char hexadecimal string.
+pub fn hex_u64(val: u64) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    for idx in 0..16 {
+        let shift = (15 - idx) * 4
+        let nibble = (val >> shift) & 15
+        out.push_byte(hex_digits.byte(nibble))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Computes a deterministic 16-hex-char fingerprint for idempotency checks.
+pub fn fingerprint(text: str) -> str {
+    hex_u64(std.hash.fnv1a(text))
+}
+
+/// Generates a short prefixed ID like `ps_a1b2c3d4` or `pl_e5f60718`.
+pub fn short_id(prefix: str, seed_text: str) -> str needs { std.sys.Clock } {
+    let wall = std.time.wall_ns()
+    let combined = "$prefix:$seed_text:$wall"
+    let h = hex_u64(std.hash.fnv1a(combined))
+    let tail: view str = h[0..8]
+    "${prefix}_${tail}"
+}
+
+/// Sanitizes an arbitrary task name into a safe lowercase slug (a-z, 0-9, '-').
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash: bool = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? "task"
+    let trimmed = trim_dashes(s)
+    if trimmed.is_empty() { "task" } else { trimmed }
+}
+
+priv fn trim_dashes(s: str) -> str {
+    let end = s.len()
+    loop (e: u64 = end) {
+        if e == 0 { break "" }
+        if s.byte(e - 1) == '-' {
+            continue(e - 1)
+        }
+        let sub: view str = s[0..e]
+        break sub.to_owned()
+    }
+}
+
+/// Single-quote wraps a string safely for POSIX sh (`'...'` with `'\''` escaping).
+pub fn sh_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        if s.byte(i) == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(s.byte(i))
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// Validates a session/task name against safe identifier characters.
+/// Rejects `.`, `..`, leading `-` (CLI flag confusion), and path separators.
+pub fn validate_name(name: str) -> str fails { poseidon.types.PoseidonError } {
+    let t = name.trim()
+    if t.is_empty() || t.len() > 64 {
+        fail poseidon.types.err_fail("invalid_name", "session name must be 1..64 characters")
+    }
+    if t == "." || t == ".." || t.starts_with("-") || t.starts_with(".") || t.contains("..") {
+        fail poseidon.types.err_fail("invalid_name", "session name cannot be '.', '..', contain '..', or start with '-' or '.': $t")
+    }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if !ok {
+            fail poseidon.types.err_fail("invalid_name", "session name contains invalid characters: $t")
+        }
+    }
+    t
+}
+
+/// Returns true iff `id` is a safe path-segment session ID (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).
+pub fn is_safe_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    let first = id.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z')
+        || (first >= 'A' && first <= 'Z')
+        || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Strips embedded `userinfo@` credentials from an HTTP(S)/SSH URL so tokens never
+/// leak into `index.json`, `--json` output, or remote `.git/config`.
+/// Returns `(redacted_url, had_credentials)`.
+pub fn redact_url_credentials(url: str) -> (str, bool) {
+    let scheme_pos: Option<u64> = try {
+        Option<u64>.Some(url.find("://")?)
+    } catch {
+        NotFound { .. } => Option<u64>.None
+    }
+    let .Some(s_idx) = scheme_pos else {
+        return (url.clone(), false)
+    }
+    let auth_start = s_idx + 3
+    if auth_start >= url.len() {
+        return (url.clone(), false)
+    }
+    let after_scheme_v: view str = url[auth_start..]
+    let after_scheme = after_scheme_v.to_owned()
+    let slash_pos: u64 = try {
+        after_scheme.find("/")?
+    } catch {
+        NotFound { .. } => after_scheme.len()
+    }
+    let authority_v: view str = after_scheme[0..slash_pos]
+    let authority = authority_v.to_owned()
+    let at_pos: Option<u64> = try {
+        Option<u64>.Some(authority.find("@")?)
+    } catch {
+        NotFound { .. } => Option<u64>.None
+    }
+    let .Some(a_idx) = at_pos else {
+        return (url.clone(), false)
+    }
+    let scheme_prefix_v: view str = url[0..auth_start]
+    let host_and_rest_v: view str = after_scheme[(a_idx + 1)..]
+    let out: str = scheme_prefix_v.to_owned()
+    out.push(host_and_rest_v.to_owned())
+    (out, true)
+}
+
+/// Computes hourly cost in cents for a Boat VM size tier.
+pub fn estimated_vm_hourly_cents(vm_size: str, base_hour_cents: u64) -> u64 {
+    let base = if base_hour_cents == 0 { 4 } else { base_hour_cents }
+    match vm_size {
+        "small" => if base >= 2 { base / 2 } else { 2 },
+        "default" => base,
+        "large" => base * 2,
+        "xlarge" => 20,
+        _ => base,
+    }
+}
+
+/// Computes estimated total cents for `ttl_seconds` at `hourly_cents` (rounded up).
+pub fn estimated_ttl_cost_cents(ttl_seconds: u64, hourly_cents: u64) -> u64 {
+    if ttl_seconds == 0 || hourly_cents == 0 { return 0 }
+    (ttl_seconds * hourly_cents + 3599) / 3600
+}
+
+/// Truncates a string to at most `max_bytes` on a safe UTF-8 boundary, adding "...".
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3 {
+        let cut = s.floor_char_boundary(max_bytes)
+        let sub: view str = s[0..cut]
+        return sub.to_owned()
+    }
+    let cut = s.floor_char_boundary(max_bytes - 3)
+    let sub: view str = s[0..cut]
+    let out: str = sub.to_owned()
+    out.push("...")
+    out
+}
+
+test "parse_duration_seconds handles compound and bare durations" {
+    assert parse_duration_seconds("2h")? == 7200
+    assert parse_duration_seconds("30m")? == 1800
+    assert parse_duration_seconds("1h30m")? == 5400
+    assert parse_duration_seconds("90s")? == 90
+    assert parse_duration_seconds("120")? == 120
+    assert parse_duration_seconds("1d")? == 86400
+}
+
+test "format_duration and usd formatting" {
+    assert format_duration(45) == "45s"
+    assert format_duration(125) == "2m 5s"
+    assert format_duration(7200) == "2h"
+    assert format_duration(8100) == "2h 15m"
+    assert format_usd_cents(4) == "$0.04"
+    assert format_usd_cents(250) == "$2.50"
+}
+
+test "slugify and sh_quote" {
+    assert slugify("Fix Auth / OAuth2!") == "fix-auth-oauth2"
+    assert sh_quote("it's ok") == "'it'\\''s ok'"
+}
