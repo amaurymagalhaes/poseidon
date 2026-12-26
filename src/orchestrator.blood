@@ -3680,6 +3680,15 @@ pub fn build_dashboard_snapshot(
         account_limits: limits_opt,
         snapshots: idx.snapshots,
         batches: idx.batches,
+        profiles: poseidon.store.all_profiles(cfg),
+        provider: poseidon.services.ProviderService.provider_name(),
+        version: "0.3.0",
+        notify_enabled: cfg.notify.enabled,
+        notify_desktop: cfg.notify.desktop_toast,
+        notify_bell: cfg.notify.terminal_bell,
+        notify_webhook_configured: !cfg.notify.webhook_url.is_empty(),
+        notify_hook_configured: !cfg.notify.command_hook.is_empty(),
+        live_control: false,
     }
 }
 
@@ -3691,6 +3700,16 @@ pub struct DashboardOptions {
     pub port: u16 = 19090
     pub probe_metrics: bool = false
     pub open_browser: bool = false
+    pub json_mode: bool = false
+}
+
+/// Options for `poseidon app` (standalone interactive desktop window).
+@derive(Eq, Show)
+pub struct AppOptions {
+    pub port: u16 = 19090
+    pub probe_metrics: bool = false
+    pub open_window: bool = true
+    pub max_requests: u64 = 0
     pub json_mode: bool = false
 }
 
@@ -3718,12 +3737,154 @@ priv fn launch_browser_target(target: str) -> bool needs { std.sys.Process } {
     true
 }
 
+priv fn find_windows_app_browser() -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    ]
+    for c in candidates {
+        let found = std.sys.Fs.exists(c) catch {
+            std.sys.IoError { .. } => false
+        }
+        if found {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Launches Poseidon as a frameless/standalone desktop app window (no address bar or browser tabs)
+/// using Edge/Chrome `--app` mode with an isolated profile directory, falling back to default browser.
+pub fn launch_standalone_app_window(url: str, home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let profile_dir = std.path.join(home, "app-profile")
+    let _ = try {
+        std.sys.Fs.make_dir_all(profile_dir)?
+        0u64
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+
+    if std.os.target() is .Windows {
+        if find_windows_app_browser() is .Some(browser_exe) {
+            let b_b64 = std.enc.base64_str(browser_exe, std.enc.Base64.Standard)
+            let u_b64 = std.enc.base64_str("--app=$url", std.enc.Base64.Standard)
+            let p_b64 = std.enc.base64_str("--user-data-dir=$profile_dir", std.enc.Base64.Standard)
+            let ps_cmd = "$$e=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b_b64'));$$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$u_b64'));$$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$p_b64'));Start-Process -FilePath $$e -ArgumentList @($$a,$$d,'--window-size=1380,880','--class=PoseidonApp')"
+            let cmd = std.sys.command("powershell.exe")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-WindowStyle")
+            std.sys.arg(mut cmd, "Hidden")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, ps_cmd)
+            std.sys.timeout(mut cmd, 8_000_000_000)
+            let out_ok = try {
+                let _o = std.sys.Process.run_status(cmd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if out_ok { return true }
+        }
+        return launch_browser_target(url)
+    }
+
+    launch_browser_target(url)
+}
+
+priv fn mint_session_api_token(home: str) -> str needs { std.sys.Clock } {
+    let now = poseidon.util.now_rfc3339()
+    let a = poseidon.util.short_id("tok", "$home:$now")
+    let b = poseidon.util.fingerprint("$a:$now:poseidon-app")
+    "${a}_${b}"
+}
+
+/// 29. `poseidon app` — launches the standalone interactive Aquatic-Olympian Desktop App!
+pub fn cmd_app(
+    home: str,
+    opts: AppOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    if opts.json_mode && opts.max_requests == 0 {
+        fail poseidon.types.err_conflict(
+            "app_incompatible_with_json",
+            "`poseidon app` runs an interactive desktop app server; pass `--max-requests <N> --no-window` for bounded test runs or omit `--json`",
+            "app",
+        )
+    }
+
+    poseidon.store.ensure_store_dirs(home)?
+    let p = if opts.port == 0 { 19090u16 } else { opts.port }
+    let api_token = mint_session_api_token(home)
+    let bound_port: u16 = p
+    let opened: bool = false
+
+    poseidon.dashboard_server.serve_control_plane(
+        p,
+        opts.max_requests,
+        api_token,
+        { actual_p =>
+            bound_port = actual_p
+            if opts.open_window && !opts.json_mode {
+                opened = launch_standalone_app_window("http://127.0.0.1:$actual_p", home)
+            }
+        },
+        { probe_req =>
+            try {
+                let s = build_dashboard_snapshot(home, opts.probe_metrics || probe_req)?
+                Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Ok(
+                    poseidon.dashboard.DashboardSnapshot { live_control: true, ..s }
+                )
+            } catch {
+                e => Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Err(e)
+            }
+        },
+        { req_path, req_body =>
+            poseidon.app_api.handle_api_action(home, req_path, req_body, palette)
+        },
+    )?
+
+    let served_url = "http://127.0.0.1:$bound_port"
+    let payload = DashboardPayload {
+        output_path: "",
+        served_url: served_url.clone(),
+        opened,
+        sessions_count: 0,
+        external_vms_count: 0,
+        metrics_count: 0,
+    }
+    let env = ok_envelope("app", "Poseidon desktop app stopped cleanly ($served_url)", std.json.encode(payload), .None, .None)
+    let human: str = poseidon.theme.render_banner(palette, "Poseidon Desktop App Closed")
+    human.push("  Last URL   : ${palette.cyan(served_url)}\n")
+    CommandOutcome { envelope: env, human_text: human }
+}
+
 /// 21. `poseidon dashboard` — generates self-contained Aquatic-Olympian HTML console and optionally opens or serves it live.
 pub fn cmd_dashboard(
     home: str,
     opts: DashboardOptions,
     palette: poseidon.theme.Palette,
-) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
     if opts.serve && opts.json_mode {
         fail poseidon.types.err_conflict(
             "serve_incompatible_with_json",
@@ -3751,19 +3912,31 @@ pub fn cmd_dashboard(
     let served_url: str = ""
     if opts.serve {
         let p = if opts.port == 0 { 19090u16 } else { opts.port }
-        served_url = "http://127.0.0.1:$p"
-        if opts.open_browser && !opts.json_mode {
-            opened = launch_browser_target(served_url)
-        }
-        poseidon.dashboard_server.serve_loopback(p, 0, { =>
-            try {
-                Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Ok(
-                    build_dashboard_snapshot(home, opts.probe_metrics)?
-                )
-            } catch {
-                e => Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Err(e)
-            }
-        })?
+        let api_token = mint_session_api_token(home)
+        poseidon.dashboard_server.serve_control_plane(
+            p,
+            0,
+            api_token,
+            { actual_p =>
+                served_url = "http://127.0.0.1:$actual_p"
+                if opts.open_browser && !opts.json_mode {
+                    opened = launch_browser_target(served_url)
+                }
+            },
+            { probe_req =>
+                try {
+                    let s = build_dashboard_snapshot(home, opts.probe_metrics || probe_req)?
+                    Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Ok(
+                        poseidon.dashboard.DashboardSnapshot { live_control: true, ..s }
+                    )
+                } catch {
+                    e => Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>.Err(e)
+                }
+            },
+            { req_path, req_body =>
+                poseidon.app_api.handle_api_action(home, req_path, req_body, palette)
+            },
+        )?
     } else if opts.open_browser && !opts.json_mode {
         opened = launch_browser_target(target_path)
     }

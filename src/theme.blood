@@ -224,6 +224,7 @@ pub fn render_help(p: Palette) -> str {
     push_cmd_row(mut out, p, "profile (profiles)", "List, inspect, or create reusable Olympian sanctuary profiles")
     push_cmd_row(mut out, p, "budget (limits)", "Inspect or update VM concurrency, TTL & spend guardrails")
     push_cmd_row(mut out, p, "notify", "Inspect notification channels, history, or fire test alert")
+    push_cmd_row(mut out, p, "app (ui|gui)", "Launch standalone interactive Aquatic-Olympian desktop app")
     push_cmd_row(mut out, p, "dashboard", "Generate or serve the Aquatic-Olympian visual Fleet Console")
     push_cmd_row(mut out, p, "snapshot (save|list|share|rm)", "Save, list, share (bsh_...), or remove warm-start snapshots")
     push_cmd_row(mut out, p, "batch / queue (init|plan|run|status|list)", "Orchestrate dependency-ordered parallel VM DAG waves")

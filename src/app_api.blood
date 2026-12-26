@@ -1,0 +1,531 @@
+/// Interactive REST Control Plane API handler for the Poseidon Desktop App (`poseidon app`).
+/// Translates typed JSON POST actions from the local loopback web UI into validated
+/// `poseidon.orchestrator` calls and returns unified JSON responses with a fresh `DashboardSnapshot`.
+namespace poseidon.app_api
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiPlanReq {
+    pub name: str = ""
+    pub cwd: str = "."
+    pub source_mode: str = ""
+    pub base_ref: str = "HEAD"
+    pub vm_size: str = ""
+    pub ttl: str = ""
+    pub profile: str = ""
+    pub from_snapshot: str = ""
+    pub branch: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub auto_destroy_explicit: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiStartReq {
+    pub plan_id: str = ""
+    pub name: str = ""
+    pub cwd: str = "."
+    pub source_mode: str = ""
+    pub base_ref: str = "HEAD"
+    pub vm_size: str = ""
+    pub ttl: str = ""
+    pub profile: str = ""
+    pub from_snapshot: str = ""
+    pub branch: str = ""
+    pub message: str = ""
+    pub request_id: str = ""
+    pub auto_destroy_on_merge: bool = false
+    pub auto_destroy_explicit: bool = false
+    pub no_notify: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiSessionReq {
+    pub session: str = ""
+    pub exact: bool = false
+    pub ttl: str = ""
+    pub verify: bool = true
+    pub port: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiSendReq {
+    pub session: str = ""
+    pub message: str = ""
+    pub request_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiDestroyReq {
+    pub session: str = ""
+    pub confirm: str = ""
+    pub force: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiAdoptReq {
+    pub vm_id: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiReconcileReq {
+    pub session: str = ""
+    pub target_branch: str = ""
+    pub auto_destroy: bool = true
+    pub check_pr: bool = true
+    pub dry_run: bool = false
+    pub force: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiMetricsReq {
+    pub session: str = ""
+    pub all_remote: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiSnapSaveReq {
+    pub session: str = ""
+    pub name: str = ""
+    pub exact: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiSnapNameReq {
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiBatchReq {
+    pub manifest_json: str = ""
+    pub cwd: str = "."
+    pub concurrency: u64 = 0
+    pub auto_export: bool = true
+    pub auto_stop: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiNotifyTestReq {
+    pub title: str = ""
+    pub body: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiNotifyConfigReq {
+    pub enabled: Option<bool> = .None
+    pub desktop_toast: Option<bool> = .None
+    pub terminal_bell: Option<bool> = .None
+    pub webhook_url: str = ""
+    pub command_hook: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiBudgetReq {
+    pub max_concurrent_vms: Option<u64> = .None
+    pub default_ttl: str = ""
+    pub max_session_spend_cents: Option<u64> = .None
+}
+
+/// Unified JSON response envelope returned by every `POST /api/*` endpoint.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApiActionResponse {
+    pub ok: bool
+    pub command: str
+    pub exit_code: u8 = 0
+    pub message: str = ""
+    pub error_code: Option<str> = .None
+    pub next_action: Option<str> = .None
+    @std.Json(raw: true, omit_empty: true)
+    pub data: str = ""
+    pub snapshot: Option<poseidon.dashboard.DashboardSnapshot> = .None
+}
+
+/// Dispatches an authenticated loopback `POST /api/*` request through `poseidon.orchestrator`
+/// and returns `(http_status, json_body)`.
+pub fn handle_api_action(
+    home: str,
+    path: str,
+    body: str,
+    palette: poseidon.theme.Palette,
+) -> (str, str) needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
+    let raw_body = if body.trim().is_empty() { "{}" } else { body.trim() }
+
+    let res = try {
+        Result<poseidon.orchestrator.CommandOutcome, poseidon.types.PoseidonError>.Ok(
+            dispatch_action(home, path, raw_body, palette)?
+        )
+    } catch {
+        e => Result<poseidon.orchestrator.CommandOutcome, poseidon.types.PoseidonError>.Err(e)
+    }
+
+    let snap_opt: Option<poseidon.dashboard.DashboardSnapshot> = try {
+        let s = poseidon.orchestrator.build_dashboard_snapshot(home, false)?
+        .Some(poseidon.dashboard.DashboardSnapshot { live_control: true, ..s })
+    } catch {
+        poseidon.types.PoseidonError { .. } => .None
+    }
+
+    match res {
+        .Ok(out) => {
+            let env = out.envelope
+            let http_status = if env.ok {
+                "200 OK"
+            } else if env.exit_code == poseidon.types.EXIT_CONFLICT {
+                "409 Conflict"
+            } else if env.exit_code == poseidon.types.EXIT_INTERVENTION {
+                "422 Unprocessable Entity"
+            } else {
+                "400 Bad Request"
+            }
+            let payload = ApiActionResponse {
+                ok: env.ok,
+                command: env.command,
+                exit_code: env.exit_code,
+                message: env.message,
+                error_code: env.error_code,
+                next_action: env.next_action,
+                data: env.data,
+                snapshot: snap_opt,
+            }
+            (http_status, std.json.encode(payload))
+        },
+        .Err(err) => {
+            let http_status = if err.code == "not_found" {
+                "404 Not Found"
+            } else if err.exit_code == poseidon.types.EXIT_CONFLICT {
+                "409 Conflict"
+            } else if err.exit_code == poseidon.types.EXIT_INTERVENTION {
+                "422 Unprocessable Entity"
+            } else {
+                "400 Bad Request"
+            }
+            let next_opt: Option<str> = if err.next_action.is_empty() {
+                .None
+            } else {
+                .Some(err.next_action.clone())
+            }
+            let payload = ApiActionResponse {
+                ok: false,
+                command: path.clone(),
+                exit_code: err.exit_code,
+                message: err.message,
+                error_code: .Some(err.code),
+                next_action: next_opt,
+                data: "",
+                snapshot: snap_opt,
+            }
+            (http_status, std.json.encode(payload))
+        },
+    }
+}
+
+priv fn decode_req<T: std.Json>(body: str) -> T fails { poseidon.types.PoseidonError } {
+    std.json.decode<T>(body) catch {
+        std.json.Bad { at, expected, .. } => fail poseidon.types.err_fail(
+            "invalid_json",
+            "invalid JSON request body at byte $at (expected $expected)",
+        ),
+    }
+}
+
+priv fn parse_opt_ttl(raw: str) -> u64 fails { poseidon.types.PoseidonError } {
+    let t = raw.trim()
+    if t.is_empty() { return 0 }
+    poseidon.util.parse_duration_seconds(t)?
+}
+
+priv fn dispatch_action(
+    home: str,
+    path: str,
+    body: str,
+    palette: poseidon.theme.Palette,
+) -> poseidon.orchestrator.CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    if path == "/api/doctor" {
+        return poseidon.orchestrator.cmd_doctor(home, palette)?
+    }
+
+    if path == "/api/discover" {
+        return poseidon.orchestrator.cmd_discover(
+            home,
+            poseidon.orchestrator.DiscoverOptions {
+                command_name: "discover",
+                include_remote: true,
+                external_only: false,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/adopt" {
+        let req = decode_req<ApiAdoptReq>(body)?
+        return poseidon.orchestrator.cmd_discover(
+            home,
+            poseidon.orchestrator.DiscoverOptions {
+                command_name: "adopt",
+                include_remote: true,
+                external_only: false,
+                adopt_vm_id: req.vm_id,
+                adopt_name: req.name,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/sessions/plan" {
+        let req = decode_req<ApiPlanReq>(body)?
+        let ttl_s = parse_opt_ttl(req.ttl)?
+        return poseidon.orchestrator.cmd_plan(
+            home,
+            poseidon.orchestrator.PlanOptions {
+                name: req.name,
+                cwd: if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() },
+                source_mode: req.source_mode,
+                base_ref: if req.base_ref.trim().is_empty() { "HEAD" } else { req.base_ref.trim() },
+                vm_size: req.vm_size,
+                ttl_seconds: ttl_s,
+                ttl_explicit: !req.ttl.trim().is_empty(),
+                provider: "",
+                profile: req.profile,
+                from_snapshot: req.from_snapshot,
+                branch: req.branch,
+                auto_destroy_on_merge: req.auto_destroy_on_merge,
+                auto_destroy_explicit: req.auto_destroy_explicit || req.auto_destroy_on_merge,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/sessions/start" {
+        let req = decode_req<ApiStartReq>(body)?
+        let ttl_s = parse_opt_ttl(req.ttl)?
+        return poseidon.orchestrator.cmd_start(
+            home,
+            poseidon.orchestrator.StartOptions {
+                plan_id: req.plan_id,
+                name: req.name,
+                cwd: if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() },
+                source_mode: req.source_mode,
+                base_ref: if req.base_ref.trim().is_empty() { "HEAD" } else { req.base_ref.trim() },
+                vm_size: req.vm_size,
+                ttl_seconds: ttl_s,
+                ttl_explicit: !req.ttl.trim().is_empty(),
+                profile: req.profile,
+                from_snapshot: req.from_snapshot,
+                branch: req.branch,
+                message: req.message,
+                request_id: req.request_id,
+                auto_destroy_on_merge: req.auto_destroy_on_merge,
+                auto_destroy_explicit: req.auto_destroy_explicit || req.auto_destroy_on_merge,
+                no_notify: req.no_notify,
+                no_env: true,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/sessions/stop" {
+        let req = decode_req<ApiSessionReq>(body)?
+        return poseidon.orchestrator.cmd_stop(home, req.session, req.exact, palette)?
+    }
+
+    if path == "/api/sessions/resume" {
+        let req = decode_req<ApiSessionReq>(body)?
+        let ttl_s = parse_opt_ttl(req.ttl)?
+        return poseidon.orchestrator.cmd_resume(home, req.session, ttl_s, palette)?
+    }
+
+    if path == "/api/sessions/extend" {
+        let req = decode_req<ApiSessionReq>(body)?
+        let ttl_s = parse_opt_ttl(if req.ttl.trim().is_empty() { "1h" } else { req.ttl })?
+        return poseidon.orchestrator.cmd_extend(home, req.session, ttl_s, palette)?
+    }
+
+    if path == "/api/sessions/send" {
+        let req = decode_req<ApiSendReq>(body)?
+        return poseidon.orchestrator.cmd_send(home, req.session, req.message, req.request_id, palette)?
+    }
+
+    if path == "/api/sessions/status" {
+        let req = decode_req<ApiSessionReq>(body)?
+        return poseidon.orchestrator.cmd_status(home, req.session, true, palette)?
+    }
+
+    if path == "/api/sessions/export" {
+        let req = decode_req<ApiSessionReq>(body)?
+        return poseidon.orchestrator.cmd_export(home, req.session, "", req.verify, false, palette)?
+    }
+
+    if path == "/api/sessions/connect" {
+        let req = decode_req<ApiSessionReq>(body)?
+        return poseidon.orchestrator.cmd_connect(home, req.session, req.port, false, palette)?
+    }
+
+    if path == "/api/sessions/destroy" {
+        let req = decode_req<ApiDestroyReq>(body)?
+        return poseidon.orchestrator.cmd_destroy(home, req.session, req.confirm, req.force, palette)?
+    }
+
+    if path == "/api/reconcile" {
+        let req = decode_req<ApiReconcileReq>(body)?
+        return poseidon.orchestrator.cmd_reconcile(
+            home,
+            poseidon.orchestrator.ReconcileOptions {
+                session_key: req.session,
+                target_branch: req.target_branch,
+                auto_destroy: req.auto_destroy,
+                check_pr: req.check_pr,
+                dry_run: req.dry_run,
+                force: req.force,
+                no_notify: false,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/metrics/refresh" {
+        let req = decode_req<ApiMetricsReq>(body)?
+        return poseidon.orchestrator.cmd_metrics(home, req.session, req.all_remote, false, palette)?
+    }
+
+    if path == "/api/snapshots/save" {
+        let req = decode_req<ApiSnapSaveReq>(body)?
+        return poseidon.orchestrator.cmd_snapshot(home, "save", req.session, req.name, req.exact, palette)?
+    }
+
+    if path == "/api/snapshots/share" {
+        let req = decode_req<ApiSnapNameReq>(body)?
+        return poseidon.orchestrator.cmd_snapshot(home, "share", req.name, req.name, false, palette)?
+    }
+
+    if path == "/api/snapshots/delete" {
+        let req = decode_req<ApiSnapNameReq>(body)?
+        return poseidon.orchestrator.cmd_snapshot(home, "rm", req.name, req.name, false, palette)?
+    }
+
+    if path == "/api/batches/plan" || path == "/api/batches/run" {
+        let req = decode_req<ApiBatchReq>(body)?
+        if req.manifest_json.trim().is_empty() {
+            fail poseidon.types.err_fail("empty_manifest", "provide a batch DAG JSON manifest")
+        }
+        poseidon.store.ensure_store_dirs(home)?
+        let tmp_manifest = std.path.join(std.path.join(home, "logs"), "ui-batch-${poseidon.util.short_id("m", req.manifest_json)}.json")
+        std.sys.write_text(tmp_manifest, req.manifest_json) catch {
+            std.sys.IoError { path: ep, .. } => fail poseidon.types.err_fail("batch_write_error", "failed to stage manifest: $ep")
+        }
+        let eff_cwd = if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() }
+        if path == "/api/batches/plan" {
+            return poseidon.orchestrator.cmd_batch_plan(home, tmp_manifest, eff_cwd, req.concurrency, palette)?
+        }
+        return poseidon.orchestrator.cmd_batch_run(
+            home,
+            tmp_manifest,
+            poseidon.orchestrator.BatchRunOptions {
+                cwd: eff_cwd,
+                concurrency_override: req.concurrency,
+                auto_export: req.auto_export,
+                auto_stop: req.auto_stop,
+                dry_run: false,
+                wait_timeout_secs: 300,
+                wait_poll_secs: 2,
+                no_notify: false,
+            },
+            palette,
+        )?
+    }
+
+    if path == "/api/notify/test" {
+        let req = decode_req<ApiNotifyTestReq>(body)?
+        return poseidon.orchestrator.cmd_notify(
+            home,
+            "test",
+            req.title,
+            req.body,
+            "",
+            "",
+            .None,
+            .None,
+            .None,
+            palette,
+        )?
+    }
+
+    if path == "/api/notify/config" {
+        let req = decode_req<ApiNotifyConfigReq>(body)?
+        return poseidon.orchestrator.cmd_notify(
+            home,
+            "config",
+            "",
+            "",
+            req.webhook_url,
+            req.command_hook,
+            req.desktop_toast,
+            req.terminal_bell,
+            req.enabled,
+            palette,
+        )?
+    }
+
+    if path == "/api/notify/clear" {
+        return poseidon.orchestrator.cmd_notify(
+            home,
+            "clear",
+            "",
+            "",
+            "",
+            "",
+            .None,
+            .None,
+            .None,
+            palette,
+        )?
+    }
+
+    if path == "/api/budget/update" {
+        let req = decode_req<ApiBudgetReq>(body)?
+        let def_ttl: Option<u64> = if req.default_ttl.trim().is_empty() {
+            .None
+        } else {
+            .Some(parse_opt_ttl(req.default_ttl)?)
+        }
+        return poseidon.orchestrator.cmd_budget(
+            home,
+            req.max_concurrent_vms,
+            def_ttl,
+            req.max_session_spend_cents,
+            palette,
+        )?
+    }
+
+    fail poseidon.types.err_fail("not_found", "unknown API endpoint: $path")
+}

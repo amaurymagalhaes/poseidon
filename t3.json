@@ -4,6 +4,13 @@
   "defaultThreadEnvMode": "worktree",
   "scripts": [
     {
+      "name": "Poseidon: Open Desktop App",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p app\"",
+      "icon": "play",
+      "runOnWorktreeCreate": false,
+      "async": true
+    },
+    {
       "name": "Poseidon: Dashboard",
       "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p dashboard --open\"",
       "icon": "play",

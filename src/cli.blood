@@ -3,7 +3,7 @@
 /// and renders Aquatic-Olympian styled output for human terminals.
 namespace poseidon.cli
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// Parsed CLI invocation structure.
 @derive(Eq, Show)
@@ -70,7 +70,7 @@ priv fn is_value_flag(name: str) -> bool {
         | "target" | "title" | "body" | "webhook" | "url" | "cmd" | "hook"
         | "out" | "description" | "set-max-vms" | "set-default-ttl"
         | "set-max-cents" | "channel" | "concurrency" | "interval"
-        | "max-ticks" => true,
+        | "max-ticks" | "max-requests" => true,
         _ => false,
     }
 }
@@ -153,7 +153,7 @@ pub fn dispatch_with_services(
             let env = poseidon.orchestrator.ok_envelope(
                 "help",
                 "Poseidon CLI v$VERSION",
-                "{\"version\":\"$VERSION\",\"commands\":[\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"snapshot\",\"batch\",\"queue\",\"watch\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
+                "{\"version\":\"$VERSION\",\"commands\":[\"app\",\"ui\",\"gui\",\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"snapshot\",\"batch\",\"queue\",\"watch\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
                 .None,
                 .None,
             )
@@ -547,6 +547,23 @@ priv fn execute_command(
         let def_ttl: Option<u64> = if def_ttl_raw.is_empty() { .None } else { .Some(parse_opt_duration(def_ttl_raw)?) }
         let max_cents = parse_opt_u64(flag_str(p, "set-max-cents"), "set-max-cents")?
         return poseidon.orchestrator.cmd_budget(home, max_vms, def_ttl, max_cents, palette)?
+    }
+
+    if cmd == "app" || cmd == "ui" || cmd == "gui" {
+        let port_u64 = parse_opt_u64(flag_str(p, "port"), "port")? ?? 19090
+        let port_u16 = if port_u64 > 65535 { 19090u16 } else { port_u64.to_u16() }
+        let max_req = parse_opt_u64(flag_str(p, "max-requests"), "max-requests")? ?? 0
+        return poseidon.orchestrator.cmd_app(
+            home,
+            poseidon.orchestrator.AppOptions {
+                port: port_u16,
+                probe_metrics: has_flag(p, "metrics"),
+                open_window: !has_flag(p, "no-window") && !has_flag(p, "headless"),
+                max_requests: max_req,
+                json_mode,
+            },
+            palette,
+        )?
     }
 
     if cmd == "dashboard" {

@@ -1,0 +1,211 @@
+/// End-to-end integration tests for the Poseidon Desktop App interactive REST Control Plane API.
+namespace poseidon.app_api_tests
+
+priv fn setup_app_mock_execs(ms: std.sync.Shared<std.sync.Mutex<poseidon.provider.mock.MockState>>) {
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 --version",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "t3 0.16.0\n", stderr: "" },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 project add",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "{\"id\":\"proj_app\"}\n", stderr: "" },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 thread start",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "{\"threadId\":\"thr_app_1\",\"status\":\"running\",\"worktreePath\":\"/home/user/.t3/wt/ui-vm\"}\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 thread show",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "{\"threadId\":\"thr_app_1\",\"status\":\"completed\",\"lastMessage\":\"Done\",\"worktreePath\":\"/home/user/.t3/wt/ui-vm\"}\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "t3 thread send",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "{\"threadId\":\"thr_app_1\",\"status\":\"running\"}\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "POSEIDON_HEAD=",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "POSEIDON_HEAD=deadbeef1234567890abcdef1234567890abcdef\nPOSEIDON_DIGEST=1122334455667788\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n",
+            stderr: "",
+        },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "git rev-list --count",
+        poseidon.types.ExecResult { exit_code: 0, stdout: "1\n", stderr: "" },
+    )
+    poseidon.provider.mock.set_exec_response(
+        ms,
+        "CPU_PCT=",
+        poseidon.types.ExecResult {
+            exit_code: 0,
+            stdout: "CPU_PCT=42\nLOAD=0.80 0.70 0.60\nMEM_TOTAL_KB=8388608\nMEM_AVAIL_KB=4194304\nDISK_TOTAL_KB=41943040\nDISK_USED_KB=10485760\nUPTIME_SECS=1200\nPROCS=42\n",
+            stderr: "",
+        },
+    )
+}
+
+test "desktop app REST API handles full management lifecycle and returns live snapshots" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_app_api_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_app_mock_execs(ms)
+        poseidon.provider.mock.seed_external_vm(
+            ms,
+            poseidon.types.RemoteVm {
+                id: "bx_ext_ui_1",
+                provider: "boat",
+                name: "dashboard-sandbox",
+                state: "running",
+                vm_type: "default",
+                vcpu: 4,
+                memory_gb: 8,
+            },
+        )
+        let gs_raw = poseidon.merge.MockGitState.with_defaults("C:/repo/demo", "demo", "aaaa111122223333444455556666777788889999")
+        gs_raw.plan_info.has_remote = false
+        gs_raw.plan_info.current_branch = "main"
+        let gs = std.sync.Shared.new(std.sync.Mutex.new(move gs_raw))
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            // 1. Plan & Start via API
+            let (st_plan, body_plan) = poseidon.app_api.handle_api_action(
+                home,
+                "/api/sessions/plan",
+                "{\"name\":\"ui-vm\",\"sourceMode\":\"bundle\",\"ttl\":\"2h\",\"autoDestroyOnMerge\":true}",
+                pal,
+            )
+            assert st_plan == "200 OK"
+            let p_resp = std.json.decode<poseidon.app_api.ApiActionResponse>(body_plan)?
+            assert p_resp.ok
+            assert p_resp.snapshot is .Some(_)
+            let plan = std.json.decode<poseidon.types.PlanRecord>(p_resp.data)?
+
+            let (st_start, body_start) = poseidon.app_api.handle_api_action(
+                home,
+                "/api/sessions/start",
+                "{\"planId\":\"${plan.plan_id}\",\"message\":\"Build desktop UI\",\"requestId\":\"ui-req-1\"}",
+                pal,
+            )
+            assert st_start == "200 OK"
+            let s_resp = std.json.decode<poseidon.app_api.ApiActionResponse>(body_start)?
+            assert s_resp.ok
+            if s_resp.snapshot is .Some(snap) {
+                assert snap.live_control
+                assert snap.sessions.len() == 1
+                assert !snap.profiles.is_empty()
+            }
+
+            // 2. Connect, Send, Export, Metrics, Snapshot save/share/delete
+            let (st_conn, body_conn) = poseidon.app_api.handle_api_action(home, "/api/sessions/connect", "{\"session\":\"ui-vm\"}", pal)
+            assert st_conn == "200 OK"
+            assert body_conn.contains("127.0.0.1:")
+
+            let (st_send, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/send", "{\"session\":\"ui-vm\",\"message\":\"Polish CSS\"}", pal)
+            assert st_send == "200 OK"
+
+            let (st_met, body_met) = poseidon.app_api.handle_api_action(home, "/api/metrics/refresh", "{\"allRemote\":true}", pal)
+            assert st_met == "200 OK"
+            assert body_met.contains("\"cpuPct\":42")
+
+            let (st_snap, _) = poseidon.app_api.handle_api_action(home, "/api/snapshots/save", "{\"session\":\"ui-vm\",\"name\":\"ui-golden\",\"exact\":true}", pal)
+            assert st_snap == "200 OK"
+            let (st_share, body_share) = poseidon.app_api.handle_api_action(home, "/api/snapshots/share", "{\"name\":\"ui-golden\"}", pal)
+            assert st_share == "200 OK"
+            assert body_share.contains("bsh_")
+            let (st_sdel, _) = poseidon.app_api.handle_api_action(home, "/api/snapshots/delete", "{\"name\":\"ui-golden\"}", pal)
+            assert st_sdel == "200 OK"
+
+            // 3. Discover & Adopt external dashboard VM
+            let (st_disc, body_disc) = poseidon.app_api.handle_api_action(home, "/api/discover", "{}", pal)
+            assert st_disc == "200 OK"
+            assert body_disc.contains("bx_ext_ui_1")
+
+            let (st_adopt, body_adopt) = poseidon.app_api.handle_api_action(home, "/api/adopt", "{\"vmId\":\"bx_ext_ui_1\",\"name\":\"adopted-ui\"}", pal)
+            assert st_adopt == "200 OK"
+            assert body_adopt.contains("adopted-ui")
+
+            // 4. Budget, Notifications, Doctor, Batch plan
+            let (st_bud, _) = poseidon.app_api.handle_api_action(home, "/api/budget/update", "{\"maxConcurrentVms\":4,\"defaultTtl\":\"3h\",\"maxSessionSpendCents\":350}", pal)
+            assert st_bud == "200 OK"
+
+            let (st_ncfg, _) = poseidon.app_api.handle_api_action(home, "/api/notify/config", "{\"enabled\":true,\"desktopToast\":true,\"terminalBell\":false}", pal)
+            assert st_ncfg == "200 OK"
+
+            let (st_ntest, _) = poseidon.app_api.handle_api_action(home, "/api/notify/test", "{\"title\":\"Hello\",\"body\":\"World\"}", pal)
+            assert st_ntest == "200 OK"
+
+            let (st_doc, body_doc) = poseidon.app_api.handle_api_action(home, "/api/doctor", "{}", pal)
+            assert st_doc == "200 OK"
+            assert body_doc.contains("\"checks\"")
+
+            let manifest_escaped = "{\\\"name\\\":\\\"ui-wave\\\",\\\"tasks\\\":[{\\\"id\\\":\\\"t1\\\",\\\"prompt\\\":\\\"do it\\\"}]}"
+            let (st_bplan, body_bplan) = poseidon.app_api.handle_api_action(home, "/api/batches/plan", "{\"manifestJson\":\"$manifest_escaped\",\"concurrency\":2}", pal)
+            assert st_bplan == "200 OK"
+            assert body_bplan.contains("ui-wave")
+
+            // 5. Export guard while running -> Refresh status -> Export, Stop, Resume, Extend, Reconcile, and Guarded Destroy
+            let (st_busy_exp, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/export", "{\"session\":\"ui-vm\",\"verify\":true}", pal)
+            assert st_busy_exp == "409 Conflict"
+
+            let (st_stat, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/status", "{\"session\":\"ui-vm\"}", pal)
+            assert st_stat == "200 OK"
+
+            let (st_exp, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/export", "{\"session\":\"ui-vm\",\"verify\":true}", pal)
+            assert st_exp == "200 OK"
+
+            let (st_stop, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/stop", "{\"session\":\"ui-vm\"}", pal)
+            assert st_stop == "200 OK"
+
+            let (st_res, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/resume", "{\"session\":\"ui-vm\",\"ttl\":\"1h\"}", pal)
+            assert st_res == "200 OK"
+
+            let (st_ext, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/extend", "{\"session\":\"ui-vm\",\"ttl\":\"2h\"}", pal)
+            assert st_ext == "200 OK"
+
+            let (st_rec, _) = poseidon.app_api.handle_api_action(home, "/api/reconcile", "{\"autoDestroy\":false,\"checkPr\":false}", pal)
+            assert st_rec == "200 OK"
+
+            // Wrong confirmation must be rejected (422)!
+            let (st_bad_del, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/destroy", "{\"session\":\"ui-vm\",\"confirm\":\"wrong\"}", pal)
+            assert st_bad_del == "422 Unprocessable Entity"
+
+            // Exact confirmation succeeds!
+            let (st_del, _) = poseidon.app_api.handle_api_action(home, "/api/sessions/destroy", "{\"session\":\"ui-vm\",\"confirm\":\"ui-vm\"}", pal)
+            assert st_del == "200 OK"
+
+            // Unknown endpoint returns 404
+            let (st_404, _) = poseidon.app_api.handle_api_action(home, "/api/nonexistent", "{}", pal)
+            assert st_404 == "404 Not Found"
+        }
+    }
+}

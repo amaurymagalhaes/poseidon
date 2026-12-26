@@ -1,23 +1,120 @@
-/// Lightweight, zero-dependency loopback HTTP server for the Aquatic-Olympian Dashboard.
-/// Strictly binds 127.0.0.1 (never public interfaces) and serves `/` (HTML) + `/api/snapshot` (JSON).
+/// Lightweight, zero-dependency loopback HTTP/1.1 Control Plane Server for the Poseidon Desktop App.
+/// Strictly binds `127.0.0.1` (never public interfaces), guards against DNS rebinding (`Host`)
+/// and cross-site request forgery (`X-Poseidon-Token` + `Origin`), and serves both the
+/// Aquatic-Olympian UI (`/`, `/icon.svg`, `/manifest.webmanifest`) and full REST management API (`/api/*`).
 namespace poseidon.dashboard_server
 
-/// Parses the request path from the first line of an HTTP/1.x request.
-pub fn parse_http_request_path(raw: str) -> str {
-    let lines = raw.lines()
-    if lines.is_empty() { return "/" }
-    let first = lines[0].trim()
-    let parts = first.split(" ")
-    if parts.len() < 2 { return "/" }
-    let target = parts[1].trim()
-    let q = target.find("?") catch {
-        NotFound { .. } => return target.clone()
-    }
-    let path_only: view str = target[0..q]
-    path_only.to_owned()
+priv const MAX_HEADER_BYTES: u64 = 16_384
+priv const MAX_BODY_BYTES: u64 = 262_144
+
+/// Parsed HTTP/1.1 request carrying method, path, query, security headers, and body.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str = "GET"
+    pub path: str = "/"
+    pub query: str = ""
+    pub host: str = ""
+    pub origin: str = ""
+    pub token: str = ""
+    pub content_length: u64 = 0
+    pub body: str = ""
 }
 
-/// Builds a complete HTTP/1.1 response with Content-Length and safe headers.
+/// Outcome of routing one HTTP control-plane request.
+@derive(Eq, Show)
+pub struct RouteResult {
+    pub response: str
+    pub should_shutdown: bool = false
+}
+
+/// Parses the request path from the first line of an HTTP/1.x request (legacy helper).
+pub fn parse_http_request_path(raw: str) -> str {
+    let req = parse_http_request(raw)
+    req.path
+}
+
+/// Parses an HTTP/1.1 request string into method, path, query, headers, and body.
+pub fn parse_http_request(raw: str) -> HttpRequest {
+    let req = HttpRequest {}
+    if raw.is_empty() { return req }
+
+    let (head_str, body_str) = split_http_head_body(raw)
+    req.body = body_str
+
+    let lines = head_str.lines()
+    if lines.is_empty() { return req }
+
+    let first = lines[0].trim()
+    let parts = first.split(" ")
+    if parts.len() >= 1 && !parts[0].trim().is_empty() {
+        req.method = ascii_upper(parts[0].trim())
+    }
+    if parts.len() >= 2 {
+        let target = parts[1].trim()
+        let q_opt: Option<u64> = try {
+            Option<u64>.Some(target.find("?")?)
+        } catch {
+            NotFound { .. } => Option<u64>.None
+        }
+        match q_opt {
+            .Some(q) => {
+                let p_v: view str = target[0..q]
+                let p_owned = p_v.to_owned()
+                let q_v: view str = target[(q + 1)..]
+                let q_owned = q_v.to_owned()
+                req.path = p_owned
+                req.query = q_owned
+            },
+            .None => {
+                req.path = target.clone()
+            },
+        }
+    }
+
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon_opt: Option<u64> = try {
+            Option<u64>.Some(line.find(":")?)
+        } catch {
+            NotFound { .. } => Option<u64>.None
+        }
+        if colon_opt is .Some(ci) {
+            let k_v: view str = line[0..ci]
+            let key = ascii_lower(k_v.to_owned().trim())
+            let v_v: view str = line[(ci + 1)..]
+            let val = v_v.to_owned().trim()
+            if key == "host" {
+                req.host = val
+            } else if key == "origin" {
+                req.origin = val
+            } else if key == "x-poseidon-token" {
+                req.token = val
+            } else if key == "content-length" {
+                req.content_length = std.num.parse_u64(val) catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => MAX_BODY_BYTES + 1,
+                }
+            }
+        }
+    }
+    req
+}
+
+/// Checks whether a query string contains a specific boolean parameter set to `1` or `true`.
+pub fn query_has_truthy(query: str, key: str) -> bool {
+    if query.is_empty() { return false }
+    let pairs = query.split("&")
+    for p in pairs {
+        let trimmed = p.trim()
+        if trimmed == key || trimmed == "${key}=1" || trimmed == "${key}=true" {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a complete HTTP/1.1 response with Content-Length and strict local security headers.
 pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     let body_len = body.len()
     let resp: str = "HTTP/1.1 $status\r\n"
@@ -25,63 +122,200 @@ pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     resp.push("Content-Length: $body_len\r\n")
     resp.push("Cache-Control: no-store\r\n")
     resp.push("X-Content-Type-Options: nosniff\r\n")
+    resp.push("X-Frame-Options: DENY\r\n")
+    resp.push("Referrer-Policy: no-referrer\r\n")
     resp.push("Connection: close\r\n")
     resp.push("\r\n")
     resp.push(body)
     resp
 }
 
-/// Routes a single HTTP path against a live snapshot supplier callback.
+/// Validates loopback `Host`, `Origin`, and per-launch CSRF `X-Poseidon-Token` for security.
+pub fn validate_loopback_request(req: HttpRequest, api_token: str) -> Option<str> {
+    if !req.host.is_empty() && !is_loopback_host(req.host) {
+        return .Some("forbidden host header (loopback only)")
+    }
+    if req.method == "POST" || req.method == "PUT" || req.method == "DELETE" {
+        if !req.origin.is_empty() && !is_loopback_origin(req.origin) {
+            return .Some("forbidden cross-origin request")
+        }
+        if !api_token.is_empty() && req.token != api_token {
+            return .Some("missing or invalid X-Poseidon-Token")
+        }
+    }
+    .None
+}
+
+/// Routes a legacy read-only HTTP path against a live snapshot supplier callback.
 pub fn route_dashboard_request(
     path: str,
     build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
 ) -> str {
-    if path == "/api/snapshot" || path == "/api/state" {
-        return match build_snapshot() {
+    let req = HttpRequest { method: "GET", path: path.clone() }
+    let res = route_control_request(
+        req,
+        "",
+        { _probe => build_snapshot() },
+        { _p, _b => ("404 Not Found", "{\"ok\":false,\"message\":\"Not found\"}") },
+    )
+    res.response
+}
+
+/// Routes a full HTTP/1.1 request across UI assets, snapshot polling, shutdown, and API mutations.
+pub fn route_control_request(
+    req: HttpRequest,
+    api_token: str,
+    build_snapshot: (bool) -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+    handle_api: (str, str) -> (str, str),
+) -> RouteResult {
+    if validate_loopback_request(req, api_token) is .Some(reason) {
+        let body = "{\"ok\":false,\"errorCode\":\"forbidden\",\"message\":${std.json.encode(reason)}}"
+        return RouteResult {
+            response: build_http_response("403 Forbidden", "application/json; charset=utf-8", body),
+            should_shutdown: false,
+        }
+    }
+
+    if req.method == "OPTIONS" {
+        return RouteResult {
+            response: build_http_response("204 No Content", "text/plain; charset=utf-8", ""),
+            should_shutdown: false,
+        }
+    }
+
+    if req.method == "GET" && req.path == "/health" {
+        return RouteResult {
+            response: build_http_response(
+                "200 OK",
+                "application/json; charset=utf-8",
+                "{\"ok\":true,\"service\":\"poseidon-dashboard\",\"liveControl\":true}",
+            ),
+            should_shutdown: false,
+        }
+    }
+
+    if req.method == "GET" && req.path == "/icon.svg" {
+        return RouteResult {
+            response: build_http_response(
+                "200 OK",
+                "image/svg+xml; charset=utf-8",
+                poseidon.dashboard.trident_icon_svg(),
+            ),
+            should_shutdown: false,
+        }
+    }
+
+    if req.method == "GET" && req.path == "/manifest.webmanifest" {
+        let manifest = "{\"name\":\"Poseidon · Olympus Fleet Console\",\"short_name\":\"Poseidon\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#050E17\",\"theme_color\":\"#050E17\",\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
+        return RouteResult {
+            response: build_http_response("200 OK", "application/manifest+json; charset=utf-8", manifest),
+            should_shutdown: false,
+        }
+    }
+
+    if req.method == "GET" && (req.path == "/api/snapshot" || req.path == "/api/state") {
+        let probe = query_has_truthy(req.query, "probe")
+        let resp = match build_snapshot(probe) {
             .Ok(snap) => build_http_response("200 OK", "application/json; charset=utf-8", std.json.encode(snap)),
             .Err(err) => {
                 let err_json = "{\"ok\":false,\"error\":${std.json.encode(err.message)}}"
                 build_http_response("500 Internal Server Error", "application/json; charset=utf-8", err_json)
             },
         }
+        return RouteResult { response: resp, should_shutdown: false }
     }
-    if path == "/health" {
-        return build_http_response("200 OK", "application/json; charset=utf-8", "{\"ok\":true,\"service\":\"poseidon-dashboard\"}")
-    }
-    if path == "/" || path == "/index.html" {
-        return match build_snapshot() {
+
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        let resp = match build_snapshot(false) {
             .Ok(snap) => {
-                let html = poseidon.dashboard.render_dashboard_html(snap)
+                let html = poseidon.dashboard.render_dashboard_html_with_token(snap, api_token)
                 build_http_response("200 OK", "text/html; charset=utf-8", html)
             },
             .Err(err) => {
-                build_http_response("500 Internal Server Error", "text/plain; charset=utf-8", "Poseidon dashboard error: ${err.message}")
+                build_http_response(
+                    "500 Internal Server Error",
+                    "text/plain; charset=utf-8",
+                    "Poseidon dashboard error: ${err.message}",
+                )
             },
         }
+        return RouteResult { response: resp, should_shutdown: false }
     }
-    build_http_response("404 Not Found", "text/plain; charset=utf-8", "Not found")
+
+    if req.method == "POST" && req.path == "/api/app/shutdown" {
+        let body = "{\"ok\":true,\"command\":\"shutdown\",\"message\":\"Poseidon desktop app shutting down\"}"
+        return RouteResult {
+            response: build_http_response("200 OK", "application/json; charset=utf-8", body),
+            should_shutdown: true,
+        }
+    }
+
+    if req.method == "POST" && req.path.starts_with("/api/") {
+        let (status, json_body) = handle_api(req.path, req.body)
+        return RouteResult {
+            response: build_http_response(status, "application/json; charset=utf-8", json_body),
+            should_shutdown: false,
+        }
+    }
+
+    RouteResult {
+        response: build_http_response("404 Not Found", "text/plain; charset=utf-8", "Not found"),
+        should_shutdown: false,
+    }
 }
 
-/// Serves the Aquatic-Olympian dashboard on `127.0.0.1:<port>` for up to `max_requests`
-/// (0 = serve indefinitely until interrupted).
+/// Legacy loopback server helper kept compatible for read-only callers/tests.
 pub fn serve_loopback(
     port: u16,
     max_requests: u64,
     build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
 ) needs { std.sys.Net, std.sys.Stdio } fails { poseidon.types.PoseidonError } {
-    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
-        std.sys.IoError { path, .. } => fail poseidon.types.err_fail(
-            "dashboard_bind_failed",
-            "failed to bind loopback dashboard on 127.0.0.1:$port ($path)",
-        )
+    serve_control_plane(
+        port,
+        max_requests,
+        "",
+        { _p => },
+        { _probe => build_snapshot() },
+        { _p, _b => ("404 Not Found", "{\"ok\":false,\"message\":\"Read-only server\"}") },
+    )?
+}
+
+/// Starts the full loopback HTTP/1.1 Control Plane on `127.0.0.1:<port>` (auto-falling back
+/// to an ephemeral free port if `<port>` is already occupied), invokes `on_ready(actual_port)`
+/// once bound, and serves UI + REST API requests until `max_requests` or `POST /api/app/shutdown`.
+pub fn serve_control_plane(
+    port: u16,
+    max_requests: u64,
+    api_token: str,
+    on_ready: (u16) -> (),
+    build_snapshot: (bool) -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+    handle_api: (str, str) -> (str, str),
+) needs { std.sys.Net, std.sys.Stdio } fails { poseidon.types.PoseidonError } {
+    let primary_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(primary_addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => {
+            if port == 0 {
+                fail poseidon.types.err_fail(
+                    "dashboard_bind_failed",
+                    "failed to bind loopback control plane on 127.0.0.1",
+                )
+            }
+            let fallback_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+            std.sys.Net.listen(fallback_addr, std.sys.ListenOptions {}) catch {
+                std.sys.IoError { path, .. } => fail poseidon.types.err_fail(
+                    "dashboard_bind_failed",
+                    "failed to bind loopback control plane on 127.0.0.1:$port or ephemeral port ($path)",
+                )
+            }
+        }
     }
     defer std.sys.Net.close_quiet(move listener)
 
     let actual_port = std.sys.Net.local_port(listener) catch {
         std.sys.IoError { .. } => port
     }
-    std.sys.Stdio.eprintln("Ψ Poseidon Olympus Dashboard live at http://127.0.0.1:$actual_port (Ctrl+C to stop)")
+    std.sys.Stdio.eprintln("Ψ Poseidon Olympus App live at http://127.0.0.1:$actual_port (Ctrl+C or Quit button to stop)")
+    on_ready(actual_port)
 
     loop (served: u64 = 0) {
         if max_requests > 0 && served >= max_requests {
@@ -90,36 +324,184 @@ pub fn serve_loopback(
         let conn = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => break
         }
-        handle_connection(move conn, build_snapshot)
+        let should_stop = handle_connection(move conn, api_token, build_snapshot, handle_api)
+        if should_stop {
+            break
+        }
         continue(served + 1)
     }
 }
 
 priv fn handle_connection(
     move conn: std.os.Fd,
-    build_snapshot: () -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
-) needs { std.sys.Net } {
+    api_token: str,
+    build_snapshot: (bool) -> Result<poseidon.dashboard.DashboardSnapshot, poseidon.types.PoseidonError>,
+    handle_api: (str, str) -> (str, str),
+) -> bool needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move conn)
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let read_n = std.sys.Net.recv_upto(conn, mut buf, 8192) catch {
+
+    let raw_buf = std.bytes.Bytes.with_capacity(4096)
+    let first_n = std.sys.Net.recv_upto(conn, mut raw_buf, 16_384) catch {
         std.sys.IoError { .. } => 0
     }
-    if read_n == 0 { return }
-    let req_text = buf.to_str() ?? ""
-    let path = parse_http_request_path(req_text)
-    let response = route_dashboard_request(path, build_snapshot)
+    if first_n == 0 { return false }
+
+    // Ensure complete HTTP headers + full Content-Length body are received (important for POST JSON!)
+    let acc_str = raw_buf.to_str() ?? ""
+    let hdr_end = find_header_end(acc_str)
+    let total_reads: u64 = 0
+    while hdr_end is .None && acc_str.len() < MAX_HEADER_BYTES && total_reads < 16 {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = std.sys.Net.recv_upto(conn, mut chunk, 4096) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { break }
+        acc_str.push(chunk.to_str() ?? "")
+        hdr_end = find_header_end(acc_str)
+        total_reads += 1
+    }
+
+    let req_preview = parse_http_request(acc_str)
+    if req_preview.content_length > MAX_BODY_BYTES {
+        let resp_413 = build_http_response(
+            "413 Payload Too Large",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"errorCode\":\"payload_too_large\",\"message\":\"request body exceeds 256 KB limit\"}",
+        )
+        let _ = try {
+            std.sys.Net.send(conn, resp_413)?
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        return false
+    }
+
+    if hdr_end is .Some((body_start, _sep)) {
+        let target_len = body_start + req_preview.content_length
+        let body_reads: u64 = 0
+        while acc_str.len() < target_len && body_reads < 64 {
+            let need = target_len - acc_str.len()
+            let cap = if need > 16_384 { 16_384 } else { need }
+            let chunk = std.bytes.Bytes.with_capacity(cap)
+            let n = std.sys.Net.recv_upto(conn, mut chunk, cap) catch {
+                std.sys.IoError { .. } => 0
+            }
+            if n == 0 { break }
+            acc_str.push(chunk.to_str() ?? "")
+            body_reads += 1
+        }
+    }
+
+    let req = parse_http_request(acc_str)
+    let routed = route_control_request(req, api_token, build_snapshot, handle_api)
     let _ = try {
-        std.sys.Net.send(conn, response)?
+        std.sys.Net.send(conn, routed.response)?
         0u64
     } catch {
         std.sys.IoError { .. } => 0u64
     }
+    routed.should_shutdown
+}
+
+priv fn find_header_end(raw: str) -> Option<(u64, u64)> {
+    let crlf_opt: Option<u64> = try {
+        Option<u64>.Some(raw.find("\r\n\r\n")?)
+    } catch {
+        NotFound { .. } => Option<u64>.None
+    }
+    if crlf_opt is .Some(i) {
+        return .Some((i + 4, 4))
+    }
+    let lf_opt: Option<u64> = try {
+        Option<u64>.Some(raw.find("\n\n")?)
+    } catch {
+        NotFound { .. } => Option<u64>.None
+    }
+    if lf_opt is .Some(j) {
+        return .Some((j + 2, 2))
+    }
+    .None
+}
+
+priv fn split_http_head_body(raw: str) -> (str, str) {
+    match find_header_end(raw) {
+        .Some((body_start, sep)) => {
+            let head_end = body_start - sep
+            let h_v: view str = raw[0..head_end]
+            let h_owned = h_v.to_owned()
+            let b_v: view str = raw[body_start..]
+            let b_owned = b_v.to_owned()
+            (h_owned, b_owned)
+        },
+        .None => (raw.clone(), ""),
+    }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let low = ascii_lower(host.trim())
+    low == "127.0.0.1"
+        || low.starts_with("127.0.0.1:")
+        || low == "localhost"
+        || low.starts_with("localhost:")
+        || low == "[::1]"
+        || low.starts_with("[::1]:")
+}
+
+priv fn is_loopback_origin(origin: str) -> bool {
+    let low = ascii_lower(origin.trim())
+    low == "http://127.0.0.1"
+        || low.starts_with("http://127.0.0.1:")
+        || low == "http://localhost"
+        || low.starts_with("http://localhost:")
+        || low == "http://[::1]"
+        || low.starts_with("http://[::1]:")
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
 }
 
 test "parse_http_request_path extracts clean path without query" {
     assert parse_http_request_path("GET /api/snapshot?t=123 HTTP/1.1\r\nHost: 127.0.0.1\r\n") == "/api/snapshot"
     assert parse_http_request_path("GET / HTTP/1.1\r\n") == "/"
     assert parse_http_request_path("") == "/"
+}
+
+test "parse_http_request extracts POST method, query, security headers, content-length, and JSON body" {
+    let raw = "POST /api/sessions/stop?probe=1 HTTP/1.1\r\nHost: 127.0.0.1:19090\r\nOrigin: http://127.0.0.1:19090\r\nX-Poseidon-Token: tok_abc123\r\nContent-Length: 18\r\n\r\n{\"session\":\"auth\"}"
+    let req = parse_http_request(raw)
+    assert req.method == "POST"
+    assert req.path == "/api/sessions/stop"
+    assert req.query == "probe=1"
+    assert query_has_truthy(req.query, "probe")
+    assert req.host == "127.0.0.1:19090"
+    assert req.origin == "http://127.0.0.1:19090"
+    assert req.token == "tok_abc123"
+    assert req.content_length == 18
+    assert req.body == "{\"session\":\"auth\"}"
 }
 
 test "route_dashboard_request serves html, snapshot json, health, and 404" {
@@ -148,4 +530,55 @@ test "route_dashboard_request serves html, snapshot json, health, and 404" {
 
     let r_404 = route_dashboard_request("/unknown", { => .Ok(empty_snap.clone()) })
     assert r_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+}
+
+test "control plane security blocks DNS rebinding Host, cross-origin POST, and missing CSRF token" {
+    let empty_snap = poseidon.dashboard.DashboardSnapshot {
+        generated_at: "2026-12-25T23:00:00Z",
+        sessions: [],
+        discovered: [],
+        metrics: [],
+        metrics_history: Map.new(),
+        notifications: [],
+        budget_policy: poseidon.types.BudgetPolicy {},
+        account_limits: .None,
+    }
+    let token = "ps_tok_secret99"
+
+    // 1. DNS rebinding host rejected
+    let evil_host = HttpRequest { method: "GET", path: "/api/snapshot", host: "evil.attacker.com:19090" }
+    let res_host = route_control_request(evil_host, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_host.response.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+    // 2. Cross-origin POST rejected even with token
+    let evil_orig = HttpRequest { method: "POST", path: "/api/reconcile", host: "127.0.0.1:19090", origin: "https://evil.site", token: token.clone() }
+    let res_orig = route_control_request(evil_orig, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_orig.response.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+    // 3. POST missing CSRF token rejected
+    let no_tok = HttpRequest { method: "POST", path: "/api/reconcile", host: "127.0.0.1:19090", origin: "http://127.0.0.1:19090", token: "" }
+    let res_tok = route_control_request(no_tok, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_tok.response.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+    // 4. Valid POST succeeds & icon/manifest/shutdown work
+    let ok_post = HttpRequest { method: "POST", path: "/api/discover", host: "127.0.0.1:19090", origin: "http://127.0.0.1:19090", token: token.clone(), body: "{}" }
+    let res_ok = route_control_request(ok_post, token, { _p => .Ok(empty_snap.clone()) }, { p, _b => ("200 OK", "{\"called\":\"$p\"}") })
+    assert res_ok.response.starts_with("HTTP/1.1 200 OK\r\n")
+    assert res_ok.response.contains("/api/discover")
+    assert !res_ok.should_shutdown
+
+    let shut_req = HttpRequest { method: "POST", path: "/api/app/shutdown", host: "127.0.0.1:19090", origin: "http://127.0.0.1:19090", token: token.clone() }
+    let res_shut = route_control_request(shut_req, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_shut.response.starts_with("HTTP/1.1 200 OK\r\n")
+    assert res_shut.should_shutdown
+
+    let icon_req = HttpRequest { method: "GET", path: "/icon.svg", host: "127.0.0.1:19090" }
+    let res_icon = route_control_request(icon_req, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_icon.response.contains("image/svg+xml")
+    assert res_icon.response.contains("<svg")
+
+    let man_req = HttpRequest { method: "GET", path: "/manifest.webmanifest", host: "127.0.0.1:19090" }
+    let res_man = route_control_request(man_req, token, { _p => .Ok(empty_snap.clone()) }, { _p, _b => ("200 OK", "{}") })
+    assert res_man.response.contains("application/manifest+json")
+    assert res_man.response.contains("\"display\":\"standalone\"")
 }
