@@ -3682,7 +3682,8 @@ pub fn build_dashboard_snapshot(
         batches: idx.batches,
         profiles: poseidon.store.all_profiles(cfg),
         provider: poseidon.services.ProviderService.provider_name(),
-        version: "0.5.0",
+        recent_repos: recent_repo_roots(idx),
+        version: poseidon.cli.VERSION,
         notify_enabled: cfg.notify.enabled,
         notify_desktop: cfg.notify.desktop_toast,
         notify_bell: cfg.notify.terminal_bell,
@@ -3690,6 +3691,32 @@ pub fn build_dashboard_snapshot(
         notify_hook_configured: !cfg.notify.command_hook.is_empty(),
         live_control: false,
     }
+}
+
+/// Distinct repository folders from recorded plans and sessions, most recent first (max 8).
+priv fn recent_repo_roots(idx: poseidon.types.IndexState) -> Vec<str> {
+    let stamped: Vec<(str, str)> = []
+    for i in 0..idx.plans.len() {
+        stamped.push((idx.plans[i].created_at.clone(), idx.plans[i].repo_root.clone()))
+    }
+    for i in 0..idx.sessions.len() {
+        stamped.push((idx.sessions[i].created_at.clone(), idx.sessions[i].repo_root.clone()))
+    }
+    let roots: Vec<str> = []
+    while !stamped.is_empty() && roots.len() < 8 {
+        let newest: u64 = 0
+        for i in 1..stamped.len() {
+            let (at, _) = stamped[i].clone()
+            let (best, _) = stamped[newest].clone()
+            if at > best { newest = i }
+        }
+        let (_, root) = stamped.remove(newest) ?? ("", "")
+        // Adopted VMs record "." because they have no local checkout.
+        if !root.is_empty() && root != "." && !roots.contains(root) {
+            roots.push(root)
+        }
+    }
+    roots
 }
 
 /// Options for `poseidon dashboard`.

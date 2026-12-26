@@ -54,6 +54,21 @@ try {
         }
     }
 
+    # One version, three manifests: refuse to build when they drift apart
+    $versions = [ordered]@{
+        "src\cli.blood"      = 'VERSION: str = "([^"]+)"'
+        "package.blood"      = 'version: "([^"]+)"'
+        "desktop\Cargo.toml" = '(?m)^version = "([^"]+)"'
+    }
+    $found = foreach ($file in $versions.Keys) {
+        $m = [regex]::Match((Get-Content -Raw -LiteralPath $file), $versions[$file])
+        if (-not $m.Success) { throw "No version found in $file" }
+        [pscustomobject]@{ File = $file; Version = $m.Groups[1].Value }
+    }
+    if (@($found.Version | Select-Object -Unique).Count -ne 1) {
+        throw "Version mismatch: $(($found | ForEach-Object { "$($_.File) $($_.Version)" }) -join ', ')"
+    }
+
     Write-Host "[Poseidon] Checking sources..." -ForegroundColor Cyan
     blood check
     if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit code $LASTEXITCODE" }

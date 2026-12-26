@@ -421,8 +421,23 @@ pub fn parse_boat_limits_json(json_text: str) -> poseidon.types.AccountLimits fa
         }
     }
 
+    let unavailable_sizes: Vec<str> = []
+    if root.get_view("machineTypes") is .Some(mv) {
+        if mv.is_array() {
+            for i in 0..mv.len() {
+                if mv.at_view(i) is .Some(item) {
+                    let size = str_field(item, "type", "")
+                    if !size.is_empty() && !bool_field(item, "available", true) {
+                        unavailable_sizes.push(size)
+                    }
+                }
+            }
+        }
+    }
+
     poseidon.types.AccountLimits {
         provider: "boat",
+        unavailable_sizes,
         active_sandboxes,
         max_active_sandboxes,
         can_start,

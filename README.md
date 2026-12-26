@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml"><img src="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.5.0-163643" alt="v0.5.0">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/github/v/tag/amaurymagalhaes/poseidon?label=version&color=163643" alt="Latest version"></a>
   <img src="https://img.shields.io/badge/lang-Blood%20v0.0.23-22D3EE" alt="Blood v0.0.23">
 </p>
 
@@ -48,7 +48,7 @@ pwsh -File scripts/build.ps1 -SkipLint
 
 This runs `blood check`, `blood test` (100+ native unit, conformance, security, and end-to-end tests), and compiles the native release binary to `target/poseidon.exe`. Continuous verification on both Linux x64 and Windows x64 runs via [ci.yml](.github/workflows/ci.yml).
 
-### Native Desktop App (Win32 + WebView2 — v0.4.0)
+### Native Desktop App (Win32 + WebView2)
 
 ```powershell
 # Build & install PoseidonDesktop.exe + Desktop/Start Menu shortcuts and launch immediately
@@ -83,7 +83,7 @@ poseidon stop auth --json
 poseidon reconcile --auto-destroy --json
 ```
 
-### Snapshots, Multi-Task Batch DAGs, SSH/VPS Provider & Fleet Watch (v0.2.0)
+### Snapshots, Multi-Task Batch DAGs, SSH/VPS Provider & Fleet Watch
 
 ```powershell
 # Save and warm-start from a reusable VM snapshot

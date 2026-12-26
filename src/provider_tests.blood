@@ -158,6 +158,10 @@ test "parse_boat_limits_json converts wallet dollars, pack hours, overage, and q
       "wallet": { "balanceDollars": 7.25 },
       "overagePrices": { "vmHourDollars": 0.05 },
       "starts": { "day": { "used": 10, "limit": 20 } },
+      "machineTypes": [
+        { "type": "small", "available": true, "reason": null },
+        { "type": "xlarge", "available": false, "reason": "needs a bigger plan" }
+      ],
       "accountPlan": "starter"
     }
     """
@@ -168,6 +172,8 @@ test "parse_boat_limits_json converts wallet dollars, pack hours, overage, and q
     assert lim2.vm_hour_cents == 5
     assert lim2.starts_today_used == 10
     assert lim2.starts_today_limit == 20
+    assert lim2.unavailable_sizes == ["xlarge"]
+    assert lim.unavailable_sizes.is_empty()
 }
 
 test "parse_boat_exec_json, usage, host, and create args builders" {

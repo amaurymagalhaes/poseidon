@@ -26,6 +26,7 @@ enum UserEvent {
     BackendReady(String),
     BackendFailed(String),
     BackendExited,
+    PickFolder,
 }
 
 const SPLASH_HTML: &str = r##"<!DOCTYPE html>
@@ -267,11 +268,12 @@ fn error_html(detail: &str) -> String {
     format!(
         r##"<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><style>
         body {{ margin:0; height:100vh; display:flex; align-items:center; justify-content:center;
-        background:#050E17; color:#F4EFE6; font-family:Segoe UI,system-ui,sans-serif; padding:24px; }}
-        .card {{ max-width:560px; background:#091929; border:1px solid #FB7185; border-radius:16px; padding:24px; }}
-        h2 {{ margin:0 0 10px; color:#FDA4AF; font-family:Georgia,serif; }}
-        code {{ display:block; margin-top:12px; padding:10px; border-radius:8px; background:#050E17; color:#67E8F9; font-size:13px; white-space:pre-wrap; }}
-        </style></head><body><div class="card"><h2>Ψ Falha ao iniciar o Poseidon</h2><p>Não foi possível iniciar o motor local <code>poseidon.exe</code>:</p><code>{escaped}</code></div></body></html>"##
+        background:#F6F5F1; color:#163643; font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; padding:24px; box-sizing:border-box; }}
+        .card {{ max-width:560px; background:#FFF; border-radius:14px; padding:28px 30px; box-shadow:0 0 0 1px #E6E3DB; }}
+        h2 {{ margin:0 0 8px; font-size:22px; font-weight:600; }}
+        p {{ margin:0; color:#50666E; }}
+        code {{ display:block; margin-top:16px; padding:12px 14px; border-radius:8px; background:#FBE9E6; color:#8F2C25; font:13px/1.5 "Cascadia Code",Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }}
+        </style></head><body><div class="card"><h2>O Poseidon não abriu</h2><p>O motor local não iniciou. Feche o app e abra de novo. Se continuar, este é o detalhe do erro:</p><code>{escaped}</code></div></body></html>"##
     )
 }
 
@@ -299,16 +301,24 @@ fn main() {
     let _ = std::fs::create_dir_all(&data_dir);
     let mut web_context = WebContext::new(Some(data_dir));
 
+    let ipc_proxy = event_loop.create_proxy();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_ipc_handler(move |req| {
+            if req.body() == "pick-folder" {
+                let _ = ipc_proxy.send_event(UserEvent::PickFolder);
+            }
+        })
         .with_html(SPLASH_HTML)
         .with_background_color((246, 245, 241, 255))
         .with_new_window_req_handler(|url| {
             // Allow only http/https external previews to open in user's browser
             if url.starts_with("http://") || url.starts_with("https://") {
+                // Hand the URL to the shell as one argument: `cmd /c start` would run anything after `&`.
                 #[cfg(windows)]
                 {
-                    let _ = Command::new("cmd.exe")
-                        .args(["/d", "/c", "start", "", &url])
+                    let _ = Command::new("rundll32.exe")
+                        .arg("url.dll,FileProtocolHandler")
+                        .arg(&url)
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
                 }
@@ -411,6 +421,19 @@ fn main() {
             }
             Event::UserEvent(UserEvent::BackendExited) => {
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::PickFolder) => {
+                let picked = rfd::FileDialog::new()
+                    .set_parent(&window)
+                    .set_title("Escolha a pasta do repositório")
+                    .pick_folder();
+                if let Some(path) = picked {
+                    // Rust's Debug form of a str is also a valid JavaScript string literal.
+                    let _ = webview.evaluate_script(&format!(
+                        "window.poseidonPickedFolder({:?})",
+                        path.to_string_lossy()
+                    ));
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,

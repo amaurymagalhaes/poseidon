@@ -176,10 +176,15 @@ test "render_dashboard_html emits Olympian-Aquatic HTML5 with safely embedded sn
 
     // HTML5 structure and title
     assert html.starts_with("<!DOCTYPE html>")
-    assert html.contains("<title>Poseidon · Olympus Fleet Console</title>")
+    assert html.contains("<title>Poseidon</title>")
     assert html.contains("</html>")
 
-    // Fresco Cicládico visual theme tokens (alabaster, limestone, Aegean petrol, sea-emerald, terracotta)
+    // Embedded display face: nothing may be fetched from a remote host
+    assert html.contains("font-family:Jost")
+    assert html.contains("data:font/woff2;base64,")
+    assert !html.contains("fonts.googleapis.com")
+
+    // Aegean theme tokens (alabaster, limestone, Aegean petrol, sea-emerald, terracotta)
     assert html.contains("#F6F5F1")
     assert html.contains("#EFECE6")
     assert html.contains("#163643")

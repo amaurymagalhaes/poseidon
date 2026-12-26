@@ -1,0 +1,850 @@
+/// Behaviour of the Poseidon console: snapshot polling, authenticated control-plane calls,
+/// page rendering, the VM inspector, and the create / batch composers.
+namespace poseidon.dashboard_script
+
+/// Returns the application JavaScript. Runs after `poseidon.dashboard_art.script` in the same scope.
+pub fn script() -> str {
+    r##"
+  const ICONS = {
+    plus: 'M5 12h14M12 5v14', minus: 'M5 12h14', close: 'M6 6l12 12M6 18 18 6', search: 'M17 10.500a6.500 6.500 0 1 1-13 0 6.500 6.500 0 1 1 13 0ZM15.500 15.500 21 21',
+    down: 'm6 9 6 6 6-6', arrow: 'M6 18 18 6M8 6h10v10', check: 'M4 12l5 5L20 6', copy: 'M8 8h12v12H8zM16 8V4H4v12h4', folder: 'M3 6h6l2 3h10v10H3z',
+    fleet: 'M11 3 4 14h7zm3 3v8h6zM2 17h20l-3 4H5z', layers: 'm12 3 10 5-10 5L2 8zM2 12.500l10 5 10-5M2 17l10 5 10-5', batch: 'M3 4h6v5H3zm0 11h6v5H3zm12-5.500h6v5h-6zM9 6.500h3v11H9m3-5.500h3',
+    history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2', gear: 'M4 7h9m5 0h2M4 17h2m5 0h9M18 7a2.500 2.500 0 1 1-5 0 2.500 2.500 0 1 1 5 0ZM11 17a2.500 2.500 0 1 1-5 0 2.500 2.500 0 1 1 5 0Z',
+    refresh: 'M4 10a8 8 0 0 1 14-3l2 3m0-6v6h-6m6 4a8 8 0 0 1-14 3l-2-3m0 6v-6h6', branch: 'M6 8v8m0 0a2.500 2.500 0 1 0 0 5 2.500 2.500 0 1 0 0-5ZM6 8a2.500 2.500 0 1 0 0-5 2.500 2.500 0 1 0 0 5Zm12 0a2.500 2.500 0 1 0 0-5 2.500 2.500 0 1 0 0 5Zm0 0c0 5-6 4-11 8',
+    pause: 'M8 5v14M16 5v14', play: 'M7 4v16l13-8z', export: 'M12 15V3m-5 5 5-5 5 5M4 14v6h16v-6', clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l4 2',
+    pulse: 'M2 12h5l3-8 4 16 3-8h5', alert: 'M12 9v4m0 4h.010M10.300 3.900 1.800 18.500A2 2 0 0 0 3.500 21.500h17a2 2 0 0 0 1.700-3L13.700 3.900a2 2 0 0 0-3.400 0Z', trash: 'M4 6h16M6 6l1 15h10l1-15M9 6V3h6v3',
+    send: 'M12 20V4M5 11l7-7 7 7', share: 'M12 15V3m-4 4 4-4 4 4M5 12v9h14v-9', bell: 'M4 17h16l-2-4V9A6 6 0 0 0 6 9v4zM10 20q2 2 4 0', power: 'M12 3v9M6.400 6.400a8 8 0 1 0 11.200 0', chat: 'M4 5h16v11H10l-5 4v-4H4z'
+  };
+  const I = (k, cls = '') => raw(`<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[k] || ''}"/></svg>`);
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+  const paint = (el, h) => { el.innerHTML = put(h); };
+
+  const btn = (label, act, o = {}) => html`<button type="${o.submit ? 'submit' : 'button'}" class="btn ${o.cls}" data-act="${act}" data-id="${o.id}" title="${o.title}" ${o.off ? raw('disabled') : ''}>${o.icon && I(o.icon)}${label}</button>`;
+  const ico = (icon, label, act, o = {}) => html`<button type="button" class="ico ${o.cls}" data-act="${act}" data-id="${o.id}" aria-label="${label}" title="${label}">${I(icon)}</button>`;
+  const sw = (act, label, on, off) => html`<button type="button" class="sw" role="switch" data-act="${act}" aria-label="${label}" aria-checked="${on ? 'true' : 'false'}" ${off ? raw('disabled') : ''}></button>`;
+
+  /* ---------- State ---------- */
+  const tokenMeta = $('meta[name="poseidon-token"]');
+  const token = tokenMeta ? tokenMeta.getAttribute('content') || '' : '';
+  const isHttp = String(location.protocol).startsWith('http');
+  const state = { snap: null, print: '', page: 'fleet', filter: 'all', query: '', sel: null, open: {}, doctor: null, busy: 0, online: true };
+  const PAGES = [['fleet', 'Frota', 'fleet'], ['snaps', 'Snapshots', 'layers'], ['batches', 'Lotes', 'batch'], ['activity', 'Atividade', 'history'], ['prefs', 'Preferências', 'gear']];
+  const main = $('main'), drawer = $('#inspector'), dlg = $('dialog'), toastEl = $('#toast'), scroller = $('#scroll');
+  const live = () => Boolean(isHttp && (token || (state.snap && state.snap.liveControl)));
+  const S = () => state.snap || {};
+  const list = (k) => Array.isArray(S()[k]) ? S()[k] : [];
+  const policy = () => S().budgetPolicy || {};
+  const providerName = () => ({ boat: 'Boat', docker: 'Docker', ssh: 'SSH', mock: 'Mock' })[S().provider] || S().provider || 'Boat';
+
+  /* ---------- Formatting ---------- */
+  const num = (v) => Number(v) || 0;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const money = (cents) => '$' + (Math.max(0, num(cents)) / 100).toFixed(2).replace('.', ',');
+  const gb = (v) => (Math.round(v * 10) / 10).toString().replace('.', ',');
+  function dur(sec) {
+    const s = Math.max(0, Math.floor(num(sec)));
+    if (s < 60) return 'menos de 1 min';
+    const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d >= 2) return `${d} dias`;
+    if (h >= 1) return m % 60 && h < 10 ? `${h} h ${m % 60} min` : `${h} h`;
+    return `${m} min`;
+  }
+  const parse = (iso) => { const t = Date.parse(iso || ''); return isNaN(t) ? null : t; };
+  const secsSince = (iso) => { const t = parse(iso); return t == null ? null : (Date.now() - t) / 1000; };
+  const secsLeft = (iso) => { const t = parse(iso); return t == null ? null : Math.max(0, (t - Date.now()) / 1000); };
+  const clock = (d) => new Date(d).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const when = (iso) => parse(iso) == null ? '—' : new Date(iso).toLocaleString('pt-BR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const ago = (iso) => parse(iso) == null ? '' : html`<span data-ago="${iso}">${dur(secsSince(iso))}</span>`;
+  const left = (iso) => parse(iso) == null ? '' : html`<span data-left="${iso}">${dur(secsLeft(iso))}</span>`;
+  const slugify = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
+  const parseTtl = (t) => {
+    const m = String(t || '').trim().toLowerCase().match(/^(?:(\d+)h)?\s*(?:(\d+)m?)?$/);
+    return m && (m[1] || m[2]) ? num(m[1]) * 3600 + num(m[2]) * 60 : 0;
+  };
+  const ttlText = (s) => s % 3600 === 0 ? `${s / 3600}h` : `${Math.round(s / 60)}m`;
+  const safeUrl = (u) => /^https?:\/\/[\w.-]+(:\d+)?(\/[\w./~-]*)?$/.test(String(u || '')) ? u : '';
+
+  const SIZES = [
+    { id: 'small', name: 'Pequena', cpu: 2, ram: 4 }, { id: 'default', name: 'Padrão', cpu: 4, ram: 8 },
+    { id: 'large', name: 'Grande', cpu: 8, ram: 16 }, { id: 'xlarge', name: 'Extra', cpu: 16, ram: 32 }
+  ];
+  const hourly = (size) => {
+    const base = num(S().accountLimits && S().accountLimits.vmHourCents) || 4;
+    return size === 'small' ? Math.max(2, Math.floor(base / 2)) : size === 'large' ? base * 2 : size === 'xlarge' ? 20 : base;
+  };
+  const canUse = (size) => !((S().accountLimits || {}).unavailableSizes || []).includes(size);
+  const PROFILE_PT = {
+    'aegean-web': 'Node, Bun e Vite', 'trident-fullstack': 'Docker, Postgres e Redis',
+    'pelagic-rust': 'Rust, LLVM e builds pesados', 'olympus-ai': 'Python, TypeScript e agentes'
+  };
+  const TASK_PT = {
+    pending: 'Preparando', bootstrapping: 'Instalando o T3', running: 'Agente trabalhando', working: 'Agente trabalhando', idle: 'Agente parado', ready: 'Pronta para usar',
+    done: 'Tarefa concluída', completed: 'Tarefa concluída', exported: 'Código exportado', adopted: 'Adotada', needs_auth: 'Precisa de login no T3', waiting_input: 'Esperando sua resposta',
+    waiting_for_input: 'Esperando sua resposta', delivery_unknown: 'Prompt pode não ter chegado', failed: 'Tarefa falhou'
+  };
+
+  /* ---------- Fleet model ---------- */
+  function isLiveMachine(m) { return ['running', 'idle', 'ready', 'active', 'starting', 'provisioning'].includes(String(m || '').toLowerCase()); }
+  function needsAttentionTask(t, m) {
+    return t === "needs_auth" || t === "waiting_input" || t === "waiting_for_input" || t === "delivery_unknown" || t === "failed" || m === "error";
+  }
+  /* The backend fills never-measured VMs with zeros. A real machine always uses some disk or memory. */
+  const measured = (m) => m && (num(m.memPct) > 0 || num(m.diskPct) > 0) ? m : null;
+
+  function fleetItems() {
+    const byVm = {}, bySession = {}, remote = {};
+    list('metrics').forEach((m) => { if (m.vmId) byVm[m.vmId] = m; if (m.sessionId) bySession[m.sessionId] = m; });
+    list('discovered').forEach((d) => { if (d.vm) remote[d.vm.id] = d.vm; });
+    const rows = list('sessions').filter((s) => String(s.machine).toLowerCase() !== 'destroyed').map((s) => {
+      const machine = String(s.machine || '').toLowerCase(), task = String(s.task || '').toLowerCase();
+      const m = (s.vmId && byVm[s.vmId]) || bySession[s.sessionId] || null, size = SIZES.find((z) => z.id === s.vmSize) || SIZES[1], vm = remote[s.vmId] || {};
+      return {
+        key: 's:' + s.sessionId, kind: 'managed', id: s.sessionId, vmId: s.vmId || '', name: s.name || s.sessionId, size: s.vmSize || 'default',
+        cpu: num(vm.vcpu) || num(m && m.vcpu) || size.cpu, ram: num(vm.memoryGb) || num(m && m.memoryGb) || size.ram, machine, task,
+        on: isLiveMachine(machine), attention: needsAttentionTask(task, machine), use: measured(m), rate: m ? num(m.hourlyRateCents) : hourly(s.vmSize),
+        since: s.createdAt, s, vm
+      };
+    });
+    list('discovered').forEach((d) => {
+      if (d.origin === 'managed' || !d.vm) return;
+      const v = d.vm, m = byVm[v.id], labels = v.labels || {}, on = isLiveMachine(v.state), ci = labels.ci ? String(labels['ci-repo'] || labels.ci) : '';
+      rows.push({
+        key: 'e:' + v.id, kind: ci ? 'ci' : 'external', orphan: d.origin === 'orphan_managed', id: v.id, vmId: v.id, ci,
+        name: ci && labels['ci-job'] ? 'Job ' + labels['ci-job'] : String(v.name || v.id), size: v.vmType || 'default', cpu: num(v.vcpu), ram: num(v.memoryGb), on,
+        use: measured(m), rate: m ? num(m.hourlyRateCents) : hourly(v.vmType), since: on ? v.createdAt : (v.stoppedAt || v.updatedAt), vm: v
+      });
+    });
+    return rows;
+  }
+  const find = (key) => fleetItems().find((x) => x.key === key) || null;
+  const shortName = (n) => String(n).replace(/^t3boat\s*·\s*/, '');
+  const pct = (it, f) => Math.max(0, Math.min(100, Math.round(num(it.use && it.use[f]))));
+  const limitOf = (f) => { const t = policy().thresholds || {}; return num({ cpuPct: t.cpuWarnPct, memPct: t.memWarnPct, diskPct: t.diskWarnPct }[f]) || 90; };
+  const meter = (v, limit) => html`<span class="meter"><i class="${v >= 95 ? 'crit' : v >= limit ? 'hot' : ''}" style="width:${v}%"></i></span>`;
+  const USES = [['CPU', 'cpuPct'], ['Memória', 'memPct'], ['Disco', 'diskPct']];
+  const shipOf = (it, moored) => ship(it.size, { kind: it.kind, moored: moored || !it.on });
+  const taskText = (it) => TASK_PT[it.task] || it.task || 'Ativa';
+
+  function stateTag(it, plainState) {
+    if (it.kind === 'managed' && it.attention && !plainState) return html`<span class="state ${it.task === 'failed' || it.machine === 'error' ? 'bad' : 'warn'}">${taskText(it)}</span>`;
+    if (it.machine === 'provisioning') return html`<span class="state">Criando</span>`;
+    if (it.machine === 'missing') return html`<span class="state bad">Sumiu do provedor</span>`;
+    return it.on ? html`<span class="state">Ativa</span>` : html`<span class="state off">Parada</span>`;
+  }
+
+  /* ---------- Talking to the backend ---------- */
+  function toast(msg, bad) {
+    clearTimeout(toast.t);
+    toastEl.textContent = msg;
+    toastEl.className = bad ? 'bad' : '';
+    try { if (toastEl.matches(':popover-open')) toastEl.hidePopover(); toastEl.showPopover(); } catch (e) { toastEl.style.display = 'block'; }
+    toast.t = setTimeout(() => { try { toastEl.hidePopover(); } catch (e) { toastEl.style.display = 'none'; } }, bad ? 6500 : 2800);
+  }
+  function busy(delta) { state.busy = Math.max(0, state.busy + delta); $('#busy').classList.toggle('on', state.busy > 0); }
+
+  /** POST to the control plane. `done` is the success toast; pass null to handle messages yourself. */
+  async function api(path, body, done) {
+    if (!live()) { toast('Este é um arquivo somente leitura. Abra o app do Poseidon para gerenciar.', true); return { ok: false }; }
+    busy(1);
+    let res;
+    try {
+      const r = await fetch(path, { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-Poseidon-Token': token }, body: JSON.stringify(body || {}) });
+      const text = await r.text();
+      try { res = JSON.parse(text || '{}'); } catch (e) { res = { ok: false, message: text || 'HTTP ' + r.status }; }
+    } catch (e) {
+      res = { ok: false, message: 'O motor do Poseidon não respondeu. Feche e abra o app.' };
+    }
+    busy(-1);
+    if (res.snapshot) take(res.snapshot);
+    if (done !== null) {
+      if (res.ok) toast(done || res.message || 'Feito');
+      else toast(explain(res), true);
+    }
+    return res;
+  }
+
+  /* Ignore timestamps that move on every poll, so an unchanged fleet never repaints. */
+  const fingerprint = (snap) => JSON.stringify(snap, (k, v) => k === 'generatedAt' || k === 'sampledAt' || k === 'updatedAt' ? undefined : v);
+  function take(snap) {
+    const print = fingerprint(snap);
+    state.snap = snap;
+    if (print === state.print) return;
+    state.print = print;
+    draw();
+  }
+  async function poll(force) {
+    if (!isHttp || state.busy || (!force && (document.hidden || dlg.open))) return;
+    try {
+      const r = await fetch('/api/snapshot', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const snap = await r.json();
+      const back = !state.online;
+      state.online = true;
+      take(snap);
+      if (back) chrome();
+    } catch (e) { state.online = false; chrome(); }
+  }
+  function tick() {
+    $$('[data-ago]').forEach((el) => { el.textContent = dur(secsSince(el.dataset.ago)); });
+    $$('[data-left]').forEach((el) => { el.textContent = dur(secsLeft(el.dataset.left)); });
+  }
+
+  /* ---------- Shell ---------- */
+  function chrome() {
+    const counts = { fleet: fleetItems().length, snaps: list('snapshots').length, batches: list('batches').length };
+    paint($('nav'), PAGES.map(([id, label, icon]) => html`<button type="button" data-act="page" data-id="${id}" ${id === state.page ? raw('aria-current="page"') : ''}>${I(icon)}${label}${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</button>`));
+    const cls = !live() ? 'off' : state.online ? '' : 'warn';
+    paint($('.conn'), html`<span class="state ${cls}">${!live() ? 'Somente leitura' : state.online ? providerName() + ' conectado' : 'Reconectando'}</span>`);
+  }
+  const pageHead = (title, text, actions) => html`<div class="pageHead"><h1>${title}</h1><p>${text}</p>${actions && html`<div class="row">${actions}</div>`}</div>`;
+
+  /* ---------- Fleet page ---------- */
+  function harbor(items) {
+    const on = items.filter((x) => x.on), off = items.filter((x) => !x.on), mine = items.filter((x) => x.kind === 'managed');
+    const cap = num(policy().maxConcurrentVms) || 2, freeSlots = Math.max(0, cap - mine.filter((x) => x.on).length);
+    const title = !items.length ? 'Nenhuma VM por aqui' : on.length ? `${plural(on.length, 'VM ativa', 'VMs ativas')}${off.length ? `, ${plural(off.length, 'parada', 'paradas')}` : ''}` : `${plural(off.length, 'VM parada', 'VMs paradas')}`;
+    const who = !items.length ? `Suba a primeira e tire o peso da sua máquina.` : !mine.length ? 'Nenhuma foi criada pelo Poseidon ainda.' : mine.length === items.length ? 'Todas criadas pelo Poseidon.' : `${plural(mine.length, 'é sua', 'são suas')}, com vela laranja. As outras vieram de fora do Poseidon.`;
+    return html`<section class="harbor" aria-label="Porto: cada barco é uma VM">${harborScene()}
+      <div class="harborText"><h1>${title}</h1><p>${who}</p>
+        <div class="row">${btn('Nova VM', 'new', { cls: 'main', icon: 'plus', off: !live() || !freeSlots, title: freeSlots ? 'Atalho: N' : 'Todas as vagas estão em uso' })}${items.length ? btn('Medir uso', 'sample', { icon: 'pulse', off: !live(), title: 'Lê CPU, memória e disco de todas as VMs ativas' }) : ''}</div></div>
+      <div class="boats"></div></section>`;
+  }
+  /** Places one boat per VM: live ones at sea, stopped ones along the quay, CI runners as a convoy. */
+  function placeBoats() {
+    const box = $('.boats');
+    if (!box) return;
+    const W = main.clientWidth, items = fleetItems(), H = { small: 46, default: 58, large: 72, xlarge: 80 };
+    const ci = items.filter((x) => x.on && x.kind === 'ci'), sea = items.filter((x) => x.on && x.kind !== 'ci'), port = items.filter((x) => !x.on);
+    const out = [];
+    const put1 = (it, x, base, scale, label, max) => {
+      const h = Math.round((H[it.size] || 58) * scale), w = Math.round(h * SHIPS[shipClass(it.size)].w / 104);
+      out.push(html`<button type="button" class="berth" data-act="inspect" data-id="${it.key}" title="${it.name} · ${it.on ? 'ativa' : 'parada'}" aria-label="${it.name}" style="left:${Math.round(x - w / 2)}px;top:${Math.round(base - h * .89)}px;width:${w}px">${shipOf(it)}${label ? html`<span class="tag" style="max-width:${Math.round(max)}px">${label}</span>` : ''}</button>`);
+    };
+    const quay = Math.min(476, W * .46), end = port.length ? W - quay - 20 : W - 60;
+    let x0 = 44;
+    if (ci.length) {
+      const shown = ci.slice(0, W > 900 ? 6 : 3), mid = Math.floor((shown.length - 1) / 2);
+      shown.forEach((it, i) => put1(it, x0 + 18 + i * 33, i % 2 ? 226 : 217, .66, i === mid ? `CI, ${plural(ci.length, 'VM', 'VMs')}` : '', 120));
+      x0 += shown.length * 33 + 14;
+    }
+    const room = Math.max(120, end - x0), nSea = Math.min(sea.length, Math.max(1, Math.floor(room / 78))), step = Math.min(168, room / Math.max(1, nSea));
+    sea.slice(0, nSea).forEach((it, i) => put1(it, x0 + step * (i + .5), i % 2 ? 247 : 262, step < 90 ? .86 : 1, shortName(it.name) + (i === nSea - 1 && sea.length > nSea ? ` +${sea.length - nSea}` : ''), step - 8));
+    const nPort = Math.min(port.length, Math.max(1, Math.floor(quay / 84))), pStep = Math.min(128, quay / Math.max(1, nPort));
+    port.slice(0, nPort).forEach((it, i) => put1(it, W - quay + 24 + pStep * (i + .42), 238, .84, shortName(it.name) + (i === nPort - 1 && port.length > nPort ? ` +${port.length - nPort}` : ''), pStep - 10));
+    paint(box, out);
+  }
+
+  function figures(items) {
+    const on = items.filter((x) => x.on), used = on.filter((x) => x.use), lim = S().accountLimits, cap = num(policy().maxConcurrentVms) || 2;
+    const mineOn = on.filter((x) => x.kind === 'managed').length, burn = on.reduce((a, x) => a + x.rate, 0);
+    const avg = (f) => Math.round(used.reduce((a, x) => a + num(x.use[f]), 0) / Math.max(1, used.length));
+    /* What the wallet buys at the current pace says more than hours of a single default VM. */
+    const hours = lim ? num(lim.creditBalanceHoursTenths) / 10 : 0, lasts = lim && burn ? num(lim.creditBalanceCents) / burn * 3600 : null, low = lasts != null && lasts < 7200;
+    const wallet = !lim ? 'Definido nas preferências' : lasts != null ? html`<span class="${low ? 'warnT' : ''}">${lasts < 60 ? 'Acabou' : `Dura cerca de ${dur(lasts)} nesse ritmo`}</span>` : hours ? `Cerca de ${gb(hours)} h de VM padrão` : 'Só compute de VM';
+    return html`<div class="figs">
+      <div><small>Gasto agora</small><span class="fig">${money(burn)}<small>por hora</small></span><small>${on.length ? `${plural(on.length, 'VM ativa', 'VMs ativas')}, sem contar modelos` : 'Nada ligado'}</small></div>
+      <div><small>${lim ? `Saldo no ${providerName()}` : 'Limite por dia'}</small><span class="fig ${low ? 'warnT' : ''}">${money(lim ? lim.creditBalanceCents : policy().maxDailySpendCents)}</span><small>${wallet}</small></div>
+      <div><small>Vagas do Poseidon</small><span class="fig">${mineOn}<small>de ${cap}</small></span><span class="pips" aria-hidden="true">${Array.from({ length: Math.min(cap, 12) }, (_, i) => html`<i class="${i < mineOn ? 'on' : ''}"></i>`)}</span></div>
+      <div><small>Uso médio</small>${used.length
+        ? html`<span class="fig">${avg('cpuPct')}%<small>CPU</small>&ensp;${avg('memPct')}%<small>RAM</small></span><small>${used.length === on.length ? 'Todas as ativas medidas' : `${used.length} de ${on.length} medidas`}</small>`
+        : html`<span class="fig faint">Sem medição</span><small>${on.length && live() ? html`<button type="button" class="link" data-act="sample">Medir agora</button>` : 'Nenhuma VM ativa'}</small>`}</div></div>`;
+  }
+
+  function lifeBar(it) {
+    const total = num(it.s.ttlSeconds), rest = secsLeft(it.s.expiresAt);
+    if (!it.on) return html`<div class="life"><span class="sub">O disco está guardado. Retome quando quiser.</span></div>`;
+    if (rest == null || !total) return html`<div class="life"><span class="sub">Sem prazo para desligar</span></div>`;
+    const low = rest <= (num(policy().warnRemainingMinutes) || 15) * 60;
+    return html`<div class="life"><span class="between"><span class="${low ? 'warnT' : ''}">Desliga em <b>${left(it.s.expiresAt)}</b></span><small>${clock(it.s.expiresAt)}</small></span><span class="meter"><i class="${low ? 'hot' : ''}" style="width:${Math.min(100, rest / total * 100)}%"></i></span></div>`;
+  }
+  const usage = (it) => it.use && it.on ? html`<div class="uses">${USES.map(([l, f]) => html`<div><span>${l}<b>${pct(it, f)}%</b></span>${meter(pct(it, f), limitOf(f))}</div>`)}</div>` : '';
+
+  function vmCard(it) {
+    const off = !live();
+    return html`<article class="card vm ${state.sel === it.key ? 'sel' : ''}" data-act="inspect" data-id="${it.key}" tabindex="0" aria-label="${it.name}">${seaStrip(html`${shipOf(it)}${stateTag(it, true)}`, 'low')}
+      <div class="body"><div><h2 class="cut">${it.name}</h2><code class="cut sub">${it.s.branch}</code></div>
+        ${it.attention ? html`<div class="ask">${I('chat')}${taskText(it)}</div>` : html`<span class="row">${it.on ? html`${taskText(it)}<span class="faint">·</span>` : ''}<span class="sub">${it.cpu} vCPU, ${it.ram} GB</span></span>`}
+        ${lifeBar(it)}${usage(it)}
+        <div class="acts">${it.on ? btn('Abrir no T3', 'connect', { id: it.key, cls: 'main sm', icon: 'arrow', off }) : btn('Retomar', 'resume', { id: it.key, cls: 'main sm', icon: 'play', off })}
+          ${it.on ? btn('Exportar', 'export', { id: it.key, cls: 'sm', icon: 'export', off, title: 'Traz commits e arquivos para o seu repositório' }) : ''}
+          ${it.on ? btn('Pausar', 'stop', { id: it.key, cls: 'sm', icon: 'pause', off }) : ''}</div></div></article>`;
+  }
+  function slots(items) {
+    const mine = items.filter((x) => x.kind === 'managed'), cap = num(policy().maxConcurrentVms) || 2, free = Math.max(0, cap - mine.filter((x) => x.on).length), off = !live();
+    const berth = (act, size, title, text) => html`<button type="button" class="free" data-act="${act}" ${off ? raw('disabled') : ''}>${ship(size, { moored: true })}<span><b>${title}</b><span class="sub">${text}</span></span></button>`;
+    return html`<div class="secHead"><div><h2>Suas VMs</h2><p>Cada uma tem a própria branch, um prazo para desligar e o T3 pronto.</p></div>${mine.length ? btn('Conferir merges', 'reconcile', { icon: 'branch', off, title: 'Procura branches já mescladas e destrói as VMs marcadas para isso' }) : ''}</div>
+      <div class="slots ${mine.length ? '' : 'duo'}">${mine.map(vmCard)}${free && !mine.length
+        ? html`${berth('new', 'default', free === 1 ? 'Uma vaga livre' : `${free} vagas livres`, 'Escreva a tarefa e o agente começa em uma VM limpa, com o seu repositório.')}${berth('batch', 'large', 'Várias tarefas de uma vez', 'Monte um lote: o Poseidon separa em ondas e respeita as dependências.')}`
+        : free ? berth('new', 'default', free === 1 ? 'Uma vaga livre' : `${free} vagas livres`, 'Nova VM com outra branch, em paralelo.') : ''}</div>`;
+  }
+
+  function lineRow(it) {
+    return html`<div class="line ${state.sel === it.key ? 'sel' : ''}" role="button" tabindex="0" data-act="inspect" data-id="${it.key}">${shipOf(it)}
+      <div><b class="cut">${shortName(it.name)}</b><code class="cut sub">${it.vmId}</code></div>
+      <div>${it.orphan ? html`<span class="state warn">Sem registro local</span>` : stateTag(it)}<small class="cut">há ${ago(it.since)}</small></div>
+      <span class="sub">${it.cpu} vCPU, ${it.ram} GB</span>
+      ${it.use && it.on ? html`<div class="mini">${USES.map(([l, f]) => html`<div><span>${l === 'Memória' ? 'Mem' : l} ${pct(it, f)}%</span>${meter(pct(it, f), limitOf(f))}</div>`)}</div>` : html`<small class="faint">${it.on ? 'Sem medição' : ''}</small>`}
+      <span class="r sub cost">${it.on ? money(it.rate) + '/h' : ''}</span>
+      ${it.kind === 'ci' ? html`<span></span>` : btn('Adotar', 'adoptask', { id: it.key, cls: 'sm', off: !live(), title: 'Passar a gerenciar esta VM pelo Poseidon' })}</div>`;
+  }
+  function others(items) {
+    const ext = items.filter((x) => x.kind !== 'managed');
+    if (!ext.length) return '';
+    const seg = [['all', 'Todas'], ['on', 'Ativas'], ['off', 'Paradas']];
+    return html`<div class="secHead"><div><h2>Outras VMs no ${providerName()}</h2><p>Criadas fora do Poseidon. Dá para acompanhar ou adotar.</p></div>
+      <div class="row"><div class="seg" role="group" aria-label="Filtrar">${seg.map(([id, l]) => html`<button type="button" data-act="filter" data-id="${id}" aria-pressed="${state.filter === id ? 'true' : 'false'}">${l}</button>`)}</div>
+      <label class="searchBox">${I('search')}<input id="q" type="search" placeholder="Filtrar por nome" aria-label="Filtrar por nome" value="${state.query}"><kbd>/</kbd></label></div></div><div class="list" id="others"></div>`;
+  }
+  function paintOthers() {
+    const box = $('#others');
+    if (!box) return;
+    const q = state.query.trim().toLowerCase();
+    const ext = fleetItems().filter((x) => x.kind !== 'managed' && (state.filter === 'all' || (state.filter === 'on') === x.on) && (!q || `${x.name} ${x.vmId} ${x.ci || ''} ${x.vm.name} ${x.vm.teamName}`.toLowerCase().includes(q)));
+    const groups = new Map();
+    ext.forEach((x) => {
+      const k = x.ci ? 'CI do GitHub em ' + x.ci : /^t3boat\s*·/.test(x.name) ? 'Máquinas do T3 Boat' : 'Avulsas';
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(x);
+    });
+    const order = Array.from(groups).sort((a, b) => Number(Boolean(a[1][0].ci)) - Number(Boolean(b[1][0].ci)));
+    paint(box, order.length ? order.map(([name, rows]) => {
+      const ci = Boolean(rows[0].ci), open = q ? true : name in state.open ? state.open[name] : !(ci && rows.length > 2);
+      const cost = rows.filter((x) => x.on).reduce((a, x) => a + x.rate, 0);
+      return html`<div class="group"><button type="button" class="gHead" data-act="fold" data-id="${name}" aria-expanded="${open ? 'true' : 'false'}">${I('down', 'car')}<b>${name}</b><span class="sub">${plural(rows.length, 'VM', 'VMs')}${cost ? `, ${money(cost)}/h` : ''}</span>${open ? '' : html`<span class="fleetlet">${rows.slice(0, 8).map((x) => shipOf(x))}</span>`}</button>${open ? rows.map(lineRow) : ''}</div>`;
+    }) : html`<div class="none">Nenhuma VM bate com esse filtro.${btn('Limpar filtro', 'clear', { cls: 'sm' })}</div>`);
+  }
+  function renderFleet() {
+    const items = fleetItems();
+    paint(main, html`${harbor(items)}${figures(items)}<div class="wrap">${slots(items)}${others(items)}</div>`);
+    placeBoats();
+    paintOthers();
+  }
+
+  /* ---------- Inspector ---------- */
+  function trend(it) {
+    const pts = (S().metricsHistory || {})[it.vmId] || [];
+    if (pts.length < 2) return '';
+    const w = 330, h = 78, xy = (f) => pts.map((p, i) => `${i ? 'L' : 'M'}${(i / (pts.length - 1) * w).toFixed(1)} ${(h - Math.min(100, num(p[f])) / 100 * h).toFixed(1)}`).join('');
+    const end = (f) => h - Math.min(100, num(pts[pts.length - 1][f])) / 100 * h;
+    let yc = end('cpuPct'), ym = end('memPct');
+    if (Math.abs(yc - ym) < 14) { if (yc < ym) ym = yc + 14; else yc = ym + 14; }
+    return html`<svg class="trend" viewBox="0 -4 380 90" role="img" aria-label="CPU e memória nas últimas ${pts.length} medições"><path d="M0 0H${w}M0 ${h / 2}H${w}M0 ${h}H${w}" stroke="#E6E3DB" fill="none"/>
+      <path d="${xy('memPct')}" fill="none" stroke="#D8603C" stroke-width="2" stroke-linejoin="round"/><path d="${xy('cpuPct')}" fill="none" stroke="#2A7083" stroke-width="2" stroke-linejoin="round"/>
+      <text x="${w + 7}" y="${yc + 4}">CPU</text><text x="${w + 7}" y="${ym + 4}">Mem</text></svg>`;
+  }
+  const copyRow = (text) => html`<div class="copy"><code>${text}</code>${ico('copy', 'Copiar', 'copy', { id: text })}</div>`;
+  const drawerHead = (it) => html`${seaStrip(shipOf(it))}${ico('close', 'Fechar', 'dismiss', { cls: 'x' })}`;
+
+  function inspectExternal(it) {
+    const v = it.vm, url = safeUrl(v.url), off = !live();
+    return html`${drawerHead(it)}<section class="top"><div class="row">${stateTag(it)}<small>há ${ago(it.since)}</small></div><h2>${shortName(it.name)}</h2><code class="sub">${it.vmId}</code></section>
+      ${it.use && it.on ? html`<section><h3>Uso</h3>${trend(it)}${usage(it)}</section>` : it.on ? html`<section><div class="between"><span class="sub">Ainda sem medição de uso.</span>${btn('Medir', 'sample', { cls: 'sm', icon: 'pulse', off })}</div></section>` : ''}
+      <section><h3>Detalhes</h3><dl class="facts"><dt>Máquina</dt><dd>${it.cpu} vCPU, ${it.ram} GB de memória</dd>${it.on ? html`<dt>Custo</dt><dd>${money(it.rate)} por hora</dd>` : ''}${it.ci ? html`<dt>Repositório</dt><dd>${it.ci}</dd>` : ''}${v.teamName ? html`<dt>Time</dt><dd>${v.teamName}</dd>` : ''}
+        <dt>Criada em</dt><dd>${when(v.createdAt)}</dd>${v.ttlSeconds ? html`<dt>Prazo</dt><dd>${dur(v.ttlSeconds)}</dd>` : ''}${v.environment ? html`<dt>Ambiente</dt><dd>${v.environment}</dd>` : ''}${url ? html`<dt>Endereço</dt><dd><a class="link" href="${url}" target="_blank" rel="noreferrer">Abrir no navegador</a></dd>` : ''}</dl>${v.provider === 'boat' && it.on ? copyRow('boat ssh ' + it.vmId) : ''}</section>
+      ${it.ci ? html`<section><p class="sub">É um runner de CI. Quem cria e apaga essa VM é o GitHub Actions, então não vale a pena adotar.</p></section>`
+        : html`<section><h3>Adotar no Poseidon</h3><p class="sub">Registra a VM aqui para você abrir no T3, exportar e pausar. Nada muda no disco nem nas credenciais dela.</p><form id="adopt-form" class="withBtn"><input class="input" name="alias" required aria-label="Nome no Poseidon" value="${slugify(shortName(it.name)) || 'vm-adotada'}" ${off ? raw('disabled') : ''}>${btn('Adotar', 'none', { submit: true, cls: 'main', off })}</form></section>`}`;
+  }
+  function inspectManaged(it) {
+    const s = it.s, off = !live(), exp = s.lastExport, urls = (s.previewUrls || []).map(safeUrl).filter(Boolean);
+    return html`${drawerHead(it)}<section class="top"><div class="row">${stateTag(it)}<small>criada há ${ago(s.createdAt)}</small></div><h2>${it.name}</h2>${it.attention ? '' : html`<span class="sub">${taskText(it)}</span>`}</section>
+      ${it.on ? html`<section><form id="prompt-form" style="display:grid;gap:8px"><label class="lbl" for="prompt">${it.attention && /input/.test(it.task) ? 'O agente está esperando sua resposta' : 'Falar com o agente'}</label><textarea class="area" id="prompt" name="message" rows="3" required maxlength="4000" placeholder="Peça a próxima etapa ou responda uma pergunta" ${off ? raw('disabled') : ''}></textarea>
+        <div class="between">${btn('Abrir no T3', 'connect', { id: it.key, icon: 'arrow', off })}${btn('Enviar', 'none', { submit: true, cls: 'main', icon: 'send', off })}</div></form></section>`
+        : html`<section>${btn('Retomar VM', 'resume', { id: it.key, cls: 'main lg', icon: 'play', off })}</section>`}
+      <section><div class="between"><h3>Prazo</h3>${it.on ? btn('Mais 1 hora', 'extend', { id: it.key, cls: 'sm', icon: 'clock', off }) : ''}</div>${lifeBar(it)}</section>
+      ${it.on ? html`<section><div class="between"><h3>Uso</h3><small>${it.cpu} vCPU, ${it.ram} GB, ${money(it.rate)}/h</small></div>${it.use ? html`${trend(it)}${usage(it)}` : html`<div class="between"><span class="sub">Ainda sem medição.</span>${btn('Medir', 'sample', { cls: 'sm', icon: 'pulse', off })}</div>`}</section>` : ''}
+      <section><div class="between"><h3>Código</h3>${it.on ? btn('Exportar', 'export', { id: it.key, cls: 'sm', icon: 'export', off }) : ''}</div><dl class="facts"><dt>Branch</dt><dd><code>${s.branch}</code></dd><dt>Base</dt><dd><code>${s.baseRef} ${String(s.baseCommit || '').slice(0, 7)}</code></dd>${s.repoName ? html`<dt>Repositório</dt><dd>${s.repoName}</dd>` : ''}
+        <dt>Exportação</dt><dd>${exp ? html`<span class="okT">${plural(num(exp.commitCount), 'commit', 'commits')} em ${when(exp.exportedAt)}</span><br><code class="sub">${exp.localRef}</code>` : 'Ainda não exportado'}</dd><dt>Depois do merge</dt><dd>${s.autoDestroyOnMerge ? 'Destrói a VM sozinho' : 'Mantém a VM'}</dd></dl></section>
+      ${urls.length ? html`<section><h3>Prévias</h3>${urls.map((u) => html`<a class="link cut" href="${u}" target="_blank" rel="noreferrer">${u}</a>`)}</section>` : ''}
+      <section><h3>Máquina</h3><div class="acts2">${it.on ? btn('Pausar', 'stop', { id: it.key, icon: 'pause', off }) : ''}${it.on ? btn('Salvar snapshot', 'snapshot', { id: it.key, icon: 'layers', off }) : ''}${btn('Atualizar estado', 'status', { id: it.key, icon: 'refresh', off })}${btn('Destruir', 'destroy', { id: it.key, cls: 'bad', icon: 'trash', off })}</div></section>`;
+  }
+  function openInspector(it, keep) {
+    if (!it) return closeInspector();
+    state.sel = it.key;
+    $$('.vm,.line').forEach((el) => el.classList.toggle('sel', el.dataset.id === it.key));
+    /* A repaint keeps whatever is being typed, the caret and the focused button. */
+    const ae = document.activeElement, field = keep && $('textarea,input', drawer), text = field ? field.value : '';
+    const at = keep && drawer.contains(ae) ? { typing: ae === field, act: ae.dataset.act, from: ae.selectionStart, to: ae.selectionEnd } : null;
+    paint(drawer, it.kind === 'managed' ? inspectManaged(it) : inspectExternal(it));
+    const again = field && $('textarea,input', drawer);
+    if (again && again.name === field.name) again.value = text;
+    const back = at && (at.typing ? again : $$('[data-act]', drawer).find((x) => x.dataset.act === at.act));
+    if (back) { back.focus({ preventScroll: true }); if (at.typing) back.setSelectionRange(at.from, at.to); }
+    drawer.inert = false;
+    drawer.classList.add('open');
+    if (!keep) { drawer.scrollTop = 0; $('.x', drawer).focus({ preventScroll: true }); }
+  }
+  function closeInspector() {
+    const last = state.sel;
+    state.sel = null;
+    drawer.classList.remove('open');
+    drawer.inert = true;
+    $$('.sel').forEach((el) => el.classList.remove('sel'));
+    if (last) { const el = $$('.vm,.line').find((x) => x.dataset.id === last); if (el) el.focus({ preventScroll: true }); }
+  }
+
+  /* ---------- Other pages ---------- */
+  const emptyState = (title, text, action, ships) => html`<div class="card empty"><div class="say"><h2>${title}</h2><p>${text}</p>${action}</div>${seaStrip(ships)}</div>`;
+
+  function renderSnapshots() {
+    const snaps = list('snapshots'), ready = fleetItems().filter((x) => x.kind === 'managed' && x.on), off = !live();
+    paint(main, html`<div class="wrap">${pageHead('Snapshots', 'Um disco já preparado, com dependências instaladas. Comece uma VM a partir dele e pule a instalação.', snaps.length && ready.length ? btn('Salvar snapshot', 'snapshot', { cls: 'main', icon: 'plus', off }) : '')}
+      ${snaps.length ? html`<div class="snaps">${snaps.map((s) => {
+        const n = s.name || s.snapshotId;
+        return html`<article class="card snap"><div><h2 class="cut">${n}</h2><small>${s.createdAt ? 'Salvo em ' + when(s.createdAt) : 'Sem data'}${s.exact ? ', com a memória' : ''}</small></div><dl class="facts"><dt>Veio de</dt><dd><code>${s.sourceVmId || '—'}</code></dd><dt>Acesso</dt><dd>${s.shareCode ? html`Compartilhado` : 'Só você'}</dd></dl>${s.shareCode ? copyRow(s.shareCode) : ''}
+          <div class="row">${btn('Nova VM', 'newfrom', { id: n, cls: 'main sm', icon: 'plus', off })}${s.shareCode ? '' : btn('Compartilhar', 'snapshare', { id: n, cls: 'sm', icon: 'share', off })}<span class="grow"></span>${off ? '' : ico('trash', 'Excluir ' + n, 'snapdel', { id: n })}</div></article>`;
+      })}</div><p class="sub" style="margin-top:18px">No terminal: <code>poseidon plan &lt;task&gt; --from &lt;snapshot&gt;</code></p>`
+        : emptyState('Nenhum snapshot salvo', ready.length ? 'Deixe uma VM do jeito que você gosta, com tudo instalado, e salve. As próximas saem prontas.' : 'Para salvar um, você precisa de uma VM sua ativa. Crie a VM, instale o que o projeto pede e salve o disco.',
+          ready.length ? btn('Salvar snapshot', 'snapshot', { cls: 'main', icon: 'layers', off }) : btn('Nova VM', 'new', { cls: 'main', icon: 'plus', off }), html`${ship('large', { kind: 'managed' })}${ship('large', { cls: 'b' })}${ship('large', { cls: 'c' })}`)}</div>`);
+  }
+
+  const TASK_STATE = { done: ['ok', 'Concluída'], completed: ['ok', 'Concluída'], running: ['', 'Rodando'], failed: ['bad', 'Falhou'], blocked: ['warn', 'Bloqueada'], queued: ['', 'Na fila'] };
+  const BATCH_STATE = { planned: ['', 'Planejado'], running: ['ok', 'Rodando'], completed: ['ok', 'Concluído'], done: ['ok', 'Concluído'], failed: ['bad', 'Falhou'], partial: ['warn', 'Parcial'] };
+  const chip = ([cls, label]) => html`<span class="chip ${cls}">${label}</span>`;
+  function renderWavesPanel() {
+    const batches = list('batches').slice().reverse(), off = !live();
+    paint(main, html`<div class="wrap">${pageHead('Lotes', 'Várias tarefas em VMs separadas. Quem não depende de ninguém sai primeiro, o resto espera a sua vez.', batches.length ? btn('Novo lote', 'batch', { cls: 'main', icon: 'plus', off }) : '')}
+      ${batches.length ? batches.map((b) => {
+        const by = Object.fromEntries((b.tasks || []).map((t) => [t.taskId, t]));
+        return html`<section class="card batch"><header><div><h2>${b.name || b.batchId}</h2><small>${plural((b.tasks || []).length, 'tarefa', 'tarefas')} a partir de <code>${String(b.baseCommit || '').slice(0, 7)}</code>, até ${money(b.estimatedMaxCents)}</small></div>${chip(BATCH_STATE[b.status] || ['', b.status])}</header>
+          <div class="waves" aria-label="Waves &amp; Snapshots">${(b.waves || []).map((ids, i) => html`<div class="wave"><small>Onda ${i + 1}</small>${ids.map((id) => {
+            const t = by[id] || { name: id };
+            return html`<div class="leg"><div class="between"><span class="row">${ship('default', { kind: 'managed', moored: t.state !== 'running' })}<b class="cut">${t.name || id}</b></span>${chip(TASK_STATE[t.state] || TASK_STATE.queued)}</div>${t.exportedRef ? html`<code>${t.exportedRef}</code>` : t.vmId ? html`<code>${t.vmId}</code>` : ''}${t.error ? html`<small class="badT">${t.error}</small>` : ''}</div>`;
+          })}</div>`)}</div></section>`;
+      }) : emptyState('Nenhum lote ainda', 'Descreva as tarefas, diga o que depende do quê e o Poseidon monta as ondas. Cada tarefa roda em uma VM própria, todas a partir do mesmo commit.', btn('Montar um lote', 'batch', { cls: 'main', icon: 'plus', off }), html`${ship('default', { kind: 'managed' })}${ship('default', { kind: 'managed', cls: 'b' })}${ship('default', { cls: 'c' })}`)}</div>`);
+  }
+
+  const EVENTS = {
+    external_vm_detected: ['fleet', '', 'VM externa detectada', 'VMs externas detectadas'], session_started: ['play', 'ok', 'VM criada', 'VMs criadas'], export_ready: ['export', 'ok', 'Código exportado', 'exportações'],
+    merged_and_destroyed: ['branch', 'ok', 'Branch mesclada, VM destruída', 'branches mescladas, VMs destruídas'], needs_auth: ['alert', 'warn', 'Agente precisa de login', 'pedidos de login'], needs_input: ['chat', 'warn', 'Agente esperando sua resposta', 'perguntas de agentes'],
+    resource_alert: ['pulse', 'warn', 'Recurso no limite', 'alertas de recurso'], ttl_warning: ['clock', 'warn', 'VM perto de desligar', 'avisos de prazo'], task_failed: ['alert', 'bad', 'Tarefa falhou', 'tarefas falharam'],
+    turn_completed: ['check', 'ok', 'Agente terminou', 'respostas de agentes'], turn_done: ['check', 'ok', 'Agente terminou', 'respostas de agentes'], test: ['bell', '', 'Notificação de teste', 'notificações de teste']
+  };
+  /* Event bodies are written for the terminal: keep the agent's own words and restate the rest. */
+  function story(type, body) {
+    const text = String(body || ''), pick = (re) => (re.exec(text) || [])[1] || '';
+    if (type === 'needs_input' || type === 'task_failed') return text;
+    if (type === 'turn_completed' || type === 'turn_done') return /^Agent turn finished/.test(text) ? '' : text;
+    if (type === 'needs_auth') return 'Abra a VM no T3 e entre na conta do agente.';
+    if (type === 'session_started') { const b = pick(/running branch (\S+)\. /); return b && 'Na branch ' + b; }
+    if (type === 'export_ready') { const n = pick(/^Imported (\d+)/); return n && plural(num(n), 'commit', 'commits') + ' no seu repositório'; }
+    if (type === 'resource_alert') { const c = pick(/CPU (\d+)%/); return c && `CPU ${c}%, memória ${pick(/RAM (\d+)%/)}%, disco ${pick(/Disk (\d+)%/)}%`; }
+    return '';
+  }
+  function renderActivity() {
+    const days = new Map(), today = new Date().toDateString(), yest = new Date(Date.now() - 864e5).toDateString();
+    list('notifications').slice().reverse().forEach((r) => {
+      const e = r.event || {}, t = parse(e.timestamp) || 0, d = new Date(t).toDateString();
+      const key = d === today ? 'Hoje' : d === yest ? 'Ontem' : new Date(t).toLocaleDateString('pt-BR', { day: 'numeric', month: 'long' });
+      if (!days.has(key)) days.set(key, []);
+      const rows = days.get(key), last = rows[rows.length - 1];
+      if (last && last.type === e.eventType) last.all.push({ e, r }); else rows.push({ type: e.eventType, all: [{ e, r }] });
+    });
+    const row = ({ type, all }) => {
+      const [icon, cls, one, many] = EVENTS[type] || ['bell', '', all[0].e.title || 'Evento', 'eventos'], e = all[0].e;
+      const names = Array.from(new Set(all.map((x) => shortName(x.e.sessionName || x.e.vmId)).filter(Boolean))), failed = all.some((x) => (x.r.channelsFailed || []).length);
+      const body = names.length ? names.slice(0, 5).join(', ') + (names.length > 5 ? ` e mais ${names.length - 5}` : '') : e.body;
+      const from = clock(all[all.length - 1].e.timestamp), to = clock(e.timestamp), more = all.length === 1 && names.length ? story(type, e.body) : '';
+      return html`<li class="ev"><span class="sym ${cls}">${I(icon)}</span><div><b>${all.length > 1 ? `${all.length} ${many}` : one}</b><p>${body}</p>${more ? html`<p>${more}</p>` : ''}${failed ? html`<p class="warnT">Algum canal de aviso falhou</p>` : ''}</div><small>${from === to ? to : `${from} às ${to}`}</small></li>`;
+    };
+    paint(main, html`<div class="wrap">${pageHead('Atividade', 'O que aconteceu com as suas VMs e os avisos que o Poseidon mandou.', days.size && live() ? btn('Limpar histórico', 'notifclear', { icon: 'trash' }) : '')}
+      ${days.size ? Array.from(days).map(([d, rows]) => html`<section class="day"><h2>${d}</h2><ul>${rows.map(row)}</ul></section>`) : emptyState('Tudo calmo', 'Quando uma VM for criada, exportada, estiver perto de desligar ou o agente precisar de você, aparece aqui.', '', ship('default', { kind: 'managed' }))}</div>`);
+  }
+
+  function renderSettings() {
+    const bp = policy(), off = !live() ? raw('disabled') : '', ttl = num(bp.defaultTtlSeconds) || 7200, snap = S();
+    const checks = state.doctor && html`<ul class="checks">${state.doctor.map((c) => html`<li><span class="${c.status === 'ok' ? 'okT' : c.status === 'warn' ? 'warnT' : 'badT'}">${I(c.status === 'ok' ? 'check' : 'alert')}</span><div><b>${c.name}</b><small>${c.detail}${c.version ? ` (${c.version})` : ''}</small>${c.hint && c.status !== 'ok' ? html`<small class="warnT">${c.hint}</small>` : ''}</div></li>`)}</ul>`;
+    const toggle = (act, title, text, on) => html`<div class="setting"><div><b>${title}</b><br><small>${text}</small></div>${sw(act, title, on, !live())}</div>`;
+    paint(main, html`<div class="wrap">${pageHead('Preferências', 'Valem para o app, para o terminal e para os agentes que usam o Poseidon.')}<div class="prefs">
+      <form class="pref" id="budget-form"><div><h2>Limites</h2><p>O Poseidon recusa uma VM nova quando ela passaria desses valores. Gasto com modelos não entra na conta.</p></div><div class="fields">
+        <div class="two"><div class="field"><span class="lbl">VMs ao mesmo tempo</span><div class="step">${ico('minus', 'Menos', 'stepdown')}<input id="maxVms" name="maxVms" type="number" min="1" max="50" aria-label="VMs ao mesmo tempo" value="${num(bp.maxConcurrentVms) || 2}" ${off}>${ico('plus', 'Mais', 'stepup')}</div></div>
+          <div class="field"><label for="maxUsd">Gasto máximo por VM</label><div class="money"><input class="input" id="maxUsd" name="maxUsd" inputmode="decimal" value="${(num(bp.maxSessionSpendCents) / 100).toFixed(2).replace('.', ',')}" ${off}></div></div></div>
+        <div class="field"><label for="defTtl">Prazo padrão para desligar</label><input class="input" id="defTtl" name="defTtl" style="max-width:180px" value="${ttlText(ttl)}" placeholder="2h ou 90m" ${off}><small>Você ainda escolhe o prazo em cada VM. O máximo é ${dur(num(bp.maxTtlSeconds) || 28800)}.</small></div>
+        <div>${btn('Salvar limites', 'none', { submit: true, cls: 'main', off: !live() })}</div></div></form>
+      <div class="pref"><div><h2>Avisos</h2><p>Quando o agente termina, trava ou uma VM está perto de desligar.</p></div><div class="fields">
+        ${toggle('n_enabled', 'Receber avisos', 'Desligue para silenciar todos os canais.', snap.notifyEnabled !== false)}${toggle('n_desktop', 'Notificação do sistema', 'Aparece no canto da tela.', snap.notifyDesktop !== false)}${toggle('n_bell', 'Som no terminal', 'Um bipe quando você usa pela linha de comando.', snap.notifyBell !== false)}
+        <form class="field" id="webhook-form"><label for="webhook">Webhook ${snap.notifyWebhookConfigured ? html`<span class="chip ok">Configurado</span>` : ''}</label><div class="withBtn"><input class="input" id="webhook" name="webhook" type="url" required placeholder="${snap.notifyWebhookConfigured ? 'Cole outro endereço para trocar' : 'https://'}" ${off}>${btn('Salvar', 'none', { submit: true, off: !live() })}</div><small>Recebe cada aviso em JSON. Serve para Slack, Discord ou o seu servidor.</small></form>
+        <div>${btn('Mandar um aviso de teste', 'notiftest', { icon: 'bell', off: !live() })}</div></div></div>
+      <div class="pref"><div><h2>Diagnóstico</h2><p>Confere Git, T3, provedor e permissões. Rode se algo não estiver funcionando.</p></div><div class="fields">${checks || ''}<div>${btn(state.doctor ? 'Conferir de novo' : 'Conferir agora', 'doctor', { icon: 'pulse', off: !live() })}</div></div></div>
+      <div class="pref"><div><h2>Sobre</h2></div><div class="fields"><dl class="facts"><dt>Versão</dt><dd>${snap.version}</dd><dt>Provedor</dt><dd>${providerName()}</dd>${snap.accountLimits && snap.accountLimits.accountPlan ? html`<dt>Plano</dt><dd>${snap.accountLimits.accountPlan}</dd>` : ''}</dl>
+        <div class="row">${live() ? btn('Encerrar o Poseidon', 'quit', { icon: 'power' }) : btn('Copiar dados em JSON', 'copyjson', { icon: 'copy' })}</div></div></div></div></div>`);
+  }
+
+  const RENDER = { fleet: renderFleet, snaps: renderSnapshots, batches: renderWavesPanel, activity: renderActivity, prefs: renderSettings };
+  function draw() {
+    if (!state.snap) return;
+    chrome();
+    const ae = document.activeElement, typing = ae && main.contains(ae) && ae.matches('input,textarea,select');
+    if (typing && ae.id === 'q') paintOthers();
+    else if (!typing) {
+      const back = ae && main.contains(ae) ? [ae.dataset.act, ae.dataset.id] : null;
+      RENDER[state.page]();
+      if (back) { const el = $$('[data-act]', main).find((x) => x.dataset.act === back[0] && x.dataset.id === back[1]); if (el) el.focus({ preventScroll: true }); }
+    }
+    if (state.sel) {
+      const it = find(state.sel);
+      if (!it) closeInspector();
+      else openInspector(it, true);
+    }
+  }
+  function go(page) { closeInspector(); state.page = page; state.query = ''; state.filter = 'all'; chrome(); RENDER[page](); scroller.scrollTop = 0; }
+
+  /* ---------- Dialogs ---------- */
+  function modal(content, cls = '') { dlg.className = cls; paint(dlg, content); if (!dlg.open) dlg.showModal(); }
+  const plain = (title, body) => html`<div class="plain"><div class="between"><h2>${title}</h2>${ico('close', 'Fechar', 'close')}</div>${body}</div>`;
+  const native = () => Boolean(window.ipc && typeof window.ipc.postMessage === 'function');
+  const repoField = (value) => html`<div class="field"><label for="cwd">Repositório</label><div class="withBtn"><input class="input mono" id="cwd" name="cwd" list="repos" autocomplete="off" spellcheck="false" placeholder="C:\\projetos\\meu-app" value="${value}">${native() ? html`<button type="button" class="btn" style="height:40px;padding:0 12px" data-act="pickdir" aria-label="Escolher pasta" title="Escolher pasta">${I('folder')}</button>` : ''}</div><datalist id="repos">${list('recentRepos').map((r) => html`<option value="${r}"></option>`)}</datalist></div>`;
+  window.poseidonPickedFolder = (path) => { const el = $('#cwd'); if (el && path) { el.value = path; el.dispatchEvent(new Event('input', { bubbles: true })); } };
+
+  const STOP = new Set('a o as os um uma de do da dos das em no na nos nas para por com e ou que the an to of in on for with and or add'.split(' '));
+  const nameFrom = (text) => slugify(String(text).split(/\n/)[0].split(/\s+/).filter((w) => w && !STOP.has(w.toLowerCase())).slice(0, 3).join(' ')).slice(0, 32).replace(/-+$/, '');
+
+  function openNewVmModal(fromSnap) {
+    if (!live()) return toast('Este é um arquivo somente leitura. Abra o app do Poseidon para criar VMs.', true);
+    const profiles = list('profiles'), snaps = list('snapshots'), maxTtl = num(policy().maxTtlSeconds) || 28800, defTtl = num(policy().defaultTtlSeconds) || 7200;
+    const ttls = Array.from(new Set([3600, defTtl, 14400, maxTtl])).filter((t) => t <= maxTtl).sort((a, b) => a - b);
+    let plan = null, running = false, named = false, errors = [], started = 0;
+    modal(html`<form class="compose" id="vm-form" autocomplete="off"><div class="form"><h2>Nova VM</h2>
+      <div class="field"><label for="message">O que o agente vai fazer?</label><textarea class="area" id="message" name="message" rows="3" autofocus placeholder="Ex.: implementar login com Google e cobrir com testes"></textarea><small>Vai como primeiro prompt no T3 da VM. Deixe vazio se quiser só a máquina.</small></div>
+      <div class="two">${repoField(list('recentRepos')[0] || '')}<div class="field"><label for="name">Nome</label><input class="input" id="name" name="name" spellcheck="false" maxlength="40" placeholder="login-google"></div></div>
+      <fieldset class="field"><legend class="lbl" style="margin-bottom:7px">Tamanho</legend><div class="sizes">${SIZES.map((z) => html`<label class="pick"><input type="radio" name="size" value="${z.id}" ${z.id === 'default' ? raw('checked') : canUse(z.id) ? '' : raw('disabled')}><span>${ship(z.id)}<b>${z.name}</b><small>${z.cpu} vCPU, ${z.ram} GB</small><small>${canUse(z.id) ? money(hourly(z.id)) + '/h' : 'Fora do seu plano'}</small></span></label>`)}</div></fieldset>
+      <fieldset class="field"><legend class="lbl" style="margin-bottom:7px">Desligar depois de</legend><div class="seg">${ttls.map((t) => html`<label><input type="radio" name="ttl" value="${ttlText(t)}" ${t === defTtl ? raw('checked') : ''}><span>${dur(t)}</span></label>`)}</div></fieldset>
+      ${profiles.length ? html`<fieldset class="field"><legend class="lbl" style="margin-bottom:7px">Ambiente</legend><div class="envs"><label class="pick"><input type="radio" name="profile" value="" checked><span><b>Básico</b><small>Só o Linux do ${providerName()}</small></span></label>${profiles.map((p) => html`<label class="pick"><input type="radio" name="profile" value="${p.name}"><span><b>${p.title || p.name}</b><small>${PROFILE_PT[p.name] || p.description}</small></span></label>`)}</div></fieldset>` : ''}
+      ${snaps.length ? html`<div class="field"><label for="fromSnap">Começar de</label><select class="input" id="fromSnap" name="fromSnap"><option value="">Imagem limpa</option>${snaps.map((s) => { const n = s.name || s.snapshotId; return html`<option value="${n}" ${n === fromSnap ? raw('selected') : ''}>Snapshot ${n}</option>`; })}</select></div>` : ''}
+      <div class="setting"><div><b>Destruir depois do merge</b><br><small>Quando a branch entrar na base, a VM some e para de custar.</small></div>${sw('formswitch', 'Destruir depois do merge', true)}</div>
+      <details><summary>Opções de Git ${I('down')}</summary><div class="inside"><div class="two"><div class="field"><label for="base">Partir de</label><input class="input mono" id="base" name="base" value="HEAD" spellcheck="false"></div><div class="field"><label for="branch">Nome da branch</label><input class="input mono" id="branch" name="branch" spellcheck="false" placeholder="automático"></div></div>
+        <div class="field"><label for="source">Como o código chega na VM</label><select class="input" id="source" name="source"><option value="">Automático</option><option value="remote">Clonar do repositório remoto</option><option value="bundle">Enviar o histórico local, sem remoto</option></select></div></div></details></div>
+      <div class="voyage" aria-live="polite"></div></form>`, 'wide');
+
+    const form = $('#vm-form'), side = $('.voyage', form), destroySw = $('.sw', form);
+    const read = () => {
+      const f = new FormData(form), g = (k) => String(f.get(k) || '').trim();
+      return { name: g('name'), cwd: g('cwd'), vmSize: g('size') || 'default', ttl: g('ttl'), profile: g('profile'), fromSnapshot: g('fromSnap'), sourceMode: g('source'), baseRef: g('base') || 'HEAD', branch: g('branch'), message: g('message'), autoDestroyOnMerge: destroySw.getAttribute('aria-checked') === 'true', autoDestroyExplicit: true };
+    };
+    function side1() {
+      const r = read(), size = SIZES.find((z) => z.id === r.vmSize) || SIZES[1], secs = plan ? num(plan.ttlSeconds) : parseTtl(r.ttl), rate = plan ? num(plan.estimatedHourlyCents) : hourly(size.id), max = plan ? num(plan.estimatedMaxCents) : Math.ceil(secs * rate / 3600), lim = S().accountLimits;
+      const msgs = errors.map((e) => ['bad', e]);
+      if (!errors.length) {
+        const kept = plan ? (plan.dirtyExcluded || []).length + (plan.untrackedExcluded || []).length : 0;
+        if (kept) msgs.push(['warn', `${plural(kept, 'arquivo não commitado fica', 'arquivos não commitados ficam')} só na sua máquina. Faça commit antes se o agente precisar ${kept === 1 ? 'dele' : 'deles'}.`]);
+        if (plan && plan.sourceMode === 'bundle') msgs.push(['', 'O histórico de commits vai direto da sua máquina, incluindo arquivos já apagados.']);
+        if (lim && num(lim.creditBalanceCents) < max) msgs.push(['warn', `O saldo de ${money(lim.creditBalanceCents)} não cobre o prazo inteiro.`]);
+        (plan && plan.warnings || []).filter((w) => !/uncommitted|untracked|bundle mode|auto-destroy|low provider wallet/.test(w)).forEach((w) => msgs.push(['warn', w]));
+      }
+      const label = running ? html`<span class="spin"></span>${plan ? 'Criando a VM' : 'Conferindo'}` : plan ? 'Criar VM' : 'Conferir';
+      paint(side, html`${seaStrip(ship(size.id, { kind: 'managed' }))}${ico('close', 'Fechar', 'close', { cls: 'x' })}<div class="txt"><div><h3>${r.name || 'Sem nome ainda'}</h3><span class="mono cut">${plan ? plan.targetBranch : r.branch || 'poseidon/' + (slugify(r.name) || '…')}</span></div>
+        <dl><div><dt>Máquina</dt><dd>${size.cpu} vCPU, ${size.ram} GB</dd></div>${plan ? html`<div><dt>Código</dt><dd>${plan.repoName}, ${plan.baseRef} <span class="mono">${String(plan.baseCommit).slice(0, 7)}</span></dd></div>` : ''}<div><dt>Desliga</dt><dd>${secs ? `às ${clock(Date.now() + secs * 1000)}` : 'só quando você mandar'}</dd></div><div><dt>Custo por hora</dt><dd>${money(rate)}</dd></div><div><dt>Custo máximo</dt><dd>${money(max)}</dd></div></dl>
+        ${msgs.length ? html`<ul class="msgs">${msgs.slice(0, 4).map(([c, m]) => html`<li class="${c}">${m}</li>`)}</ul>` : ''}
+        <div class="go"><button type="submit" class="btn lg ${plan ? 'set' : ''}" ${running ? raw('disabled') : ''}>${label}</button><small>${running && plan ? html`Não feche o app. Já se passaram <span id="elapsed">0 s</span>.` : plan ? 'A cobrança começa quando você criar.' : 'Nada é criado ainda.'}</small></div></div>`);
+    }
+    const profileOf = () => profiles.find((p) => p.name === read().profile);
+    form.addEventListener('input', (ev) => {
+      const n = ev.target.name;
+      if (n === 'name') named = Boolean(ev.target.value);
+      if (n === 'message' && !named) $('#name').value = nameFrom(ev.target.value);
+      if (n === 'profile') {
+        const p = profileOf();
+        if (p) {
+          const z = $(`input[name=size][value="${p.vmSize}"]`, form), t = ttls.filter((x) => x >= num(p.ttlSeconds))[0];
+          if (z && !z.disabled) z.checked = true;
+          if (t) $(`input[name=ttl][value="${ttlText(t)}"]`, form).checked = true;
+        }
+      }
+      if (n !== 'message' || !named) plan = null;
+      errors = [];
+      side1();
+    });
+    destroySw.addEventListener('click', () => { plan = null; setTimeout(side1); });
+    form.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); form.requestSubmit(); } });
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (running) return;
+      const r = read();
+      errors = [];
+      if (!r.cwd) errors.push('Escolha a pasta do repositório.');
+      if (!r.name) errors.push('Dê um nome para a VM.');
+      if (errors.length) { side1(); $(r.cwd ? '#name' : '#cwd').focus(); return; }
+      running = true;
+      started = Date.now();
+      side1();
+      const timer = setInterval(() => { const el = $('#elapsed'); if (el) el.textContent = Math.round((Date.now() - started) / 1000) + ' s'; }, 1000);
+      const res = plan
+        ? await api('/api/sessions/start', { planId: plan.planId, fromSnapshot: r.fromSnapshot, message: r.message, autoDestroyOnMerge: r.autoDestroyOnMerge, autoDestroyExplicit: true, requestId: 'ui-' + started }, null)
+        : await api('/api/sessions/plan', r, null);
+      clearInterval(timer);
+      running = false;
+      if (!form.isConnected) return;
+      if (res.ok && plan) { dlg.close(); go('fleet'); toast(`${r.name} está no ar`); return; }
+      if (res.ok) plan = res.data; else { errors = [explain(res)]; }
+      side1();
+      const b = $('.btn.lg', side);
+      if (b) b.focus();
+    });
+    side1();
+  }
+  /** Turns control-plane refusals into a sentence that says what to do. Unknown ones keep the original text. */
+  const REFUSALS = {
+    concurrency_full: 'Todas as vagas do Poseidon estão em uso. Pause uma VM ou aumente o limite nas preferências.',
+    budget_exceeded: 'Essa combinação passa do gasto máximo por VM. Escolha um tamanho menor, um prazo mais curto ou aumente o limite.',
+    ttl_exceeded: 'O prazo passa do máximo permitido.',
+    no_git_remote: 'Esse repositório não tem um remoto "origin". Em Opções de Git, escolha enviar o histórico local.',
+    invalid_branch_name: 'Esse nome de branch não é válido.',
+    session_name_exists: 'Você já tem uma VM ativa com esse nome. Escolha outro.',
+    already_managed: 'Essa VM já é gerenciada pelo Poseidon.',
+    agent_busy: 'O agente ainda está trabalhando. Exporte quando ele terminar.',
+    export_unstable: 'Os arquivos mudaram durante a exportação. Espere o agente parar e tente de novo.',
+    export_verify_failed: 'O código veio da VM, mas não passou na conferência. Tente exportar de novo.',
+    export_required: 'Nada foi exportado ainda. Exporte antes ou ligue "Destruir mesmo sem exportar".',
+    dirty_since_export: 'A VM mudou depois da última exportação. Exporte de novo ou ligue "Destruir mesmo sem exportar".',
+    remote_unconfirmed: 'Não consegui conferir o que há dentro da VM. Para destruir assim mesmo, ligue "Destruir mesmo sem exportar".',
+    vm_stopped: 'Essa VM está parada. Retome antes de abrir no T3.',
+    vm_not_running: 'Essa VM está parada. Retome primeiro.',
+    vm_missing: 'Essa VM não existe mais no provedor.',
+    vm_not_provisioned: 'Essa VM ainda não terminou de ser criada.',
+    thread_missing: 'Ainda não há uma conversa com o agente nessa VM.',
+    needs_auth: 'O agente precisa de login. Abra a VM no T3 e entre na conta.',
+    delivery_unknown: 'Não sei se a mensagem chegou. Atualize o estado da VM antes de mandar outra vez.',
+    tunnel_failed: 'Não consegui abrir o túnel até a VM.',
+    process_timeout: 'Demorou demais e parei de esperar. Tente de novo.'
+  };
+  function explain(res) {
+    const text = res.message || '';
+    if (res.errorCode === 'provider_quota_blocked') return `O ${providerName()} não deixou criar: ${text}`;
+    if (REFUSALS[res.errorCode]) return REFUSALS[res.errorCode];
+    if (/not a (valid )?git/i.test(text)) return 'Essa pasta não é um repositório Git. Escolha a pasta que tem o .git.';
+    return text || 'Não deu certo. Tente de novo.';
+  }
+
+  /* Batch composer: tasks are plain objects; the DAG is recomputed on every edit. */
+  function openBatchModal() {
+    if (!live()) return toast('Este é um arquivo somente leitura. Abra o app do Poseidon para criar lotes.', true);
+    let uid = 0, running = false, errors = [];
+    const fresh = () => ({ uid: ++uid, name: '', prompt: '', deps: new Set() });
+    const tasks = [fresh(), fresh()];
+    const title = (t) => t.name.trim() || nameFrom(t.prompt) || `Tarefa ${tasks.indexOf(t) + 1}`;
+    const waves = () => {
+      const left = new Set(tasks), done = new Set(), out = [];
+      while (left.size) {
+        const w = Array.from(left).filter((t) => Array.from(t.deps).every((d) => done.has(d)));
+        if (!w.length) return null;
+        w.forEach((t) => { left.delete(t); });
+        w.forEach((t) => done.add(t.uid));
+        out.push(w);
+      }
+      return out;
+    };
+    modal(html`<form class="compose" id="batch-form" autocomplete="off"><div class="form"><h2>Novo lote</h2><div class="two">${repoField(list('recentRepos')[0] || '')}<div class="field"><label for="bname">Nome do lote</label><input class="input" id="bname" name="bname" value="lote" spellcheck="false"></div></div>
+      <div class="field"><span class="lbl">Tarefas</span><div id="tasks" style="display:grid;gap:10px"></div><div>${btn('Mais uma tarefa', 'none', { cls: 'sm', icon: 'plus', id: 'add' })}</div></div>
+      <div class="two"><div class="field"><label for="conc">VMs ao mesmo tempo</label><input class="input" id="conc" name="conc" type="number" min="1" max="16" value="${Math.min(2, num(policy().maxConcurrentVms) || 2)}"></div><div class="field"><label for="bsize">Tamanho das VMs</label><select class="input" id="bsize" name="bsize">${SIZES.filter((z) => canUse(z.id)).map((z) => html`<option value="${z.id}" ${z.id === 'default' ? raw('selected') : ''}>${z.name}, ${z.cpu} vCPU e ${z.ram} GB</option>`)}</select></div></div>
+      <div class="setting"><div><b>Exportar ao terminar</b><br><small>Traz os commits de cada tarefa para o seu repositório.</small></div>${sw('formswitch', 'Exportar ao terminar', true)}</div>
+      <div class="setting"><div><b>Pausar VMs entre ondas</b><br><small>Quem já terminou para de custar.</small></div>${sw('formswitch', 'Pausar VMs entre ondas', true)}</div></div><div class="voyage"></div></form>`, 'wide');
+    const form = $('#batch-form'), side = $('.voyage', form), box = $('#tasks');
+    const paintTasks = () => paint(box, tasks.map((t, i) => html`<div class="task" data-uid="${t.uid}"><div class="between"><input class="ttl" data-f="name" aria-label="Nome da tarefa" placeholder="Tarefa ${i + 1}" value="${t.name}">${tasks.length > 1 ? html`<button type="button" class="ico" style="width:26px;height:26px" data-drop aria-label="Remover tarefa" title="Remover tarefa">${I('close')}</button>` : ''}</div>
+      <textarea class="area" data-f="prompt" rows="2" aria-label="Prompt da tarefa" placeholder="O que o agente deve fazer">${t.prompt}</textarea>
+      ${tasks.length > 1 ? html`<div class="row" style="flex-wrap:wrap"><small>Depois de</small>${tasks.filter((o) => o !== t).map((o) => html`<button type="button" class="dep" data-dep="${o.uid}" aria-pressed="${t.deps.has(o.uid) ? 'true' : 'false'}">${title(o)}</button>`)}</div>` : ''}</div>`));
+    const relabel = () => $$('.dep', box).forEach((b) => { const o = tasks.find((x) => x.uid === num(b.dataset.dep)); if (o) b.textContent = title(o); });
+    const side2 = () => {
+      const w = waves(), rate = hourly($('#bsize').value), secs = num(policy().defaultTtlSeconds) || 7200;
+      const msgs = errors.map((e) => ['bad', e]);
+      if (!w) msgs.unshift(['bad', 'Há tarefas esperando umas pelas outras em círculo. Tire uma das dependências.']);
+      paint(side, html`${seaStrip(ship($('#bsize').value, { kind: 'managed' }))}${ico('close', 'Fechar', 'close', { cls: 'x' })}<div class="txt"><h3>${w ? `${plural(tasks.length, 'tarefa', 'tarefas')} em ${plural(w.length, 'onda', 'ondas')}` : 'Ordem impossível'}</h3>
+        ${w ? html`<ol class="route">${w.map((ts, i) => html`<li><span>Onda ${i + 1}</span><div class="crew">${ts.map((t) => html`<b>${title(t)}</b>`)}</div></li>`)}</ol>` : ''}<dl><div><dt>Custo máximo</dt><dd>${money(Math.ceil(secs * rate / 3600) * tasks.length)}</dd></div></dl>
+        ${msgs.length ? html`<ul class="msgs">${msgs.map(([c, m]) => html`<li class="${c}">${m}</li>`)}</ul>` : ''}<div class="go"><button type="submit" class="btn lg set" ${running || !w ? raw('disabled') : ''}>${running ? html`<span class="spin"></span>Rodando o lote` : 'Rodar lote'}</button><button type="button" class="btn lg" data-plan ${running || !w ? raw('disabled') : ''}>Só planejar</button><small>Planejar não cria nenhuma VM.</small></div></div>`);
+    };
+    form.addEventListener('input', (ev) => {
+      const el = ev.target.closest('.task'), t = el && tasks.find((x) => x.uid === num(el.dataset.uid));
+      if (t && ev.target.dataset.f) { t[ev.target.dataset.f] = ev.target.value; relabel(); }
+      errors = [];
+      side2();
+    });
+    const submit = async (path) => {
+      const cwd = $('#cwd').value.trim(), used = new Set(), ids = new Map();
+      errors = [];
+      if (!cwd) errors.push('Escolha a pasta do repositório.');
+      if (tasks.some((t) => !t.prompt.trim())) errors.push('Escreva o que cada tarefa deve fazer.');
+      if (errors.length) return side2();
+      tasks.forEach((t) => { const base = slugify(title(t)) || 'tarefa'; let id = base, n = 2; while (used.has(id)) id = `${base}-${n++}`; used.add(id); ids.set(t.uid, id); });
+      const [exp, stop] = $$('.sw', form).map((s) => s.getAttribute('aria-checked') === 'true'), conc = num($('#conc').value) || 1;
+      const manifest = { name: slugify($('#bname').value) || 'lote', baseRef: 'HEAD', maxConcurrency: conc, tasks: tasks.map((t) => ({ id: ids.get(t.uid), name: ids.get(t.uid), prompt: t.prompt.trim(), dependsOn: Array.from(t.deps).map((d) => ids.get(d)), vmSize: $('#bsize').value, ttlSeconds: num(policy().defaultTtlSeconds) || 7200, autoDestroyOnMerge: true })) };
+      running = true;
+      side2();
+      const res = await api(path, { manifestJson: JSON.stringify(manifest), cwd, concurrency: conc, autoExport: exp, autoStop: stop }, null);
+      running = false;
+      if (!form.isConnected) return;
+      if (res.ok) { dlg.close(); go('batches'); toast(path.endsWith('run') ? 'Lote executado' : 'Lote planejado'); return; }
+      errors = [explain(res)];
+      side2();
+    };
+    form.addEventListener('submit', (ev) => { ev.preventDefault(); if (!running) submit('/api/batches/run'); });
+    form.addEventListener('click', (ev) => {
+      const b = ev.target.closest('button');
+      if (!b) return;
+      if (b.hasAttribute('data-plan')) return submit('/api/batches/plan');
+      const el = b.closest('.task'), t = el && tasks.find((x) => x.uid === num(el.dataset.uid));
+      if (b.dataset.id === 'add') { const n = fresh(); tasks.push(n); paintTasks(); side2(); const f = $(`[data-uid="${n.uid}"] .area`, box); f.focus(); f.scrollIntoView({ block: 'nearest' }); }
+      else if (b.hasAttribute('data-drop')) { tasks.splice(tasks.indexOf(t), 1); tasks.forEach((x) => x.deps.delete(t.uid)); paintTasks(); side2(); }
+      else if (b.dataset.dep) { const d = num(b.dataset.dep); if (t.deps.has(d)) t.deps.delete(d); else t.deps.add(d); b.setAttribute('aria-pressed', t.deps.has(d) ? 'true' : 'false'); side2(); }
+    });
+    paintTasks();
+    side2();
+  }
+
+  function openSnapshotModal(pre) {
+    const ready = fleetItems().filter((x) => x.kind === 'managed' && x.on);
+    if (!ready.length) return toast('Você precisa de uma VM sua ativa para salvar um snapshot.', true);
+    const from = pre && pre.kind === 'managed' ? pre : ready[0];
+    modal(plain('Salvar snapshot', html`<form id="snap-form" style="display:grid;gap:16px"><div class="field"><label for="ssession">VM</label><select class="input" id="ssession" name="session">${ready.map((m) => html`<option value="${m.id}" ${m.id === from.id ? raw('selected') : ''}>${m.name}</option>`)}</select></div>
+      <div class="field"><label for="sname">Nome do snapshot</label><input class="input" id="sname" name="name" required autofocus value="${slugify(from.name + '-pronto')}"></div>
+      <div class="setting"><div><b>Guardar também a memória</b><br><small>Volta com os processos rodando. Demora mais.</small></div>${sw('formswitch', 'Guardar também a memória', false)}</div>
+      <div class="foot">${btn('Cancelar', 'close')}${btn('Salvar', 'none', { submit: true, cls: 'main' })}</div></form>`));
+    $('#snap-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const f = new FormData(ev.target), exact = $('.sw', ev.target).getAttribute('aria-checked') === 'true';
+      const r = await api('/api/snapshots/save', { session: String(f.get('session')), name: String(f.get('name')).trim(), exact }, 'Snapshot salvo');
+      if (r.ok) { dlg.close(); go('snaps'); }
+    });
+  }
+  function openDestroyModal(it) {
+    const exp = it.s.lastExport;
+    modal(plain(`Destruir ${it.name}?`, html`<form id="del-form" style="display:grid;gap:16px"><p>${exp ? html`O disco da VM é apagado de vez. O código exportado em ${when(exp.exportedAt)} continua no seu repositório.` : html`O disco da VM é apagado de vez e <b class="badT">nada foi exportado ainda</b>. Se houver trabalho lá dentro, exporte antes.`}</p>
+      <div class="field"><label for="confirm">Digite ${it.name} para confirmar</label><input class="input" id="confirm" name="confirm" required autofocus autocomplete="off" spellcheck="false"></div>
+      <div class="setting"><div><b>Destruir mesmo sem exportar</b><br><small>Ignora a proteção contra perda de código.</small></div>${sw('formswitch', 'Destruir mesmo sem exportar', false)}</div>
+      <div class="foot">${btn('Cancelar', 'close')}${btn('Destruir VM', 'none', { submit: true, cls: 'kill', off: true })}</div></form>`));
+    const form = $('#del-form'), go2 = $('.kill', form), field = $('#confirm');
+    field.addEventListener('input', () => { go2.disabled = field.value.trim() !== it.name; });
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const r = await api('/api/sessions/destroy', { session: it.id, confirm: field.value.trim(), force: $('.sw', form).getAttribute('aria-checked') === 'true' }, `${it.name} foi destruída`);
+      if (r.ok) { dlg.close(); closeInspector(); }
+    });
+  }
+  async function connect(it) {
+    const r = await api('/api/sessions/connect', { session: it.id }, null);
+    if (!r.ok || !r.data) return toast(explain(r), true);
+    const cmd = Array.isArray(r.data.forwardCommand) ? r.data.forwardCommand.join(' ') : '', url = safeUrl(r.data.localUrl);
+    modal(plain(`Abrir ${it.name} no T3`, html`<div class="field"><span class="lbl">1. Abra o túnel no seu terminal</span>${copyRow(cmd)}</div><div class="field"><span class="lbl">2. Conecte o T3 neste endereço</span>${copyRow(r.data.localUrl || '')}</div><p class="sub">Deixe o terminal aberto enquanto usa a VM. Se o T3 pedir pareamento, rode <code>t3 pair</code>. O Poseidon não guarda esse código.</p>
+      <div class="foot">${btn('Fechar', 'close')}${url ? html`<a class="btn main" href="${url}" target="_blank" rel="noreferrer">${I('arrow')}Abrir endereço</a>` : ''}</div>`));
+  }
+
+  function openPalette() {
+    const acts = [['Nova VM', 'plus', () => openNewVmModal(''), 'N'], ['Novo lote', 'batch', openBatchModal, ''], ['Medir uso das VMs', 'pulse', () => run('sample'), ''], ['Conferir merges', 'branch', () => run('reconcile'), ''], ['Atualizar agora', 'refresh', () => run('refresh'), '']]
+      .concat(PAGES.map(([id, label, icon]) => ['Ir para ' + label, icon, () => go(id), '']));
+    const all = acts.map(([label, icon, fn, key]) => ({ label, art: I(icon), fn, note: key })).concat(fleetItems().map((it) => ({ label: shortName(it.name), hay: it.vmId, art: shipOf(it), fn: () => { if (state.page !== 'fleet') go('fleet'); openInspector(it); }, note: it.on ? 'Ativa' : 'Parada' })));
+    let at = 0, hits = all;
+    modal(html`<input id="pal" autofocus placeholder="Buscar VM ou comando" aria-label="Buscar VM ou comando" autocomplete="off" spellcheck="false"><ul role="listbox"></ul>`, 'palette');
+    const ul = $('ul', dlg), inp = $('#pal');
+    const show = () => { paint(ul, hits.length ? hits.map((h, i) => html`<li role="option" data-i="${i}" aria-selected="${i === at ? 'true' : 'false'}">${h.art}<span class="cut">${h.label}</span>${h.note && html`<small>${h.note}</small>`}</li>`) : html`<div class="none">Nada com esse nome.</div>`); const el = $('[aria-selected=true]', ul); if (el) el.scrollIntoView({ block: 'nearest' }); };
+    const pick = (i) => { const h = hits[i]; if (h) { dlg.close(); h.fn(); } };
+    const flat = (s) => slugify(s).replace(/-/g, ' ');
+    inp.addEventListener('input', () => { const q = flat(inp.value); hits = all.filter((h) => flat(h.label + ' ' + (h.hay || '')).includes(q)); at = 0; show(); });
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); at = (at + (ev.key === 'ArrowDown' ? 1 : hits.length - 1)) % Math.max(1, hits.length); show(); }
+      if (ev.key === 'Enter') { ev.preventDefault(); pick(at); }
+    });
+    ul.addEventListener('click', (ev) => { const li = ev.target.closest('li'); if (li) pick(num(li.dataset.i)); });
+    show();
+  }
+
+  function copyText(text) {
+    const fallback = () => modal(plain('Copiar', html`<textarea class="area mono" readonly rows="4">${text}</textarea>`));
+    if (!navigator.clipboard) return fallback();
+    navigator.clipboard.writeText(text).then(() => toast('Copiado'), fallback);
+  }
+
+  /* ---------- Actions ---------- */
+  const SIMPLE = {
+    reconcile: () => api('/api/reconcile', { autoDestroy: true, checkPr: true }, 'Merges conferidos'),
+    sample: () => api('/api/metrics/refresh', { allRemote: true }, 'Uso medido'),
+    notiftest: () => api('/api/notify/test', { title: 'Poseidon', body: 'Os avisos estão funcionando.' }, 'Aviso enviado'),
+    notifclear: () => api('/api/notify/clear', {}, 'Histórico limpo'),
+    refresh: async () => { await poll(true); toast(state.online ? 'Atualizado' : 'O motor do Poseidon não respondeu.', !state.online); },
+    doctor: async () => { const r = await api('/api/doctor', {}, null); if (r.data && Array.isArray(r.data.checks)) { state.doctor = r.data.checks; if (state.page === 'prefs') renderSettings(); } else toast(r.message || 'O diagnóstico não rodou.', true); },
+    quit: async () => { await api('/api/app/shutdown', {}, 'Poseidon encerrado'); try { window.close(); } catch (e) { /* browser tab */ } },
+    new: () => openNewVmModal(''), batch: openBatchModal, palette: openPalette, close: () => dlg.close(), dismiss: closeInspector,
+    clear: () => { state.filter = 'all'; state.query = ''; renderFleet(); }, copyjson: () => copyText(JSON.stringify(state.snap, null, 2)), pickdir: () => window.ipc.postMessage('pick-folder')
+  };
+  const ON_VM = {
+    stop: (it) => api('/api/sessions/stop', { session: it.id, exact: false }, `${it.name} pausada`),
+    resume: (it) => api('/api/sessions/resume', { session: it.id, ttl: '' }, `${it.name} voltou`),
+    /* The provider sets the remaining lifetime instead of adding to it, so send what is left plus one hour. */
+    extend: (it) => {
+      const rest = Math.ceil(secsLeft(it.s.expiresAt) || 0), cap = num(policy().maxTtlSeconds) || 28800, next = Math.min(rest + 3600, cap);
+      if (next - rest < 60) return toast(`Essa VM já está no prazo máximo, ${dur(cap)}.`, true);
+      return api('/api/sessions/extend', { session: it.id, ttl: next + 's' }, next < cap ? 'Mais 1 hora de prazo' : `Prazo no máximo, ${dur(cap)}`);
+    },
+    export: (it) => api('/api/sessions/export', { session: it.id, verify: true }, 'Código exportado para o seu repositório'),
+    status: (it) => api('/api/sessions/status', { session: it.id }, 'Estado atualizado'),
+    destroy: openDestroyModal, connect, snapshot: openSnapshotModal, inspect: (it) => openInspector(it),
+    adoptask: (it) => { openInspector(it); const f = $('#adopt-form input'); if (f) { f.scrollIntoView({ block: 'center' }); f.select(); } }
+  };
+  function run(act, id, el) {
+    if (SIMPLE[act]) return SIMPLE[act]();
+    if (act === 'page') return go(id);
+    if (act === 'copy') return copyText(id);
+    if (act === 'newfrom') return openNewVmModal(id);
+    if (act === 'filter') { state.filter = id; $$('.seg [data-act=filter]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.id === id ? 'true' : 'false')); return paintOthers(); }
+    if (act === 'fold') { state.open[id] = el.getAttribute('aria-expanded') !== 'true'; paintOthers(); const b = $$('.gHead').find((x) => x.dataset.id === id); if (b) b.focus(); return; }
+    if (act === 'stepup' || act === 'stepdown') { const f = $('#maxVms'); if (act === 'stepup') f.stepUp(); else f.stepDown(); return; }
+    if (act === 'formswitch') return el.setAttribute('aria-checked', el.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    if (/^n_/.test(act)) {
+      const on = el.getAttribute('aria-checked') !== 'true';
+      el.setAttribute('aria-checked', on ? 'true' : 'false');
+      return api('/api/notify/config', { [{ n_enabled: 'enabled', n_desktop: 'desktopToast', n_bell: 'terminalBell' }[act]]: on }, 'Salvo').then((r) => { if (!r.ok) el.setAttribute('aria-checked', on ? 'false' : 'true'); });
+    }
+    if (act === 'snapdel') return modal(plain(`Excluir ${id}?`, html`<p>VMs já criadas a partir dele continuam funcionando.</p><div class="foot">${btn('Cancelar', 'close')}${btn('Excluir snapshot', 'snapdelgo', { id, cls: 'kill' })}</div>`));
+    if (act === 'snapdelgo') { dlg.close(); return api('/api/snapshots/delete', { name: id }, 'Snapshot excluído'); }
+    if (act === 'snapshare') return api('/api/snapshots/share', { name: id }, 'Código de compartilhamento criado');
+    if (act === 'snapshot' && !id) return openSnapshotModal(null);
+    const it = ON_VM[act] && find(id);
+    if (it) return ON_VM[act](it);
+  }
+
+  document.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-act]'), act = el && el.dataset.act;
+    if (state.sel && !dlg.open && !drawer.contains(ev.target) && !(el && ON_VM[act])) closeInspector();
+    if (el && act !== 'none') run(act, el.dataset.id || '', el);
+  });
+  document.addEventListener('submit', async (ev) => {
+    const f = ev.target, data = new FormData(f), it = state.sel && find(state.sel);
+    if (f.id === 'adopt-form' && it) {
+      ev.preventDefault();
+      const r = await api('/api/adopt', { vmId: it.vmId, name: String(data.get('alias')).trim() }, 'VM adotada');
+      if (r.ok) closeInspector();
+    } else if (f.id === 'prompt-form' && it) {
+      ev.preventDefault();
+      const r = await api('/api/sessions/send', { session: it.id, message: String(data.get('message')).trim(), requestId: 'ui-send-' + Date.now() }, 'Enviado para o agente');
+      if (r.ok && $('#prompt')) $('#prompt').value = '';
+    } else if (f.id === 'budget-form') {
+      ev.preventDefault();
+      const usd = parseFloat(String(data.get('maxUsd')).replace(',', '.'));
+      if (!parseTtl(data.get('defTtl'))) return toast('Escreva o prazo como 2h ou 90m.', true);
+      if (!(usd >= 0)) return toast('Escreva o gasto máximo em dólares, como 2,00.', true);
+      api('/api/budget/update', { maxConcurrentVms: num(data.get('maxVms')) || 2, defaultTtl: String(data.get('defTtl')).trim(), maxSessionSpendCents: Math.round(usd * 100) }, 'Limites salvos');
+    } else if (f.id === 'webhook-form') {
+      ev.preventDefault();
+      api('/api/notify/config', { webhookUrl: String(data.get('webhook')).trim() }, 'Webhook salvo');
+    }
+  });
+  document.addEventListener('input', (ev) => { if (ev.target.id === 'q') { state.query = ev.target.value; paintOthers(); } });
+  document.addEventListener('keydown', (ev) => {
+    const typing = ev.target.matches('input,textarea,select');
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); if (dlg.open && dlg.className === 'palette') dlg.close(); else if (!dlg.open) openPalette(); return; }
+    if (dlg.open) return;
+    if (ev.key === 'Escape' && state.sel) return closeInspector();
+    if (!typing && ev.key === '/' && $('#q')) { ev.preventDefault(); $('#q').focus(); }
+    if (!typing && !ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key.toLowerCase() === 'n' && live()) { ev.preventDefault(); openNewVmModal(''); }
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('.vm,.line')) { ev.preventDefault(); run('inspect', ev.target.dataset.id); }
+  });
+  let press = null;
+  dlg.addEventListener('mousedown', (ev) => { press = ev.target; });
+  dlg.addEventListener('click', (ev) => { if (ev.target === dlg && press === dlg && dlg.className !== 'wide') dlg.close(); });
+  window.addEventListener('resize', () => { clearTimeout(placeBoats.t); placeBoats.t = setTimeout(placeBoats, 60); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+
+  try { state.snap = JSON.parse($('#poseidon-data').textContent || '{}'); } catch (e) { state.snap = { sessions: [], discovered: [], metrics: [] }; }
+  state.print = fingerprint(state.snap);
+  draw();
+  setInterval(tick, 20000);
+  if (isHttp) setInterval(poll, 5000);
+"##
+}

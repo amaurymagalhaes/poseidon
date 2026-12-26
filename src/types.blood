@@ -364,6 +364,8 @@ pub struct AccountLimits {
     pub starts_today_used: u64 = 0
     pub starts_today_limit: u64 = 0
     pub account_plan: str = ""
+    /// VM sizes this account cannot start, as reported by the provider.
+    pub unavailable_sizes: Vec<str> = []
 }
 
 /// Reusable environment profile recipe.

@@ -1,6 +1,6 @@
 [package]
 name = "poseidon-desktop"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Native lightweight Win32/WebView2 desktop app shell for Poseidon (pure Blood backend)"
 
@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 tao = "0.32"
 wry = "0.50"
+rfd = { version = "0.15", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

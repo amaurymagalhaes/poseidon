@@ -1,0 +1,127 @@
+/// Aegean harbor artwork for the Poseidon console: ships drawn per VM size, the port
+/// panorama behind the fleet page, and the small sea strips used by cards and dialogs.
+/// Everything is static inline SVG so an idle window costs no CPU or GPU time.
+namespace poseidon.dashboard_art
+
+/// Returns the JavaScript that draws ships and scenery. Colors come from CSS custom properties.
+pub fn script() -> str {
+    r##"
+  /* ---------- Safe HTML templating: every interpolation is escaped unless it is Safe ---------- */
+  class Safe { constructor(s) { this.s = s; } toString() { return this.s; } }
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+  const put = (v) => v == null || v === false || v === true ? '' : Array.isArray(v) ? v.map(put).join('') : v instanceof Safe ? v.s : esc(v);
+  const html = (parts, ...vals) => new Safe(parts.reduce((out, p, i) => out + put(vals[i - 1]) + p));
+  const raw = (s) => new Safe(s);
+
+  /* ---------- Ships: one hull per VM size, bow to the left, waterline at y=92 ---------- */
+  const EMBLEM = 'M-1.3-9 0-12 1.3-9V8h-2.6ZM-7.5-7l1.6-3 1.6 3v5.6l3 1.6V2l-6.2-3.2ZM7.5-7 5.900-10 4.300-7v5.600l-3 1.600V2l6.200-3.200Z';
+  const SHIPS = {
+    small: {
+      w: 84, hull: 'M14 76H72Q69 92 57 92H30Q18 92 14 76Z', trim: 'M15.500 80.500H71L70 84H17Z',
+      masts: [[45, 24, 76]], sails: ['M48 25Q68 50 71 70H48Z'], shades: ['M48 25Q58 50 58 70H48Z'],
+      furl: ['M46 69Q58 64 72 69 60 73 46 72Z'], emblem: [56, 58, .62]
+    },
+    default: {
+      w: 104, hull: 'M10 74H92Q88 92 74 92H34Q17 92 10 74Z', trim: 'M12 79H91L89.500 83H14.500Z',
+      masts: [[50, 10, 74]], sails: ['M53 11Q82 42 87 68H53Z', 'M47 16Q32 44 18 68H47Z'], shades: ['M53 11Q67 42 68 68H53Z', 'M47 16Q42 44 37 68H47Z'],
+      furl: ['M51 67Q70 61 88 67 72 72 51 70.500Z'], emblem: [64, 50, .78]
+    },
+    large: {
+      w: 136, hull: 'M8 72H126Q122 92 104 92H36Q15 92 8 72Z', trim: 'M10.500 77.500H124.500L122.500 82H13.500Z',
+      masts: [[56, 4, 72], [98, 24, 72]], sails: ['M59 5Q86 38 90 66H59Z', 'M53 10Q34 40 17 66H53Z', 'M101 25Q119 46 122 66H101Z'],
+      shades: ['M59 5Q73 38 73 66H59Z', 'M53 10Q47 40 40 66H53Z', 'M101 25Q110 46 110 66H101Z'],
+      furl: ['M57 65Q74 59 91 65 76 70 57 68.500Z', 'M99 65Q111 60 123 65 113 69 99 68Z'], emblem: [70, 47, .88]
+    },
+    xlarge: {
+      w: 176, hull: 'M4 74 18 70Q24 76 34 76H138Q154 76 158 56 160 46 170 46 164 52 165 64 164 92 140 92H36Q20 92 4 74Z', trim: 'M22 80.500H156L153.500 85H27Z',
+      masts: [[86, 2, 76]], sails: ['M50 12H122Q130 38 122 62H50Q58 38 50 12Z'], shades: ['M96 12H122Q130 38 122 62H96Q104 38 96 12Z'],
+      furl: ['M48 11Q86 5 124 11V17Q86 23 48 17Z'], emblem: [86, 38, 1.35], oars: true, eye: true
+    }
+  };
+  const shipClass = (size) => SHIPS[size] ? size : 'default';
+
+  /** Draws one ship. kind: managed | external | ci; moored ships have their sails furled. */
+  function ship(size, { kind = 'external', moored = false, cls = '' } = {}) {
+    const s = SHIPS[shipClass(size)];
+    const [ex, ey, ek] = s.emblem;
+    const oars = s.oars ? Array.from({ length: 11 }, (_, i) => `M${42 + i * 9.500} 84l-7 16`).join('') : '';
+    return raw(`<svg class="ship ${kind}${moored ? ' moored' : ''} ${cls}" viewBox="0 0 ${s.w} 104" style="aspect-ratio:${s.w}/104" aria-hidden="true">` +
+      `<ellipse class="wake" cx="${s.w / 2}" cy="93" rx="${s.w * .46}" ry="4.500"/>` +
+      s.masts.map(([x, a, b]) => `<path class="mast" d="M${x - 1.200} ${a}h2.400V${b}h-2.400Z"/>`).join('') +
+      (moored
+        ? s.furl.map((d) => `<path class="furl" d="${d}"/>`).join('')
+        : s.sails.map((d) => `<path class="sail" d="${d}"/>`).join('') + s.shades.map((d) => `<path class="shade" d="${d}"/>`).join('') +
+          (kind === 'managed' ? `<path class="emblem" transform="translate(${ex} ${ey}) scale(${ek})" d="${EMBLEM}"/>` : '')) +
+      (oars ? `<path class="oars" d="${oars}"/>` : '') +
+      `<path class="hull" d="${s.hull}"/><path class="trim" d="${s.trim}"/>` +
+      (s.eye ? '<circle class="eye" cx="24" cy="78.500" r="2.200"/>' : '') +
+      '</svg>');
+  }
+
+  /* ---------- Port panorama, anchored to the right edge ---------- */
+  function house(x, y, w, h, o = {}) {
+    const side = Math.round(w * .3);
+    const f = w - side;
+    let s = `<path fill="var(--wall)" d="M${x} ${y}h${f}v${h}h-${f}Z"/><path fill="var(--wall-dim)" d="M${x + f} ${y}h${side}v${h}h-${side}Z"/>`;
+    if (o.dome) {
+      const r = o.dome, cx = x + f / 2 + 1;
+      s += `<path fill="var(--dome)" d="M${cx - r} ${y}a${r} ${r} 0 0 1 ${2 * r} 0Z"/><path fill="var(--dome-dim)" d="M${cx + r * .25} ${y - r * .97}A${r} ${r} 0 0 1 ${cx + r} ${y}h-${r * .62}Q${cx + r * .5} ${y - r * .6} ${cx + r * .25} ${y - r * .97}Z"/><path fill="var(--wall)" d="M${cx - .7} ${y - r - 6}h1.400v6h-1.400ZM${cx - 2.300} ${y - r - 4.500}h4.600v1.300h-4.600Z"/>`;
+    }
+    (o.win || []).forEach(([a, b]) => { s += `<path fill="var(--dome)" d="M${x + a} ${y + b}h4v6h-4Z"/>`; });
+    if (o.door) s += `<path fill="var(--dome)" d="M${x + o.door} ${y + h}v-8a3 3 0 0 1 6 0v8Z"/>`;
+    return s;
+  }
+  function temple(x, y) {
+    const cols = Array.from({ length: 6 }, (_, i) => `<path fill="var(--wall)" d="M${x + 7 + i * 14} ${y - 34}h6v34h-6Z"/><path fill="var(--wall-dim)" d="M${x + 11 + i * 14} ${y - 34}h2v34h-2Z"/>`).join('');
+    return `<path fill="var(--rock-dim)" d="M${x + 6} ${y - 34}h78v34h-78Z"/>${cols}` +
+      `<path fill="var(--wall)" d="M${x} ${y - 41}h90v7h-90ZM${x + 45} ${y - 58}l47 17h-94Z"/><path fill="var(--wall-dim)" d="M${x + 45} ${y - 53}l31 11h-62Z"/>` +
+      `<path fill="var(--wall)" d="M${x - 2} ${y}h94v4h-94ZM${x - 6} ${y + 4}h102v4h-102Z"/><path fill="var(--wall-dim)" d="M${x - 6} ${y + 8}h102v3h-102Z"/>`;
+  }
+  const cypress = (x, y, h) => `<path fill="var(--tree)" d="M${x} ${y}q-7-${h * .4} 0-${h} 7 ${h * .6} 0 ${h}Z"/><path fill="var(--tree-dim)" d="M${x} ${y}q1-${h * .5} 0-${h} 7 ${h * .6} 0 ${h}Z"/>`;
+
+  /** Full-width port scene (300px tall, horizon at y=172). */
+  function harborScene() {
+    const port =
+      '<circle cx="86" cy="150" r="46" fill="var(--sun)"/>' +
+      '<path fill="var(--rock-far)" d="M20 172 66 156 96 160 140 132 188 126 236 98 300 92 520 88V172Z"/>' +
+      '<path fill="var(--rock)" d="M148 206V178L176 170 184 150 226 146 236 126 286 122 296 98 352 92 366 74 520 72V206Z"/>' +
+      '<path fill="var(--rock-dim)" d="M184 150 226 146 222 206H176V170ZM296 98 352 92 340 150 306 146ZM236 126 254 125 248 168 230 160Z"/>' +
+      '<path fill="var(--rock-lit)" d="M366 74 520 72V80L370 82ZM236 126 286 122 285 128 238 132ZM184 150 226 146 225 151 185 155Z"/>' +
+      temple(396, 64) + cypress(384, 76, 30) + cypress(504, 74, 34) +
+      house(300, 76, 36, 22, { win: [[5, 7], [15, 7]] }) + house(330, 84, 40, 26, { dome: 11, door: 11 }) +
+      house(244, 104, 38, 24, { win: [[6, 8]], door: 16 }) + house(276, 110, 34, 30, { dome: 9, win: [[8, 10]] }) +
+      house(364, 98, 44, 26, { win: [[7, 8], [19, 8]] }) + house(402, 108, 40, 32, { dome: 12, door: 11 }) + house(446, 94, 34, 24, { win: [[6, 8]] }) + house(478, 104, 42, 34, { win: [[7, 9], [19, 9]], door: 13 }) +
+      cypress(238, 128, 22) + cypress(446, 140, 26) +
+      house(196, 132, 34, 22, { win: [[6, 7]] }) + house(222, 140, 42, 30, { win: [[7, 9], [18, 9]] }) + house(268, 144, 36, 34, { dome: 10, door: 9 }) + house(308, 136, 42, 38, { win: [[7, 9], [18, 9]], door: 12 }) +
+      house(354, 146, 38, 34, { win: [[8, 10]] }) + house(396, 150, 46, 38, { win: [[8, 10], [20, 10]], door: 13 }) + house(446, 146, 36, 40, { dome: 10, win: [[8, 12]] }) + house(486, 150, 40, 36, { door: 11 }) +
+      house(186, 166, 40, 34, { win: [[8, 10]], door: 17 }) + house(232, 174, 36, 26, { win: [[7, 8]] }) + house(276, 178, 46, 22, { win: [[8, 6], [20, 6]] }) + house(330, 176, 40, 24, { door: 10 }) + house(376, 182, 44, 18, { win: [[8, 5], [20, 5]] }) + house(428, 184, 40, 16, {}) + house(476, 182, 44, 18, { win: [[9, 5], [20, 5]] }) +
+      cypress(176, 200, 26) + cypress(272, 200, 20) + cypress(372, 200, 24) +
+      '<path fill="var(--quay)" d="M36 198H520V208H36Z"/><path fill="var(--quay-dim)" d="M36 208H520V222H36Z"/><path stroke="var(--quay)" stroke-opacity=".5" d="M76 208v14M132 208v14M188 208v14M244 208v14M300 208v14M356 208v14M412 208v14M468 208v14"/>' +
+      '<path fill="var(--sea-3)" d="M36 222H520V230Q400 226 300 229T36 226Z"/>' +
+      '<path fill="var(--wall)" d="M44 160h14l2 38H42Z"/><path fill="var(--wall-dim)" d="M53 160h5l2 38h-6Z"/><path fill="var(--dome)" d="M44 152h14v8H44Z"/><path fill="var(--sail)" d="M46 145h10v7H46Z"/><path fill="var(--dome-dim)" d="M44 145 51 138 58 145Z"/>';
+    return raw(`<svg class="scene" aria-hidden="true"><defs>
+      <linearGradient id="skyG" x2="0" y2="1"><stop stop-color="var(--sky-1)"/><stop offset="1" stop-color="var(--sky-2)"/></linearGradient>
+      <pattern id="swell" width="260" height="14" patternUnits="userSpaceOnUse"><path fill="var(--sea-2)" d="M0 8Q65 0 130 8T260 8V14H0Z"/></pattern>
+      <pattern id="swell2" width="340" height="16" patternUnits="userSpaceOnUse"><path fill="var(--sea-3)" d="M0 8Q85 16 170 8T340 8V16H0Z"/></pattern>
+      <pattern id="crest" width="210" height="52" patternUnits="userSpaceOnUse"><path fill="none" stroke="var(--foam)" stroke-width="1.300" stroke-linecap="round" d="M14 12q7-5 14 0t14 0M118 30q6-4 12 0t12 0M66 45q8-5 16 0"/></pattern></defs>
+      <rect width="100%" height="172" fill="url(#skyG)"/>
+      <svg x="8%" y="0" width="1" height="172" overflow="visible"><path fill="var(--isle-far)" d="M0 172Q40 158 84 160T170 150 250 164 330 172Z"/></svg>
+      <svg x="42%" y="0" width="1" height="172" overflow="visible"><path fill="var(--isle)" d="M-60 172-22 158 8 160 52 136 92 142 128 154 176 158 220 172Z"/><path fill="var(--isle-far)" d="M52 136 92 142 128 154 110 172H70Z"/></svg>
+      <path fill="none" stroke="var(--ink)" stroke-opacity=".45" stroke-width="1.400" stroke-linecap="round" d="M0 0"/>
+      <rect y="172" width="100%" height="128" fill="var(--sea-1)"/>
+      <svg x="100%" y="0" width="1" height="300" overflow="visible"><g transform="translate(-520 0)">${port}</g></svg>
+      <svg y="214" width="100%" height="14"><rect width="100%" height="14" fill="url(#swell)"/></svg><rect y="227" width="100%" height="73" fill="var(--sea-2)"/>
+      <svg y="262" width="100%" height="16"><rect width="100%" height="16" fill="url(#swell2)"/></svg><rect y="277" width="100%" height="23" fill="var(--sea-3)"/>
+      <rect y="176" width="100%" height="124" fill="url(#crest)" opacity=".55"/></svg>`);
+  }
+
+  /** Open-sea strip for cards, the inspector and dialogs. The ship sits on the waterline. */
+  function seaStrip(shipSvg, cls = '') {
+    return html`<div class="sea ${cls}"><svg class="seaBack" aria-hidden="true" preserveAspectRatio="xMidY${cls === 'low' ? 'Mid' : 'Max'} slice" viewBox="0 0 400 200">
+      <circle cx="308" cy="92" r="34" fill="var(--sun)"/>
+      <path fill="var(--isle-far)" d="M0 120Q34 104 72 107T150 98 214 112 260 120Z"/><path fill="var(--isle)" d="M214 120 246 106 276 108 312 90 346 98 400 104V120Z"/>
+      <rect y="119" width="400" height="81" fill="var(--sea-1)"/><path fill="var(--sea-2)" d="M0 152Q50 145 100 152T200 152 300 152 400 152V200H0Z"/><path fill="var(--sea-3)" d="M0 180Q60 187 120 180T240 180 400 182V200H0Z"/>
+      <path fill="none" stroke="var(--foam)" stroke-opacity=".6" stroke-width="1.300" stroke-linecap="round" d="M34 136q7-5 14 0t14 0M322 138q6-4 12 0t12 0M64 168q8-5 16 0M296 170q8-5 16 0t14 0"/></svg>${shipSvg}</div>`;
+  }
+"##
+}
