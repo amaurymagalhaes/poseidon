@@ -5,7 +5,7 @@
   "scripts": [
     {
       "name": "Poseidon: Open Desktop App",
-      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p app\"",
+      "command": "powershell -NoProfile -Command \"if (Test-Path .\\target\\PoseidonDesktop.exe) { Start-Process .\\target\\PoseidonDesktop.exe } elseif (Test-Path $env:LOCALAPPDATA\\Poseidon\\PoseidonDesktop.exe) { Start-Process $env:LOCALAPPDATA\\Poseidon\\PoseidonDesktop.exe } else { .\\target\\poseidon.exe app }\"",
       "icon": "play",
       "runOnWorktreeCreate": false,
       "async": true

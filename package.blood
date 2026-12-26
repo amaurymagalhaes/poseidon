@@ -2,7 +2,7 @@
 /// Written in pure Blood with zero `unsafe`, typed effects, and native Windows/POSIX execution.
 Package {
     name: "poseidon"
-    version: "0.3.0"
+    version: "0.4.0"
     src: "src"
     entry: "poseidon.main"
 }

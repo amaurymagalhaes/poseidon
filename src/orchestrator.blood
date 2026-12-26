@@ -3682,7 +3682,7 @@ pub fn build_dashboard_snapshot(
         batches: idx.batches,
         profiles: poseidon.store.all_profiles(cfg),
         provider: poseidon.services.ProviderService.provider_name(),
-        version: "0.3.0",
+        version: "0.4.0",
         notify_enabled: cfg.notify.enabled,
         notify_desktop: cfg.notify.desktop_toast,
         notify_bell: cfg.notify.terminal_bell,

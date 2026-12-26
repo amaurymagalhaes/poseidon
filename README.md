@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml"><img src="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-v0.3.0-D4AF37" alt="v0.3.0">
+  <img src="https://img.shields.io/badge/version-v0.4.0-D4AF37" alt="v0.4.0">
   <img src="https://img.shields.io/badge/lang-Blood%20v0.0.23-22D3EE" alt="Blood v0.0.23">
 </p>
 
@@ -22,7 +22,7 @@
 
 ## Highlights
 
-- **Interactive Desktop App (`poseidon app`)**: Lightweight, zero-Electron standalone Aquatic-Olympian desktop window backed by a CSRF-protected `127.0.0.1` Blood control-plane API—create/plan/start VMs, connect T3 tunnels, send prompts, export Git refs, stop/resume/extend/destroy VMs, adopt external Boat dashboard VMs, trigger live CPU/RAM/Disk probes, save/share snapshots, compose & run Batch DAG waves, tune budget/notification guardrails, and run `doctor` with one click. Pin a native Windows Desktop & Start Menu Trident shortcut via `pwsh -File scripts/install-app.ps1`.
+- **Native Windows Desktop App (`PoseidonDesktop.exe`)**: True Win32 + WebView2 native desktop window (`desktop/`, zero Electron, dark abyssal ocean Windows 11 titlebar `#050E17`, gilded gold border, embedded Trident icon, automatic pure-Blood `poseidon.exe` sidecar lifecycle) backed by a CSRF-protected `127.0.0.1` Blood control-plane API—create/plan/start VMs, connect T3 tunnels, send prompts, export Git refs, stop/resume/extend/destroy VMs, adopt external Boat dashboard VMs, trigger live CPU/RAM/Disk probes, save/share snapshots, compose & run Batch DAG waves, tune budget/notification guardrails, and run `doctor` with one click. Install to Desktop & Start Menu via `pwsh -File scripts/install-app.ps1 -LaunchNow`.
 - **Isolated VM per T3 Code Worktree**: Provisions a dedicated remote sandbox (**Boat** primary, plus portable **Docker** and **OpenSSH/VPS** adapters with explicit capability gating), ships the repository (`--source remote` or `--source bundle` for repos without a remote), bootstraps a non-root loopback T3 server (`127.0.0.1`), and launches a T3 thread on a dedicated worktree branch.
 - **Snapshots & Warm-Start Provisioning (`poseidon snapshot`, `--from`)**: Save golden pre-authenticated/pre-built VM snapshots (`save`, `list`, `share`, `rm`) and launch new tasks warm-started via `poseidon plan --from <snapshot-or-share-code>` or `poseidon start --from <snap>`.
 - **Multi-Task Batch DAG Scheduler (`poseidon batch` / `poseidon queue`)**: Orchestrate dependency-ordered parallel waves of agent VMs from a JSON manifest (`init`, `plan`, `run`, `status`, `list`) with Kahn's topological sort, cycle detection (`dag_cycle`), shared base-commit anchoring, concurrency chunking, `--auto-export`, `--auto-stop`, and upstream failure blocking so doomed VMs are never provisioned.
@@ -48,14 +48,14 @@ pwsh -File scripts/build.ps1 -SkipLint
 
 This runs `blood check`, `blood test` (100+ native unit, conformance, security, and end-to-end tests), and compiles the native release binary to `target/poseidon.exe`. Continuous verification on both Linux x64 and Windows x64 runs via [ci.yml](.github/workflows/ci.yml).
 
-### Desktop App (Standalone Interactive Window — v0.3.0)
+### Native Desktop App (Win32 + WebView2 — v0.4.0)
 
 ```powershell
-# Launch the standalone Aquatic-Olympian desktop app right now
-.\target\poseidon.exe app
-
-# Install a native Windows Desktop & Start Menu shortcut (with Trident icon & zero console window)
+# Build & install PoseidonDesktop.exe + Desktop/Start Menu shortcuts and launch immediately
 pwsh -File scripts/install-app.ps1 -LaunchNow
+
+# Or launch directly from the repo after building desktop/
+.\desktop\target\release\PoseidonDesktop.exe
 ```
 
 ### Core Agent & Human Workflow
@@ -141,7 +141,7 @@ poseidon dashboard --serve --port 19090
 | **Workspace & Merge** | [workspace.blood](src/workspace.blood), [merge.blood](src/merge.blood) | Git bundle/remote shipping, isolated-ref export (`refs/poseidon/...`), binary patch scratch verification, post-export drift guard, Git + GitHub PR auto-destroy-on-merge engine |
 | **T3 & Telemetry** | [t3_remote.blood](src/t3_remote.blood), [metrics.blood](src/metrics.blood) | Remote T3 version check, loopback `t3 serve`, worktree thread lifecycle, `needs_auth` & `delivery_unknown` handling, non-waking CPU/RAM/Disk collector & sparklines |
 | **Notify & Theme** | [notify.blood](src/notify.blood), [theme.blood](src/theme.blood) | Windows WinRT Toast / macOS / Linux / Webhook / BEL / Hook notifications and Aquatic-Olympian ANSI terminal renderer |
-| **Desktop App & API** | [dashboard.blood](src/dashboard.blood), [dashboard_server.blood](src/dashboard_server.blood), [app_api.blood](src/app_api.blood), [install-app.ps1](scripts/install-app.ps1) | Standalone Aquatic-Olympian interactive desktop app (6 tabs + provisioning/DAG/destroy modals), CSRF-protected `127.0.0.1` HTTP/1.1 control plane, and Windows Desktop shortcut installer |
+| **Native Desktop App** | [desktop/](desktop/src/main.rs), [dashboard.blood](src/dashboard.blood), [dashboard_server.blood](src/dashboard_server.blood), [app_api.blood](src/app_api.blood), [install-app.ps1](scripts/install-app.ps1) | Native Win32/WebView2 desktop app (`PoseidonDesktop.exe`, dark ocean titlebar, Trident icon, Blood sidecar), 6-tab Aquatic-Olympian interactive UI, CSRF-protected `127.0.0.1` HTTP/1.1 control plane, and Windows installer |
 | **Orchestrator & CLI** | [orchestrator.blood](src/orchestrator.blood), [cli.blood](src/cli.blood), [main.blood](src/main.blood) | End-to-end command coordinator, CLI parser, `--json` contract & exit code dispatch |
 | **Agent Ecosystem** | [SKILL.md](skills/poseidon/SKILL.md), [t3.json](t3.json), [PLANO.md](PLANO.md) | Ready-to-use Agent Skill for Codex/Claude/Antigravity, T3 Code quick actions, and architectural specification |
 

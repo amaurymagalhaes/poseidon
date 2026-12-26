@@ -20,7 +20,7 @@ pub struct DashboardSnapshot {
     pub batches: Vec<poseidon.types.BatchRunRecord> = []
     pub profiles: Vec<poseidon.types.ProfileSpec> = []
     pub provider: str = "boat"
-    pub version: str = "0.3.0"
+    pub version: str = "0.4.0"
     pub notify_enabled: bool = true
     pub notify_desktop: bool = true
     pub notify_bell: bool = true
