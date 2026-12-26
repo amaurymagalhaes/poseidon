@@ -32,11 +32,23 @@ pub struct DashboardSnapshot {
 /// Returns the minimalist Cycladic Alabaster & Aegean Petrol Trident SVG emblem served at `/icon.svg`.
 pub fn trident_icon_svg() -> str {
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Poseidon Trident Crest">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#F4F3EF" stroke="#163643" stroke-width="2.2"/>
-  <rect x="6" y="6" width="52" height="52" rx="10" fill="none" stroke="#CDD5D3" stroke-width="1"/>
-  <g fill="#163643" transform="translate(15, 9)">
-    <path d="M12 7 19 0v46h-5V7ZM0 15l7-7v29L2 26V15Zm27 0 7-7v18l-5 11V15Z"/>
+  <defs><clipPath id="medallion"><rect x="2" y="2" width="60" height="60" rx="13"/></clipPath></defs>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="#F4F3EF"/>
+  <g clip-path="url(#medallion)">
+    <rect x="0" y="52.5" width="64" height="12" fill="#EAE7DF"/>
+    <line x1="2" y1="52.5" x2="62" y2="52.5" stroke="#163643" stroke-opacity="0.55" stroke-width="1.3"/>
+    <g fill="none" stroke="#163643" stroke-opacity="0.55" stroke-width="1.3">
+      <rect x="7" y="55.2" width="5.2" height="3.8"/><rect x="16" y="55.2" width="5.2" height="3.8"/>
+      <rect x="25" y="55.2" width="5.2" height="3.8"/><rect x="34" y="55.2" width="5.2" height="3.8"/>
+      <rect x="43" y="55.2" width="5.2" height="3.8"/><rect x="52" y="55.2" width="5.2" height="3.8"/>
+    </g>
+    <g fill="#163643">
+      <polygon points="32,8.5 36,16.5 34.6,16.5 34.6,48.5 29.4,48.5 29.4,16.5 28,16.5"/>
+      <polygon points="18.5,14 22.4,20.5 21,20.5 21,33.5 29.6,36.8 29.6,41.6 16.2,36 16.2,20.5 14.8,20.5"/>
+      <polygon points="45.5,14 49.2,20.5 47.8,20.5 47.8,36 34.4,41.6 34.4,36.8 43,33.5 43,20.5 41.6,20.5"/>
+    </g>
   </g>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="none" stroke="#163643" stroke-width="2.8"/>
 </svg>"##
 }
 

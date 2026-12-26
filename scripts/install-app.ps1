@@ -54,10 +54,11 @@ if (-not $hasDesktopExe) {
     }
 }
 
-$icoPath = Join-Path $installDir "poseidon.ico"
+$icoPath = Join-Path $installDir "poseidon-fresco.ico"
 $repoIco = Join-Path $repoRoot "assets\poseidon.ico"
 if (Test-Path -LiteralPath $repoIco) {
     Copy-Item -LiteralPath $repoIco -Destination $icoPath -Force
+    Copy-Item -LiteralPath $repoIco -Destination (Join-Path $installDir "poseidon.ico") -Force
 }
 
 $targetExe = $installedExe
@@ -109,6 +110,17 @@ Write-Host "[Poseidon] App target: $targetExe" -ForegroundColor Yellow
 foreach ($l in $created) {
     Write-Host "[Poseidon] Shortcut created: $l" -ForegroundColor Green
 }
+
+# Notify Windows Explorer immediately so Desktop & Taskbar flush cached icons
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class ShellIconFlush {
+  [DllImport("shell32.dll")]
+  public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+[ShellIconFlush]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
 
 if ($LaunchNow) {
     if ($targetArgs) {
