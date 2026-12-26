@@ -479,7 +479,8 @@ test "Palette with color false emits zero ANSI escape bytes across all renderers
     assert help.contains("batch / queue (init|plan|run|status|list)")
     assert help.contains("watch")
     assert help.contains("--from <snapshot|code>")
-    assert help.contains("--provider boat|docker|ssh")
+    assert help.contains("--provider <name>")
+    assert help.contains("boat | agent37 | docker | ssh")
     assert help.contains("--json")
     assert help.contains("INTERVENTION")
 

@@ -25,6 +25,10 @@ The version lives in `src/cli.blood` (`VERSION`), `package.blood` and `desktop/C
 - Preferences to turn motion off or keep it always day. Motion follows the Windows animation setting by default.
 - Scenery is drawn at 24 frames a second whatever the monitor, and stops when the window is minimized or has been out of focus for 30 seconds.
 - Native folder picker and recent repositories.
+- **Agent37** as a provider next to Boat: create, pause, resume, extend, export, snapshots, previews, metrics, private tunnel and spend. New VMs go to the provider you choose, and VMs of both show up in one fleet.
+- `poseidon provider` (`list`, `use <name>`, `login agent37`) and the same choice in the app's preferences.
+- T3 Code is installed with npm when a VM's image does not have it. On Agent37, Claude Code too.
+- `estimatedHourlyMicros` and `hourlyMicros` in the JSON, in millionths of a dollar, for prices below one cent.
 - Sizes the account cannot start are shown as unavailable.
 - The wallet figure shows how long the balance lasts at the current spend.
 

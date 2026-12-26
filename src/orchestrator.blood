@@ -602,6 +602,18 @@ pub fn cmd_plan(
     defer poseidon.store.release_session_lock(move idx_lk)
     let idx = poseidon.store.load_index(home)?
 
+    if !from_snap.is_empty() {
+        if poseidon.store.find_snapshot(idx, from_snap) is .Some(snap) {
+            if snap.provider != provider_name {
+                fail poseidon.types.err_conflict(
+                    "snapshot_provider_mismatch",
+                    "snapshot '$from_snap' lives on '${snap.provider}', but new VMs go to '$provider_name'",
+                    "provider use ${snap.provider}",
+                )
+            }
+        }
+    }
+
     let budget_warnings = poseidon.budget.check_start_allowed(idx, cfg.budget, limits_opt.clone(), vm_size, effective_ttl, "")?
 
     let warnings = poseidon.workspace.build_plan_warnings(git_info, source_mode)
@@ -611,6 +623,9 @@ pub fn cmd_plan(
     if !caps.supports_ttl && effective_ttl == 0 {
         warnings.push("provider '$provider_name' does not enforce auto-stop TTL; stop or destroy the sandbox explicitly when finished.")
     }
+    if provider_name == "agent37" && from_snap.is_empty() && profile_opt is .Some(prof) && prof.name == "trident-fullstack" && prof.environment.is_empty() {
+        warnings.push("Agent37's default image has no Docker, Postgres or Redis; pick another profile or give this one an `environment` that has them.")
+    }
     if auto_destroy {
         warnings.push("auto-destroy-on-merge is ARMED: VM will be destroyed automatically once branch merges into '$pinned_base_ref'.")
     }
@@ -619,8 +634,8 @@ pub fn cmd_plan(
         .Some(l) => l.vm_hour_cents,
         .None => 4,
     }
-    let hourly_cents = poseidon.util.estimated_vm_hourly_cents(vm_size, base_hour)
-    let max_cents = poseidon.util.estimated_ttl_cost_cents(effective_ttl, hourly_cents)
+    let hourly_micros = poseidon.util.size_hour_micros(provider_name, vm_size, base_hour)
+    let max_cents = poseidon.util.estimated_ttl_cost_cents(effective_ttl, hourly_micros)
     let target_branch = if !opts.branch.is_empty() {
         if opts.branch.starts_with("-") {
             fail poseidon.types.err_fail("invalid_branch", "branch name cannot start with '-'")
@@ -654,7 +669,8 @@ pub fn cmd_plan(
         dirty_excluded: git_info.dirty_files,
         untracked_excluded: git_info.untracked_files,
         warnings,
-        estimated_hourly_cents: hourly_cents,
+        estimated_hourly_cents: poseidon.util.micros_to_cents(hourly_micros),
+        estimated_hourly_micros: hourly_micros,
         estimated_max_cents: max_cents,
         created_at: poseidon.util.now_rfc3339(),
         consumed_by_session: .None,
@@ -830,7 +846,7 @@ pub fn cmd_start(
     }
 
     // Step D: Verify remote T3 compatibility, boot loopback T3 server, register project
-    let _t3_ver = poseidon.t3.check_remote_t3_compat(vm.id)?
+    let _t3_ver = poseidon.t3.ensure_remote_t3_cli(vm.id, session.provider == "agent37")?
     poseidon.t3.ensure_remote_t3_server(vm.id, session.remote_t3_port, session.remote_repo_path)?
     if session.project_id is .None {
         let reg_res = try {
@@ -1198,6 +1214,7 @@ priv fn new_planned_session(
         branch: plan.target_branch.clone(),
         local_port: port,
         remote_t3_port: poseidon.types.DEFAULT_REMOTE_T3_PORT,
+        remote_repo_path: poseidon.util.remote_repo_path(provider_name),
         ttl_seconds: plan.ttl_seconds,
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -1306,10 +1323,15 @@ pub fn cmd_status(
     let live_sample_opt: Option<(str, poseidon.types.MetricSample)> = .None
 
     if session.vm_id is .Some(vm_id) {
+        // A machine Agent37 could not be asked about is unknown, not gone.
+        let unreachable: bool = false
         let vm_res: Option<poseidon.types.RemoteVm> = try {
             Option<poseidon.types.RemoteVm>.Some(poseidon.services.ProviderService.get_vm(vm_id)?)
         } catch {
-            poseidon.types.PoseidonError { .. } => Option<poseidon.types.RemoteVm>.None
+            poseidon.types.PoseidonError { code, .. } => {
+                unreachable = code.starts_with("agent37_")
+                Option<poseidon.types.RemoteVm>.None
+            }
         }
         if vm_res is .Some(vm) {
             session.machine = normalize_machine_state(vm.state)
@@ -1354,7 +1376,7 @@ pub fn cmd_status(
                 }
                 metrics_opt = .Some(m)
             }
-        } else if session.machine != "destroyed" {
+        } else if session.machine != "destroyed" && !unreachable {
             session.machine = "missing"
         }
         session.updated_at = poseidon.util.now_rfc3339()
@@ -1549,6 +1571,7 @@ pub fn cmd_discover(
             base_ref: "main",
             base_commit: "",
             branch: "adopted/$chosen_name",
+            remote_repo_path: poseidon.util.remote_repo_path(target_d.vm.provider),
             local_port: port,
             ttl_seconds: target_d.vm.ttl_seconds ?? cfg.budget.default_ttl_seconds,
             created_at: if target_d.vm.created_at.is_empty() { now.clone() } else { target_d.vm.created_at.clone() },
@@ -2722,6 +2745,72 @@ pub fn cmd_preview(
     CommandOutcome { envelope: env, human_text: human }
 }
 
+/// One sandbox provider as shown by `poseidon provider`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderChoice {
+    pub id: str
+    pub active: bool
+    /// Empty when nothing is known to be missing; otherwise what to do first.
+    pub setup: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderPayload {
+    pub active: str
+    pub providers: Vec<ProviderChoice> = []
+}
+
+/// `poseidon provider` — shows or changes where new VMs are created, and stores the Agent37 key.
+/// Existing VMs are untouched: each one keeps answering on the provider it was created on.
+pub fn cmd_provider(
+    home: str,
+    action: str,
+    name: str,
+    secret: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let cfg = poseidon.store.load_config(home)?
+    let known: Vec<str> = ["boat", "agent37", "docker", "ssh"]
+    let note: str = ""
+    if action == "login" {
+        if name != "agent37" {
+            fail poseidon.types.err_fail("invalid_provider", "only agent37 signs in through Poseidon; use `boat login` for Boat")
+        }
+        let limits = poseidon.provider.agent37.save_api_key(secret)?
+        note = "Agent37 key saved, ${poseidon.util.format_usd_cents(limits.credit_balance_cents)} in the wallet"
+    } else if action == "use" {
+        if !known.contains(name) {
+            fail poseidon.types.err_fail("invalid_provider", "unknown provider '$name'; supported providers: boat, agent37, docker, ssh")
+        }
+        if name == "agent37" && poseidon.provider.agent37.find_api_key() is .None {
+            fail poseidon.types.err_intervention("agent37_login_required", "no Agent37 API key yet; create one at agent37.com/dashboard/cloud/api-keys", "provider login agent37")
+        }
+    } else if action != "list" {
+        fail poseidon.types.err_fail("invalid_provider_action", "unknown action '$action'; use list, use <name>, or login agent37")
+    }
+    if action == "use" && cfg.default_provider != name {
+        cfg.default_provider = name.clone()
+        poseidon.store.save_config(home, cfg)?
+    }
+    let providers: Vec<ProviderChoice> = []
+    for id in known {
+        let setup = if id == "agent37" && poseidon.provider.agent37.find_api_key() is .None { "provider login agent37" } else { "" }
+        providers.push(ProviderChoice { id: id.clone(), active: id == cfg.default_provider, setup })
+    }
+    let message = if note.is_empty() { "new VMs go to ${cfg.default_provider}" } else { "$note; new VMs go to ${cfg.default_provider}" }
+    let human: str = poseidon.theme.render_banner(palette, "Sandbox Providers")
+    for p in providers {
+        let mark = if p.active { palette.gold("●") } else { palette.mist("○") }
+        let hint = if p.setup.is_empty() { "" } else { "  ${palette.mist("poseidon ${p.setup}")}" }
+        human.push("  $mark ${palette.marble(p.id)}$hint\n")
+    }
+    human.push("  ${palette.mist(message)}\n")
+    let env = ok_envelope("provider", message, std.json.encode(ProviderPayload { active: cfg.default_provider.clone(), providers }), .None, .None)
+    CommandOutcome { envelope: env, human_text: human }
+}
+
 /// 20. `poseidon budget` — inspect or update concurrency, TTL, and spending guardrails.
 pub fn cmd_budget(
     home: str,
@@ -3043,6 +3132,7 @@ priv fn plan_batch_internal(
         waves,
         eff_conc,
         base_hour_cents,
+        poseidon.services.ProviderService.provider_name(),
     )
 
     let idx_lk = poseidon.store.acquire_index_lock(home)?
@@ -3580,7 +3670,7 @@ pub fn cmd_metrics_watch(
 pub fn build_dashboard_snapshot(
     home: str,
     probe_metrics: bool,
-) -> poseidon.dashboard.DashboardSnapshot needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+) -> poseidon.dashboard.DashboardSnapshot needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
     poseidon.store.ensure_store_dirs(home)?
     let cfg = poseidon.store.load_config(home)?
     let idx = poseidon.store.load_index(home)?
@@ -3647,11 +3737,7 @@ pub fn build_dashboard_snapshot(
                     }
                 }
             }
-            let rate = if vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") {
-                0
-            } else {
-                poseidon.util.estimated_vm_hourly_cents(vm.vm_type, 4)
-            }
+            let rate = poseidon.util.vm_hour_micros(vm)
             metrics.push(poseidon.types.VmMetrics {
                 session_id: sid,
                 vm_id: vm.id,
@@ -3664,7 +3750,8 @@ pub fn build_dashboard_snapshot(
                 cpu_pct: last_cpu,
                 mem_pct: last_mem,
                 disk_pct: last_disk,
-                hourly_rate_cents: rate,
+                hourly_rate_cents: poseidon.util.micros_to_cents(rate),
+                hourly_micros: rate,
             })
         }
     }
@@ -3682,6 +3769,7 @@ pub fn build_dashboard_snapshot(
         batches: idx.batches,
         profiles: poseidon.store.all_profiles(cfg),
         provider: poseidon.services.ProviderService.provider_name(),
+        agent37_ready: poseidon.provider.agent37.find_api_key().is_some(),
         recent_repos: recent_repo_roots(idx),
         version: poseidon.cli.VERSION,
         notify_enabled: cfg.notify.enabled,
@@ -3838,6 +3926,7 @@ pub fn cmd_app(
     poseidon.services.GitService,
     poseidon.services.NotifyService,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Stdio,
     std.sys.Process,
@@ -3907,6 +3996,7 @@ pub fn cmd_dashboard(
     poseidon.services.GitService,
     poseidon.services.NotifyService,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Net,
     std.sys.Stdio,
     std.sys.Process,

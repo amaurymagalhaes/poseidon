@@ -90,6 +90,17 @@ pub fn format_usd_cents(cents: u64) -> str {
     "$$${dollars}.${rem}"
 }
 
+/// Formats an hourly price kept in millionths of a dollar, falling back to whole `cents`.
+/// Prices under ten cents keep a third decimal, so $0.007 an hour does not read as a cent.
+pub fn format_usd_micros(micros: u64, cents: u64) -> str {
+    if micros == 0 || micros % 10_000 == 0 || micros >= 100_000 {
+        return format_usd_cents(if micros == 0 { cents } else { micros_to_cents(micros) })
+    }
+    let mills = (micros + 500) / 1_000
+    if mills < 10 { return "$$0.00${mills}" }
+    "$$0.0${mills}"
+}
+
 /// Formats current wall time as RFC3339 UTC string.
 pub fn now_rfc3339() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
@@ -297,10 +308,33 @@ pub fn estimated_vm_hourly_cents(vm_size: str, base_hour_cents: u64) -> u64 {
     }
 }
 
-/// Computes estimated total cents for `ttl_seconds` at `hourly_cents` (rounded up).
-pub fn estimated_ttl_cost_cents(ttl_seconds: u64, hourly_cents: u64) -> u64 {
-    if ttl_seconds == 0 || hourly_cents == 0 { return 0 }
-    (ttl_seconds * hourly_cents + 3599) / 3600
+/// Hourly price of a VM size on `provider`, in millionths of a dollar.
+pub fn size_hour_micros(provider: str, vm_size: str, base_hour_cents: u64) -> u64 {
+    if provider == "agent37" { return poseidon.provider.agent37.size_hourly_micros(vm_size) }
+    estimated_vm_hourly_cents(vm_size, base_hour_cents) * 10_000
+}
+
+/// Hourly price of a discovered VM in millionths of a dollar; zero for machines nobody bills.
+pub fn vm_hour_micros(vm: poseidon.types.RemoteVm) -> u64 {
+    if vm.hourly_micros > 0 { return vm.hourly_micros }
+    if vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") { return 0 }
+    size_hour_micros(vm.provider, vm.vm_type, 4)
+}
+
+/// Millionths of a dollar as whole cents, rounded up so a limit is never understated.
+pub fn micros_to_cents(micros: u64) -> u64 {
+    (micros + 9_999) / 10_000
+}
+
+/// Computes estimated total cents for `ttl_seconds` at `hourly_micros` (rounded up).
+pub fn estimated_ttl_cost_cents(ttl_seconds: u64, hourly_micros: u64) -> u64 {
+    if ttl_seconds == 0 || hourly_micros == 0 { return 0 }
+    micros_to_cents((ttl_seconds * hourly_micros + 3599) / 3600)
+}
+
+/// Folder that holds the shipped repository inside a VM of `provider`.
+pub fn remote_repo_path(provider: str) -> str {
+    if provider == "agent37" { poseidon.provider.agent37.REMOTE_REPO_PATH.clone() } else { poseidon.types.DEFAULT_REMOTE_REPO_PATH.clone() }
 }
 
 /// Truncates a string to at most `max_bytes` on a safe UTF-8 boundary, adding "...".

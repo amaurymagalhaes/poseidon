@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Olympian Remote Worktree Sandbox Orchestrator for T3 Code &amp; AI Agents</strong><br>
-  Written in pure <a href="https://github.com/anomalyco/blood">Blood</a> · Zero <code>unsafe</code> · Native Windows &amp; POSIX CLI · Primary <a href="https://boat.dev">Boat</a> + Portable Docker &amp; SSH/VPS Support
+  Written in pure <a href="https://github.com/anomalyco/blood">Blood</a> · Zero <code>unsafe</code> · Native Windows &amp; POSIX CLI · <a href="https://boat.dev">Boat</a> and <a href="https://www.agent37.com">Agent37</a> + Portable Docker &amp; SSH/VPS Support
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 ## Highlights
 
 - **Native Windows desktop app (`PoseidonDesktop.exe`)**: a Win32 and WebView2 window under 1 MB, no Electron. The fleet page is an Aegean harbor where each boat is a real VM: orange sails were created by Poseidon, stopped VMs are moored, and the sky follows the clock. Fleet, snapshots, batches, activity and preferences, plus a side panel per VM. Animation can be turned off in preferences. Install with `pwsh -File scripts/install-app.ps1 -LaunchNow`.
-- **Isolated VM per T3 Code Worktree**: Provisions a dedicated remote sandbox (**Boat** primary, plus portable **Docker** and **OpenSSH/VPS** adapters with explicit capability gating), ships the repository (`--source remote` or `--source bundle` for repos without a remote), bootstraps a non-root loopback T3 server (`127.0.0.1`), and launches a T3 thread on a dedicated worktree branch.
+- **Isolated VM per T3 Code Worktree**: Provisions a dedicated remote sandbox (**Boat** and **Agent37**, plus portable **Docker** and **OpenSSH/VPS** adapters with explicit capability gating), ships the repository (`--source remote` or `--source bundle` for repos without a remote), bootstraps a non-root loopback T3 server (`127.0.0.1`), and launches a T3 thread on a dedicated worktree branch.
 - **Snapshots & Warm-Start Provisioning (`poseidon snapshot`, `--from`)**: Save golden pre-authenticated/pre-built VM snapshots (`save`, `list`, `share`, `rm`) and launch new tasks warm-started via `poseidon plan --from <snapshot-or-share-code>` or `poseidon start --from <snap>`.
 - **Multi-Task Batch DAG Scheduler (`poseidon batch` / `poseidon queue`)**: Orchestrate dependency-ordered parallel waves of agent VMs from a JSON manifest (`init`, `plan`, `run`, `status`, `list`) with Kahn's topological sort, cycle detection (`dag_cycle`), shared base-commit anchoring, concurrency chunking, `--auto-export`, `--auto-stop`, and upstream failure blocking so doomed VMs are never provisioned.
 - **Continuous Fleet Guardian (`poseidon watch` & `metrics --watch`)**: Periodically reconciles merged VMs for auto-destroy, detects newly spun-up external VMs, samples CPU/RAM/Disk sparklines, and dispatches deduplicated cooldown-guarded alerts.
@@ -61,7 +61,7 @@ pwsh -File scripts/install-app.ps1 -LaunchNow
 ### Core Agent & Human Workflow
 
 ```powershell
-# 1. Verify Git, Boat, T3, provider limits, and local state
+# 1. Verify Git, the provider, T3, provider limits, and local state
 poseidon doctor --json
 
 # 2. Plan a task (no VM created, lists excluded dirty/untracked files & cost estimate)
@@ -82,6 +82,34 @@ poseidon export auth --json
 poseidon stop auth --json
 poseidon reconcile --auto-destroy --json
 ```
+
+### Agent37
+
+[Agent37 Cloud](https://www.agent37.com/docs/agents-api/overview) sandboxes work like Boat VMs: same commands, same app. Create a key at [agent37.com](https://www.agent37.com/dashboard/cloud/api-keys) and paste it in the app under Preferences, or:
+
+```powershell
+poseidon provider login agent37 --key-file .\key.txt   # or pipe the key on stdin; never pass it as an argument
+poseidon provider use agent37                          # new VMs go there; `use boat` goes back
+poseidon plan auth --size small --json                 # `--provider agent37` picks it for one command
+```
+
+The key is stored where the official `agent37` CLI keeps it (`~/.config/agent37/config.json`). `AGENT37_API_KEY` works too.
+
+| Size | Machine | Per awake hour |
+| --- | --- | --- |
+| `small` | 2 vCPU, 4 GB, 8 GB disk | $0.007 |
+| `default` | 4 vCPU, 8 GB, 16 GB disk | $0.014 |
+| `large` | 4 vCPU, 16 GB, 32 GB disk | $0.023 |
+| `xlarge` | 4 vCPU, 32 GB, 64 GB disk | $0.042 |
+
+What to know:
+
+- **Sign in once, then snapshot.** A new VM has T3 Code and Claude Code but nobody signed in, so `start` stops at `needs_auth`. Connect, sign in, run `poseidon snapshot save <session> --name ready`, and start the next ones with `--from ready`. The snapshot holds your login: it stays in your Agent37 account and cannot be shared.
+- **The deadline is kept by Poseidon.** Agent37 only sleeps idle machines. Poseidon records the deadline on the VM and sleeps it on the first read after it passes: the open app, `status`, `list` or `watch`. With nothing of Poseidon running, the VM sleeps once it has been idle for as long as the deadline you set.
+- **A paused VM sleeps.** Memory and processes come back on resume, and only the disk is billed.
+- **Tunnel**: `connect` prints an `npx agent37 ssh` command, so it needs Node.js and the OpenSSH client. Poseidon uses its own SSH key, never yours.
+- **Previews**: the dev server has to listen on `0.0.0.0`. Private links are signed and last 24 hours.
+- **No Docker** in the default image. For Docker, give a profile the `agent37-ubuntu` environment. It runs as a full VM at 2.5 times the compute price, and Poseidon has not been tested on it.
 
 ### Snapshots, Multi-Task Batch DAGs, SSH/VPS Provider & Fleet Watch
 
@@ -136,7 +164,7 @@ poseidon dashboard --serve --port 19090
 | --- | --- | --- |
 | **Domain & Seams** | [types.blood](src/types.blood), [util.blood](src/util.blood), [services.blood](src/services.blood) | Canonical JSON models, exit codes, durations/hashing, and typed Blood effect services (`ProviderService`, `GitService`, `NotifyService`) |
 | **Store & Budget** | [store.blood](src/store.blood), [budget.blood](src/budget.blood) | Atomic JSON index (`write_atomic`), per-session exclusive file locks, port allocator, idempotency ledger, Olympian profiles, concurrency & cost guardrails |
-| **Providers** | [provider_boat.blood](src/provider_boat.blood), [provider_docker.blood](src/provider_docker.blood), [provider_ssh.blood](src/provider_ssh.blood), [provider_mock.blood](src/provider_mock.blood) | Primary Boat adapter (`--no-env`, labels, snapshots, limits, usage, forward, host), portable Docker &amp; OpenSSH/VPS adapters with cross-provider conformance gating, external VM classifier, deterministic mock layer |
+| **Providers** | [provider_boat.blood](src/provider_boat.blood), [provider_agent37.blood](src/provider_agent37.blood), [provider_fleet.blood](src/provider_fleet.blood), [provider_docker.blood](src/provider_docker.blood), [provider_ssh.blood](src/provider_ssh.blood), [provider_mock.blood](src/provider_mock.blood) | Boat adapter (`--no-env`, labels, snapshots, limits, usage, forward, host), Agent37 adapter over its HTTP API, a fleet layer that routes each VM to its provider, portable Docker &amp; OpenSSH/VPS adapters with cross-provider conformance gating, external VM classifier, deterministic mock layer |
 | **Batch DAG** | [batch.blood](src/batch.blood) | Topological wave scheduler (Kahn's algorithm), cycle/duplicate validation, concurrency chunking, cost estimation, and upstream failure blocking |
 | **Workspace & Merge** | [workspace.blood](src/workspace.blood), [merge.blood](src/merge.blood) | Git bundle/remote shipping, isolated-ref export (`refs/poseidon/...`), binary patch scratch verification, post-export drift guard, Git + GitHub PR auto-destroy-on-merge engine |
 | **T3 & Telemetry** | [t3_remote.blood](src/t3_remote.blood), [metrics.blood](src/metrics.blood) | Remote T3 version check, loopback `t3 serve`, worktree thread lifecycle, `needs_auth` & `delivery_unknown` handling, non-waking CPU/RAM/Disk collector & sparklines |

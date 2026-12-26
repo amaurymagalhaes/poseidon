@@ -189,6 +189,47 @@ pub fn check_remote_t3_compat(
     ver
 }
 
+priv fn npm_install_script(packages: str) -> str {
+    "command -v npm >/dev/null 2>&1 || exit 9\nnpm install -g $packages --no-fund --no-audit >/tmp/poseidon-install.log 2>&1 || { tail -n 4 /tmp/poseidon-install.log >&2; exit 1; }\n"
+}
+
+/// Installs Claude Code, and T3 Code in the same npm run, when no coding agent is on the PATH.
+priv fn ensure_remote_agent(vm_id: str) needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    let script = "for c in claude codex opencode cursor-agent grok; do command -v $$c >/dev/null 2>&1 && exit 0; done\n"
+    script.push("p=t3; command -v t3 >/dev/null 2>&1 && p=\n")
+    script.push(npm_install_script("$$p @anthropic-ai/claude-code"))
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, script, "", 300)?
+    if res.exit_code != 0 || res.timed_out {
+        let detail = poseidon.util.truncate_utf8(res.stderr.trim(), 200)
+        fail poseidon.types.err_retryable("t3_install_failed", "could not install Claude Code on VM '$vm_id': $detail", "retry")
+    }
+}
+
+/// Makes sure the VM has a usable T3 Code CLI, installing it with npm when the image ships without
+/// one, and returns its version. `with_agent` also installs Claude Code on machines that have no agent
+/// at all; it is for images Poseidon picked, never for a host that belongs to the user.
+pub fn ensure_remote_t3_cli(
+    vm_id: str,
+    with_agent: bool,
+) -> str needs { poseidon.services.ProviderService } fails { poseidon.types.PoseidonError } {
+    if with_agent { ensure_remote_agent(vm_id)? }
+    let missing = try { return check_remote_t3_compat(vm_id)? } catch {
+        poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+            if code != "t3_missing_or_incompatible" {
+                fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+            }
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+        }
+    }
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, npm_install_script("t3"), "", 300)?
+    if res.exit_code == 9 { fail missing }
+    if res.exit_code != 0 || res.timed_out {
+        let detail = poseidon.util.truncate_utf8(res.stderr.trim(), 200)
+        fail poseidon.types.err_retryable("t3_install_failed", "could not install T3 Code on VM '$vm_id': $detail", "retry")
+    }
+    check_remote_t3_compat(vm_id)?
+}
+
 /// Ensures a non-root remote `t3 serve` process is listening strictly on loopback
 /// `127.0.0.1:<remote_port>` for `repo_path`. Never publishes ports publicly.
 pub fn ensure_remote_t3_server(
@@ -222,7 +263,7 @@ pub fn ensure_remote_t3_server(
     script.push("fi\n")
     script.push("nohup t3 serve --host 127.0.0.1 --port ${remote_port} --no-browser ${q_repo} >/tmp/poseidon-t3.log 2>&1 </dev/null &\n")
     script.push("i=0\n")
-    script.push("while [ \"$$i\" -lt 12 ]; do\n")
+    script.push("while [ \"$$i\" -lt 40 ]; do\n")
     script.push("  if is_ready; then\n")
     script.push("    echo \"STARTED\"\n")
     script.push("    exit 0\n")
@@ -233,7 +274,7 @@ pub fn ensure_remote_t3_server(
     script.push("echo \"t3 server did not become ready on 127.0.0.1:${remote_port}\" >&2\n")
     script.push("exit 1\n")
 
-    let res = poseidon.services.ProviderService.exec_vm(vm_id, script, repo_path, 30)?
+    let res = poseidon.services.ProviderService.exec_vm(vm_id, script, repo_path, 45)?
     if res.timed_out {
         fail poseidon.types.err_timeout(
             "t3_server_start_timeout",
@@ -261,7 +302,15 @@ pub fn register_remote_project(
     let q_title = poseidon.util.sh_quote(title)
     let q_repo = poseidon.util.sh_quote(repo_path)
     let cmd = "t3 project add --title $q_title $q_repo"
-    let res = poseidon.services.ProviderService.exec_vm(vm_id, cmd, repo_path, 30)?
+    // A server that has only just begun to listen refuses the CLI until it finishes claiming its data
+    // folder, so give it a few seconds before calling that a failure.
+    let res = loop (attempt: u64 = 0) {
+        let out = poseidon.services.ProviderService.exec_vm(vm_id, if attempt == 0 { cmd } else { "sleep 1; $cmd" }, repo_path, 30)?
+        if out.exit_code == 0 || attempt >= 8 || !to_ascii_lower("${out.stderr}${out.stdout}").contains("already owns") {
+            break out
+        }
+        continue(attempt + 1)
+    }
     if res.timed_out {
         fail poseidon.types.err_timeout(
             "t3_project_timeout",
@@ -627,6 +676,8 @@ priv fn has_auth_signal(lower: str) -> bool {
         || lower.contains("unauthorized")
         || lower.contains("pairing required")
         || lower.contains("t3 login")
+        // T3 picks its default model from the agents that are signed in, so none means no login yet.
+        || lower.contains("has no default model")
         || lower.contains("\"needsauth\":true")
         || lower.contains("\"needsauth\": true")
         || lower.contains("\"needs_auth\":true")

@@ -1,0 +1,1221 @@
+/// Agent37 Cloud provider (https://www.agent37.com/docs) over its HTTPS API.
+///
+/// What differs from Boat, and how this adapter closes the gap:
+/// - No machine TTL: the deadline lives in instance metadata. Every read puts a past-due machine
+///   to sleep, and the platform's own idle timer (set to the same length) covers a closed laptop.
+/// - Any exec wakes a sleeping instance and starts billing, so commands are refused while it sleeps.
+/// - File transfer has no CLI: small files travel inside an exec, large ones through a one-shot
+///   receiver on a port that the Agent37 edge only opens to the account key.
+/// - The account key is never an argument of a child process: `curl` reads it from a private file
+///   that is removed as soon as the request ends.
+namespace poseidon.provider.agent37
+
+priv const API: str = "https://api.agent37.com/v1"
+priv const SANDBOX: str = "https://sandbox.agent37.app/v1"
+
+/// Plain image: Node, Python, git and build tools. Poseidon adds T3 Code and Claude Code on the first
+/// start. Agent37's own agent images would save that step, but it refuses to snapshot them, and a
+/// snapshot is what keeps the agent signed in from one VM to the next.
+pub const DEFAULT_TEMPLATE: str = "agent37-base"
+/// Home of the unprivileged `node` user on every Agent37 image. Only this disk is persistent.
+pub const REMOTE_REPO_PATH: str = "/home/node/workspace"
+/// Metadata keys that carry the deadline Agent37 does not track itself.
+pub const META_EXPIRES: str = "poseidon.expires_at"
+pub const META_TTL: str = "poseidon.ttl_seconds"
+
+/// Official CLI that carries SSH over the Agent37 edge; pinned so a tunnel never runs unknown code.
+priv const TUNNEL_CLI: str = "agent37@0.4.1"
+/// Exec request bodies stop at 1 MB and each output stream at 512 KB, before base64.
+priv const INLINE_UPLOAD_MAX: u64 = 600_000
+priv const INLINE_DOWNLOAD_MAX: u64 = 360_000
+priv const MIN_IDLE_SECONDS: u64 = 300
+priv const MAX_IDLE_SECONDS: u64 = 259_200
+/// Private previews outlive a working day, not a week.
+priv const PREVIEW_TTL_SECONDS: u64 = 86_400
+
+/// CPU, memory and disk of one instance.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub cpu: u64
+    pub memory: u64
+    pub disk: u64
+}
+
+/// One HTTP answer.
+priv struct Reply {
+    pub status: u64
+    pub body: str
+}
+
+/// Capability matrix declared by the Agent37 provider.
+pub fn agent37_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: true,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: true,
+        supports_metrics_exec: true,
+        supports_preview_host: true,
+        supports_no_env: true,
+    }
+}
+
+// ---------- Sizes and prices ----------
+
+/// Resources behind each Poseidon size. Agent37 sells four shapes and stops at 4 vCPU, so the
+/// larger sizes grow in memory.
+pub fn shape_for(size: str) -> Shape {
+    match size {
+        "small" => Shape { cpu: 2, memory: 4, disk: 8 },
+        "large" => Shape { cpu: 4, memory: 16, disk: 32 },
+        "xlarge" => Shape { cpu: 4, memory: 32, disk: 64 },
+        _ => Shape { cpu: 4, memory: 8, disk: 16 },
+    }
+}
+
+/// Poseidon size that matches an instance's resources, or `custom`.
+pub fn size_name(cpu: u64, memory: u64) -> str {
+    if cpu == 2 && memory == 4 { return "small" }
+    if cpu == 4 && memory == 8 { return "default" }
+    if cpu == 4 && memory == 16 { return "large" }
+    if cpu == 4 && memory == 32 { return "xlarge" }
+    "custom"
+}
+
+/// List price in millionths of a dollar per awake hour: $0.80 per vCPU, $0.70 per GB of memory and
+/// $0.08 per GB of disk each month. VMs with their own kernel multiply compute, never disk.
+pub fn hourly_micros(shape: Shape, kind: str) -> u64 {
+    let tenths: u64 = match kind {
+        "vm" => 25,
+        "performance" => 40,
+        _ => 10,
+    }
+    let compute = (shape.cpu * 800_000 + shape.memory * 700_000) * tenths / 10
+    (compute + shape.disk * 80_000) / 730
+}
+
+/// Price per awake hour of a Poseidon size, in millionths of a dollar.
+pub fn size_hourly_micros(size: str) -> u64 {
+    hourly_micros(shape_for(size), "default")
+}
+
+/// Images that boot their own kernel (Docker, Android) only start as a `vm`.
+priv fn kind_for(template: str) -> str {
+    if template.starts_with("agent37-ubuntu") || template.starts_with("agent37-android") { "vm" } else { "default" }
+}
+
+/// Template a new instance starts from: a snapshot, then the profile's environment, then the default.
+pub fn template_for(environment: str, from_snapshot: str) -> str {
+    if !from_snapshot.trim().is_empty() { return from_snapshot.trim() }
+    if !environment.trim().is_empty() { return environment.trim() }
+    DEFAULT_TEMPLATE.clone()
+}
+
+// ---------- JSON ----------
+
+priv fn js(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn text_of(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn number_of(obj: std.json.Value, key: str) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return 0 }
+    v.as_u64() ?? 0
+}
+
+priv fn parse_object(text: str, what: str) -> std.json.Value fails { poseidon.types.PoseidonError } {
+    let v = std.json.Value.parse(text.trim()) catch {
+        std.json.Bad { .. } => fail poseidon.types.err_retryable("agent37_bad_reply", "Agent37 sent an unreadable answer for $what", "retry")
+    }
+    if !v.is_object() {
+        fail poseidon.types.err_retryable("agent37_bad_reply", "Agent37 sent an unexpected answer for $what", "retry")
+    }
+    v
+}
+
+priv fn epoch_rfc3339(secs: u64) -> str {
+    if secs == 0 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 })
+}
+
+/// Dollars written as a decimal (`4.72`) in millionths. Negative balances count as zero.
+pub fn dollars_to_micros(raw: str) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("-") { return 0 }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let digits: u64 = 0
+    let after_dot: bool = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '.' && !after_dot {
+            after_dot = true
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if !after_dot {
+                if whole > 1_000_000_000 { return 0 }
+                whole = whole * 10 + d
+            } else if digits < 6 {
+                frac = frac * 10 + d
+                digits += 1
+            }
+        } else {
+            return 0
+        }
+    }
+    while digits < 6 {
+        frac = frac * 10
+        digits += 1
+    }
+    whole * 1_000_000 + frac
+}
+
+priv fn normalize_state(raw: str) -> str {
+    match raw {
+        "running" => "running",
+        "sleeping" | "stopped" | "stopping" => "stopped",
+        "provisioning" | "starting" | "waking" | "restarting" | "updating" => "starting",
+        "failed" => "failed",
+        _ => raw.clone(),
+    }
+}
+
+priv fn shape_of(obj: std.json.Value) -> Shape {
+    if obj.get_view("resources") is .Some(r) {
+        return Shape { cpu: number_of(r, "cpu"), memory: number_of(r, "memory"), disk: number_of(r, "disk") }
+    }
+    Shape { cpu: 0, memory: 0, disk: 0 }
+}
+
+/// Reads one instance object into the provider-neutral descriptor.
+pub fn parse_instance(obj: std.json.Value) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+    let id = text_of(obj, "id")
+    if id.is_empty() {
+        fail poseidon.types.err_retryable("agent37_bad_reply", "Agent37 sent an instance without an id", "retry")
+    }
+    let shape = shape_of(obj)
+    let labels: Map<str, str> = Map.new()
+    if obj.get_view("metadata") is .Some(m) {
+        match m {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    if values.get(i).as_str() is .Some(s) {
+                        labels.insert(keys.get(i).clone(), s.clone())
+                    }
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => (),
+        }
+    }
+    let ttl: Option<u64> = if labels.get_view(META_TTL) is .Some(raw) { parse_u64(raw) } else { .None }
+    let kind = text_of(obj, "type")
+    let state = normalize_state(text_of(obj, "status"))
+    let reason = text_of(obj, "status_reason")
+    let name = text_of(obj, "name")
+    poseidon.types.RemoteVm {
+        id: id.clone(),
+        provider: "agent37",
+        name: if name.is_empty() { id.clone() } else { name },
+        state: state.clone(),
+        health: if state == "failed" && !reason.is_empty() { reason } else { "ok" },
+        vm_type: size_name(shape.cpu, shape.memory),
+        vcpu: shape.cpu,
+        memory_gb: shape.memory,
+        billing_multiplier: 1,
+        hourly_micros: hourly_micros(shape, kind),
+        created_at: epoch_rfc3339(number_of(obj, "created")),
+        ttl_seconds: ttl,
+        ssh_endpoint: "${id}.agent37.app",
+        url: "",
+        environment: text_of(obj, "template"),
+        team_name: "agent37",
+        snapshot_available: state == "running" || state == "stopped",
+        labels,
+    }
+}
+
+/// Reads `GET /v1/instances`.
+pub fn parse_instance_list(text: str) -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+    let root = parse_object(text, "the instance list")?
+    let out: Vec<poseidon.types.RemoteVm> = []
+    let .Some(items) = root.get_view("data") else { return out }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) {
+            out.push(parse_instance(item)?)
+        }
+    }
+    out
+}
+
+priv fn parse_u64(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(raw.trim())?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// Reads `GET /v1/billing` into the shared quota view.
+pub fn parse_billing(text: str) -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+    let root = parse_object(text, "the wallet")?
+    let balance: u64 = match root.get_view("balance_usd") {
+        .Some(v) => match v {
+            .Number { value } => dollars_to_micros(value.text),
+            .Str { value } => dollars_to_micros(value),
+            .Null | .Bool { .. } | .List { .. } | .Object { .. } => 0,
+        },
+        .None => 0,
+    }
+    let past_due = if root.get_view("past_due") is .Some(v) { v.as_bool() ?? false } else { false }
+    let memory_limit = number_of(root, "memory_limit_gb")
+    let blocked: Vec<str> = []
+    let sizes: Map<str, u64> = Map.new()
+    for size in ["small", "default", "large", "xlarge"] {
+        sizes.insert(size.clone(), size_hourly_micros(size))
+        if memory_limit > 0 && shape_for(size).memory > memory_limit {
+            blocked.push(size.clone())
+        }
+    }
+    let tier = number_of(root, "tier")
+    let base = size_hourly_micros("default")
+    poseidon.types.AccountLimits {
+        provider: "agent37",
+        max_active_sandboxes: number_of(root, "instance_limit"),
+        can_start: !past_due && balance > 0,
+        blocked_reason: if past_due {
+            "the Agent37 wallet has a payment past due"
+        } else if balance == 0 {
+            "the Agent37 wallet is empty; add credit at agent37.com/dashboard/cloud/billing"
+        } else {
+            ""
+        },
+        credit_balance_cents: balance / 10_000,
+        credit_balance_hours_tenths: balance * 10 / base,
+        vm_hour_cents: poseidon.util.micros_to_cents(base),
+        size_hour_micros: sizes,
+        account_plan: if tier > 0 { "Agent37 tier $tier" } else { "Agent37" },
+        unavailable_sizes: blocked,
+    }
+}
+
+/// Seconds an instance has been awake, from the start and sleep history it is billed by.
+pub fn awake_seconds(text: str, now: u64) -> u64 fails { poseidon.types.PoseidonError } {
+    let root = parse_object(text, "the instance history")?
+    let .Some(events) = root.get_view("events") else { return 0 }
+    let total: u64 = 0
+    let since: u64 = 0
+    for i in 0..events.len() {
+        let .Some(event) = events.at_view(i) else { continue }
+        let at = number_of(event, "at")
+        match text_of(event, "type") {
+            "instance.started" | "instance.woke" => if since == 0 { since = at },
+            "instance.slept" | "instance.stopped" => {
+                if since > 0 && at > since { total += at - since }
+                since = 0
+            },
+            _ => (),
+        }
+    }
+    if since > 0 && now > since { total += now - since }
+    total
+}
+
+/// Cost so far in cents, rounded up: the full rate while awake and the disk alone while asleep.
+pub fn spent_cents(shape: Shape, kind: str, awake: u64, age: u64) -> u64 {
+    let asleep = if age > awake { age - awake } else { 0 }
+    poseidon.util.micros_to_cents((awake * hourly_micros(shape, kind) + asleep * (shape.disk * 80_000 / 730)) / 3600)
+}
+
+/// Turns an API refusal into a Poseidon error. The control API nests the code, exec sends it flat.
+pub fn error_from_reply(status: u64, body: str) -> poseidon.types.PoseidonError {
+    let code: str = ""
+    let message: str = ""
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body.trim())?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(root) {
+        if root.get_view("error") is .Some(e) {
+            if e.as_str() is .Some(flat) {
+                code = flat
+            } else {
+                code = text_of(e, "code")
+                message = text_of(e, "message")
+            }
+        }
+    }
+    let said = if !message.is_empty() { message } else if !code.is_empty() { code.clone() } else { "HTTP $status" }
+    let detail = poseidon.util.truncate_utf8(said, 300)
+    if status == 401 || code == "invalid_api_key" {
+        return login_required("Agent37 rejected the API key: $detail")
+    }
+    if status == 402 || code == "instance_limit_reached" {
+        return poseidon.types.err_conflict("provider_quota_blocked", "Agent37: $detail", "check the wallet and limits at agent37.com/dashboard/cloud/billing")
+    }
+    if code == "not_found" || (status == 404 && code.is_empty()) {
+        return poseidon.types.err_fail("vm_not_found", "Agent37: $detail")
+    }
+    if code == "container_unavailable" {
+        return not_running("the instance is not running")
+    }
+    if status == 429 || status == 503 || code == "try_again" || code == "capacity_unavailable" {
+        return poseidon.types.err_retryable("agent37_busy", "Agent37 is busy: $detail", "retry in a few seconds")
+    }
+    if status >= 500 {
+        return poseidon.types.err_retryable("agent37_unavailable", "Agent37 failed (HTTP $status): $detail", "retry")
+    }
+    poseidon.types.err_fail(if code.is_empty() { "agent37_refused" } else { "agent37_$code" }, "Agent37: $detail")
+}
+
+priv fn login_required(message: str) -> poseidon.types.PoseidonError {
+    poseidon.types.err_intervention("agent37_login_required", message, "provider login agent37")
+}
+
+priv fn not_running(message: str) -> poseidon.types.PoseidonError {
+    poseidon.types.err_conflict("vm_not_running", message, "resume")
+}
+
+// ---------- Requests ----------
+
+/// Instance ids are ten lowercase letters or digits. Boat's always contain an underscore.
+pub fn is_instance_id(id: str) -> bool {
+    if id.len() != 10 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+priv fn check_id(id: str) fails { poseidon.types.PoseidonError } {
+    if !is_instance_id(id) {
+        fail poseidon.types.err_fail("invalid_vm_id", "not an Agent37 instance id: $id")
+    }
+}
+
+/// Template and snapshot names: a lowercase letter, then letters, digits or dashes.
+pub fn is_template_name(name: str) -> bool {
+    if name.len() < 2 || name.len() > 63 { return false }
+    let first = name.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+/// Account keys look like `sk_live_…`. Anything else never reaches a request header.
+pub fn is_api_key(key: str) -> bool {
+    if !key.starts_with("sk_") || key.len() < 16 || key.len() > 256 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Quotes a value for a curl config file.
+priv fn curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b != '\n' && b != '\r' && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// One request, written as a curl config file so the key stays out of the process list.
+pub struct CurlRequest {
+    pub method: str = "GET"
+    pub url: str
+    pub key: str
+    /// The control API takes a bearer token, everything on `agent37.app` its own header.
+    pub edge: bool = false
+    pub body_file: str = ""
+    pub upload_file: str = ""
+    pub output_file: str = ""
+    pub idempotency_key: str = ""
+    pub timeout_secs: u64 = 60
+}
+
+priv fn config_line(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(" = ")
+    out.push_str(curl_quote(value))
+    out.push_byte('\n')
+}
+
+/// Renders the curl config for `req`.
+pub fn build_curl_config(req: CurlRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("silent\nshow-error\ngloboff\nconnect-timeout = 15\nmax-time = ${req.timeout_secs}\n")
+    config_line(mut out, "url", req.url)
+    config_line(mut out, "request", req.method)
+    config_line(mut out, "header", if req.edge { "X-Agent37-Key: ${req.key}" } else { "Authorization: Bearer ${req.key}" })
+    if !req.idempotency_key.is_empty() { config_line(mut out, "header", "Idempotency-Key: ${req.idempotency_key}") }
+    if !req.body_file.is_empty() {
+        config_line(mut out, "header", "Content-Type: application/json")
+        config_line(mut out, "data-binary", "@${req.body_file}")
+    }
+    if !req.upload_file.is_empty() { config_line(mut out, "upload-file", req.upload_file) }
+    if !req.output_file.is_empty() { config_line(mut out, "output", req.output_file) }
+    out.push_str("write-out = \"\\n%{http_code}\"\n")
+    out.to_str() ?? ""
+}
+
+/// Splits curl's output into the body and the status code its last line carries.
+pub fn split_reply(raw: str) -> (u64, str) {
+    let t = raw.trim_end()
+    let lines = t.lines()
+    if lines.is_empty() { return (0, "") }
+    let last = lines[lines.len() - 1].trim()
+    let .Some(status) = parse_u64(last) else { return (0, t) }
+    let cut = t.len() - last.len()
+    let body: view str = t[0..cut]
+    (status, body.to_owned().trim())
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn io_failed(what: str, path: str) -> poseidon.types.PoseidonError {
+    poseidon.types.err_fail("fs_error", "$what failed: $path")
+}
+
+/// Runs one request. The files that carry the key and the body live only as long as the call.
+priv fn request(req: CurlRequest, body: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let dir = std.path.join(poseidon.store.poseidon_home(), "run")
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { path, .. } => fail io_failed("creating a private folder", path) }
+    let stem = std.path.join(dir, poseidon.util.short_id("a37", "${req.url}${body.len()}"))
+    let config_path = "${stem}.curl"
+    let body_path = "${stem}.json"
+    defer drop_file(config_path)
+    defer drop_file(body_path)
+    let sent = req
+    if !body.is_empty() {
+        std.sys.write_text(body_path, body) catch { std.sys.IoError { path, .. } => fail io_failed("writing a request", path) }
+        sent.body_file = body_path.clone()
+    }
+    std.sys.write_text(config_path, build_curl_config(sent)) catch {
+        std.sys.IoError { path, .. } => fail io_failed("writing a request", path)
+    }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, config_path)
+    std.sys.timeout(mut cmd, (sent.timeout_secs + 20) * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail poseidon.types.err_intervention("curl_not_found", "curl is required to talk to Agent37", "install curl"),
+            .TimedOut => fail timed_out(),
+            _ => fail poseidon.types.err_retryable("agent37_unreachable", "could not run curl ($path)", "retry"),
+        }
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { .. } | .Unknown => 1,
+    }
+    if out.timed_out || code == 28 { fail timed_out() }
+    if code != 0 {
+        let why = poseidon.util.truncate_utf8(out.stderr.trim(), 200)
+        fail poseidon.types.err_retryable("agent37_unreachable", "could not reach Agent37: $why", "check the internet connection and retry")
+    }
+    let (status, text) = split_reply(out.stdout)
+    Reply { status, body: text }
+}
+
+priv fn timed_out() -> poseidon.types.PoseidonError {
+    poseidon.types.err_timeout("agent37_timeout", "Agent37 took too long to answer", "retry")
+}
+
+/// Calls the control API and returns the body, waiting out transient refusals.
+priv fn api(
+    method: str,
+    path: str,
+    body: str,
+    idempotency_key: str,
+    timeout_secs: u64,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let key = require_api_key()?
+    loop (attempt: u64 = 0) {
+        let req = CurlRequest {
+            method: method.clone(),
+            url: "$API$path",
+            key: key.clone(),
+            idempotency_key: idempotency_key.clone(),
+            timeout_secs,
+        }
+        let reply = request(req, body)?
+        if reply.status >= 200 && reply.status < 300 { break reply.body }
+        let err = error_from_reply(reply.status, reply.body)
+        if err.code != "agent37_busy" || attempt >= 6 { fail err }
+        std.sys.Clock.sleep(std.time.seconds((attempt + 1).to_i64()))
+        continue(attempt + 1)
+    }
+}
+
+// ---------- Account key ----------
+
+/// Where Agent37's own CLI keeps the key, so both tools share one login.
+pub fn key_file() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+    std.path.join(std.path.join(std.path.join(base, ".config"), "agent37"), "config.json")
+}
+
+/// The account key from `AGENT37_API_KEY`, or from the file the official CLI uses.
+pub fn find_api_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("AGENT37_API_KEY") is .Some(raw) {
+        let key = raw.trim()
+        if is_api_key(key) { return .Some(key) }
+    }
+    let text = std.sys.Fs.read_text(key_file()) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let key = text_of(root, "apiKey").trim()
+    if is_api_key(key) { .Some(key) } else { .None }
+}
+
+priv fn require_api_key() -> str needs { std.sys.Env, std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let .Some(key) = find_api_key() else {
+        fail login_required("no Agent37 API key yet; create one at agent37.com/dashboard/cloud/api-keys")
+    }
+    key
+}
+
+/// Checks `raw` against the account and stores it for Poseidon and the official CLI.
+pub fn save_api_key(raw: str) -> poseidon.types.AccountLimits needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let key = raw.trim()
+    if !is_api_key(key) {
+        fail poseidon.types.err_fail("invalid_api_key_format", "that does not look like an Agent37 key; it starts with sk_live_")
+    }
+    let reply = request(CurlRequest { url: "$API/billing", key: key.clone(), timeout_secs: 30 }, "")?
+    if reply.status != 200 { fail error_from_reply(reply.status, reply.body) }
+    let limits = parse_billing(reply.body)?
+    let path = key_file()
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { path: at, .. } => fail io_failed("creating the key folder", at) }
+    std.sys.write_text(path, "{\n  \"apiKey\": ${js(key)}\n}\n") catch {
+        std.sys.IoError { path: at, .. } => fail io_failed("saving the key", at)
+    }
+    limits
+}
+
+// ---------- Instances ----------
+
+/// Metadata of a new or resumed instance, deadline included.
+priv fn deadline_metadata(ttl_seconds: u64, now_epoch: u64) -> str {
+    "${js(META_EXPIRES)}:${js("${now_epoch + ttl_seconds}")},${js(META_TTL)}:${js("$ttl_seconds")}"
+}
+
+priv fn idle_seconds(ttl_seconds: u64) -> u64 {
+    std.num.clamp<u64>(ttl_seconds, MIN_IDLE_SECONDS, MAX_IDLE_SECONDS)
+}
+
+/// Body of `POST /v1/instances`.
+pub fn build_create_body(req: poseidon.types.CreateVmRequest, now_epoch: u64) -> str {
+    let template = template_for(req.environment, req.from_snapshot)
+    let shape = shape_for(req.vm_type)
+    let meta: Vec<str> = []
+    req.labels.for_each({ k, v => meta.push("${js(k)}:${js(v)}") })
+    if !req.labels.contains(poseidon.types.LABEL_MANAGED) {
+        meta.push("${js(poseidon.types.LABEL_MANAGED)}:\"true\"")
+    }
+    if !req.session_id.is_empty() && !req.labels.contains(poseidon.types.LABEL_SESSION_ID) {
+        meta.push("${js(poseidon.types.LABEL_SESSION_ID)}:${js(req.session_id)}")
+    }
+    if req.ttl_seconds > 0 { meta.push(deadline_metadata(req.ttl_seconds, now_epoch)) }
+    let sleep = if req.ttl_seconds > 0 {
+        "\"auto_sleep\":true,\"idle_timeout_seconds\":${idle_seconds(req.ttl_seconds)}"
+    } else {
+        "\"auto_sleep\":false"
+    }
+    let fields: Vec<str> = [
+        "\"template\":${js(template)}",
+        "\"type\":${js(kind_for(template))}",
+        "\"name\":${js(req.name)}",
+        "\"resources\":{\"cpu\":${shape.cpu},\"memory\":${shape.memory},\"disk\":${shape.disk}}",
+        "\"metadata\":{${std.text.join(meta, ",")}}",
+        "\"auto_wake\":false",
+        sleep,
+    ]
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn now_epoch() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+/// Whether Poseidon's own deadline has passed on a machine that is still awake.
+pub fn is_past_due(vm: poseidon.types.RemoteVm, epoch: u64) -> bool {
+    if vm.state != "running" { return false }
+    let managed = if vm.labels.get_view(poseidon.types.LABEL_MANAGED) is .Some(m) { m == "true" } else { false }
+    if !managed { return false }
+    let .Some(raw) = vm.labels.get_view(META_EXPIRES) else { return false }
+    let .Some(due) = parse_u64(raw) else { return false }
+    due > 0 && epoch >= due
+}
+
+/// Sleeps a past-due machine and reports it as stopped. A failure leaves it for the next read.
+priv fn settle_deadline(vm: poseidon.types.RemoteVm) -> poseidon.types.RemoteVm needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !is_past_due(vm, now_epoch()) { return vm.clone() }
+    let slept = try { pause(vm.id)?
+        true
+    } catch { poseidon.types.PoseidonError { .. } => false }
+    if !slept { return vm.clone() }
+    let out = vm.clone()
+    out.state = "stopped"
+    out.stopped_at = poseidon.util.now_rfc3339()
+    out
+}
+
+priv fn fetch(vm_id: str) -> poseidon.types.RemoteVm needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    check_id(vm_id)?
+    let text = api("GET", "/instances/$vm_id", "", "", 30)?
+    parse_instance(parse_object(text, "the instance")?)?
+}
+
+/// Sleep keeps memory and processes. A machine too busy to checkpoint is stopped, which keeps the disk.
+priv fn pause(vm_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let slept = try {
+        let _ = api("POST", "/instances/$vm_id/sleep", "{}", "", 120)?
+        true
+    } catch {
+        poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+            if code == "agent37_login_required" || code == "vm_not_found" || code == "agent37_unreachable" {
+                fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+            }
+            false
+        }
+    }
+    if !slept {
+        let _ = api("POST", "/instances/$vm_id/stop", "{}", "", 120)?
+    }
+}
+
+/// Polls until the instance runs, for at most two minutes.
+priv fn wait_running(vm_id: str) -> poseidon.types.RemoteVm needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    loop (tick: u64 = 0) {
+        let vm = fetch(vm_id)?
+        if vm.state == "running" { break vm }
+        if vm.state == "failed" {
+            fail poseidon.types.err_fail("agent37_provisioning_failed", "instance $vm_id failed to start: ${vm.health}")
+        }
+        if tick >= 60 {
+            fail poseidon.types.err_timeout("agent37_start_timeout", "instance $vm_id is still ${vm.state} after two minutes", "status")
+        }
+        std.sys.Clock.sleep(std.time.seconds(2))
+        continue(tick + 1)
+    }
+}
+
+priv fn list_all() -> Vec<poseidon.types.RemoteVm> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let vms = parse_instance_list(api("GET", "/instances", "", "", 30)?)?
+    let out: Vec<poseidon.types.RemoteVm> = []
+    for vm in vms { out.push(settle_deadline(vm)) }
+    out
+}
+
+/// Exact label match only. A lone unlabeled machine is never assumed to be ours.
+pub fn find_labeled(vms: Vec<poseidon.types.RemoteVm>, key: str, val: str) -> Option<poseidon.types.RemoteVm> {
+    for vm in vms {
+        if vm.labels.get_view(key) is .Some(v) {
+            if v == val { return .Some(vm.clone()) }
+        }
+    }
+    .None
+}
+
+// ---------- Commands inside the machine ----------
+
+/// Wraps a command with the user's own bin folders, a working directory and a deadline.
+pub fn wrap_command(command: str, cwd: str, timeout_secs: u64) -> str {
+    let script = "export PATH=\"$$HOME/.local/bin:$$HOME/.npm-global/bin:$$HOME/.t3/bin:$$PATH\"\n"
+    if !cwd.is_empty() { script.push("cd ${poseidon.util.sh_quote(cwd)} || exit 1\n") }
+    script.push(command)
+    if timeout_secs == 0 { return script }
+    "timeout -k 5 $timeout_secs sh -c ${poseidon.util.sh_quote(script)}"
+}
+
+/// Reads an exec answer. `timeout` reports 124 when it had to stop the command.
+pub fn parse_exec(text: str) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+    let root = parse_object(text, "a command")?
+    let code = number_of(root, "exit_code")
+    poseidon.types.ExecResult {
+        exit_code: if code > 255 { 1 } else { code.to_u8() },
+        stdout: text_of(root, "stdout"),
+        stderr: text_of(root, "stderr"),
+        timed_out: code == 124,
+    }
+}
+
+priv fn run_in(vm_id: str, script: str, timeout_secs: u64) -> poseidon.types.ExecResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let key = require_api_key()?
+    let wait = if timeout_secs == 0 || timeout_secs > 870 { 900u64 } else { timeout_secs + 25 }
+    loop (attempt: u64 = 0) {
+        let req = CurlRequest { method: "POST", url: "$SANDBOX/instances/$vm_id/exec", key: key.clone(), edge: true, timeout_secs: wait }
+        let reply = request(req, "{\"command\":${js(script)}}")?
+        if reply.status == 200 { break parse_exec(reply.body)? }
+        let err = error_from_reply(reply.status, reply.body)
+        if err.code != "agent37_busy" || attempt >= 4 { fail err }
+        std.sys.Clock.sleep(std.time.seconds((attempt + 1).to_i64()))
+        continue(attempt + 1)
+    }
+}
+
+/// Refuses to touch a sleeping machine: any exec would wake it and restart billing.
+priv fn require_awake(vm_id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let vm = settle_deadline(fetch(vm_id)?)
+    if vm.state != "running" { fail not_running("Agent37 instance $vm_id is ${vm.state}") }
+}
+
+// ---------- File transfer ----------
+
+/// One-shot transfer server: it answers a single request on a secret path, then exits.
+priv const RECEIVER_PY: str = r##"import hmac,http.server,os,signal,sys
+mode,token,path,port,ready=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5]
+signal.alarm(1200)
+done=[]
+class H(http.server.BaseHTTPRequestHandler):
+    def ok(s): return hmac.compare_digest(s.path,"/"+token)
+    def reply(s,b):
+        s.send_response(200); s.send_header("Content-Length",str(len(b))); s.end_headers(); s.wfile.write(b)
+    def do_PUT(s):
+        if mode!="put" or not s.ok(): s.send_error(404); return
+        n=int(s.headers.get("Content-Length","0")); k=0; tmp=path+".part"
+        with open(tmp,"wb") as f:
+            while k<n:
+                b=s.rfile.read(min(1<<20,n-k))
+                if not b: break
+                f.write(b); k+=len(b)
+        if k==n: os.replace(tmp,path)
+        s.reply(str(k).encode()); done.append(1)
+    def do_GET(s):
+        if mode!="get" or not s.ok(): s.send_error(404); return
+        s.send_response(200); s.send_header("Content-Length",str(os.path.getsize(path))); s.end_headers()
+        with open(path,"rb") as f:
+            while True:
+                b=f.read(1<<20)
+                if not b: break
+                s.wfile.write(b)
+        done.append(1)
+    def log_message(s,*a): pass
+srv=http.server.HTTPServer(("0.0.0.0",port),H)
+open(ready,"w").close()
+while not done: srv.handle_request()
+"##
+
+/// Shell script that starts the one-shot server and waits until it listens.
+pub fn build_receiver_script(mode: str, token: str, path: str, port: u64) -> str {
+    let code = std.enc.base64_str(RECEIVER_PY, std.enc.Base64.Standard)
+    let ready = "/tmp/.poseidon-$token"
+    let q_path = poseidon.util.sh_quote(path)
+    let script = "command -v python3 >/dev/null 2>&1 || { echo 'python3 is missing in this image' >&2; exit 9; }\n"
+    script.push("mkdir -p \"$$(dirname $q_path)\"\n")
+    script.push("echo ${code} | base64 -d > ${ready}.py\n")
+    script.push("(setsid nohup python3 ${ready}.py ${mode} ${token} ${q_path} ${port} ${ready} >/dev/null 2>${ready}.log </dev/null; rm -f ${ready} ${ready}.py ${ready}.log) >/dev/null 2>&1 &\n")
+    script.push("i=0; while [ $$i -lt 50 ]; do [ -f ${ready} ] && exit 0; i=$$((i+1)); sleep 0.1; done\n")
+    script.push("cat ${ready}.log >&2; exit 1\n")
+    script
+}
+
+/// Port and secret path of one transfer.
+priv fn transfer_slot(seed: str) -> (u64, str) needs { std.sys.Clock } {
+    let a = poseidon.util.fingerprint("$seed:${std.sys.Clock.now()}")
+    let b = poseidon.util.fingerprint("${std.sys.Clock.wall().ns}:$a")
+    (20_000 + std.hash.fnv1a(b) % 10_000, "$a$b")
+}
+
+priv fn start_transfer(vm_id: str, mode: str, path: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let (port, token) = transfer_slot("$vm_id$path")
+    let res = run_in(vm_id, build_receiver_script(mode, token, path, port), 30)?
+    if res.exit_code != 0 {
+        let why = poseidon.util.truncate_utf8(res.stderr.trim(), 200)
+        fail poseidon.types.err_fail("agent37_transfer_failed", "could not open a transfer on $vm_id: $why")
+    }
+    "https://${vm_id}-${port}.agent37.app/${token}"
+}
+
+/// Two minutes plus one second for each half megabyte.
+priv fn transfer_timeout(bytes: u64) -> u64 {
+    120 + bytes / 500_000
+}
+
+priv fn local_size(path: str) -> u64 needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { path: at, .. } => fail io_failed("reading a local file", at) }
+    st.len
+}
+
+priv fn check_remote_path(path: str) fails { poseidon.types.PoseidonError } {
+    if !path.starts_with("/") || path.contains("\n") {
+        fail poseidon.types.err_fail("invalid_path", "remote path must be absolute: $path")
+    }
+}
+
+priv fn put_file(vm_id: str, local_path: str, remote_path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    check_remote_path(remote_path)?
+    let size = local_size(local_path)?
+    if size <= INLINE_UPLOAD_MAX {
+        let bytes = std.sys.Fs.read(local_path) catch { std.sys.IoError { path, .. } => fail io_failed("reading a local file", path) }
+        let q = poseidon.util.sh_quote(remote_path)
+        let script = "mkdir -p \"$$(dirname $q)\" && base64 -d > $q <<'POSEIDON_FILE'\n"
+        script.push(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+        script.push("\nPOSEIDON_FILE\nwc -c < $q\n")
+        let res = run_in(vm_id, script, 60)?
+        if res.exit_code != 0 || parse_u64(res.stdout) != .Some(size) {
+            fail poseidon.types.err_retryable("agent37_transfer_failed", "upload to $vm_id did not arrive whole", "retry")
+        }
+        return
+    }
+    let url = start_transfer(vm_id, "put", remote_path)?
+    let key = require_api_key()?
+    let req = CurlRequest { method: "PUT", url, key, edge: true, upload_file: local_path.clone(), timeout_secs: transfer_timeout(size) }
+    let reply = request(req, "")?
+    if reply.status != 200 { fail error_from_reply(reply.status, reply.body) }
+    if parse_u64(reply.body) != .Some(size) {
+        fail poseidon.types.err_retryable("agent37_transfer_failed", "upload to $vm_id did not arrive whole", "retry")
+    }
+}
+
+priv fn get_file(vm_id: str, remote_path: str, local_path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    check_remote_path(remote_path)?
+    let q = poseidon.util.sh_quote(remote_path)
+    let probe = run_in(vm_id, "n=$$(wc -c < $q) || exit 1; echo $$n; [ $$n -gt $INLINE_DOWNLOAD_MAX ] || base64 -w0 < $q", 60)?
+    if probe.exit_code != 0 {
+        fail poseidon.types.err_fail("agent37_transfer_failed", "could not read $remote_path on $vm_id: ${poseidon.util.truncate_utf8(probe.stderr.trim(), 160)}")
+    }
+    let lines = probe.stdout.lines()
+    let size = if lines.is_empty() { 0u64 } else { parse_u64(lines[0]) ?? 0 }
+    if size <= INLINE_DOWNLOAD_MAX {
+        let encoded = if lines.len() > 1 { lines[1].trim() } else { "" }
+        let bytes = std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => fail poseidon.types.err_retryable("agent37_transfer_failed", "download from $vm_id arrived damaged", "retry")
+        }
+        std.sys.Fs.write(local_path, bytes) catch { std.sys.IoError { path, .. } => fail io_failed("saving a download", path) }
+    } else {
+        let url = start_transfer(vm_id, "get", remote_path)?
+        let key = require_api_key()?
+        let req = CurlRequest { url, key, edge: true, output_file: local_path.clone(), timeout_secs: transfer_timeout(size) }
+        let reply = request(req, "")?
+        if reply.status != 200 { fail error_from_reply(reply.status, "") }
+    }
+    if local_size(local_path)? != size {
+        fail poseidon.types.err_retryable("agent37_transfer_failed", "download from $vm_id did not arrive whole", "retry")
+    }
+}
+
+// ---------- SSH tunnel ----------
+
+priv fn ssh_key_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(poseidon.store.poseidon_home(), "keys"), "agent37_ed25519")
+}
+
+/// OpenSSH refuses a private key that anyone else can read, and Windows files inherit their folder's
+/// access list. When this fails, ssh itself says what is wrong.
+priv fn restrict_to_owner(path: str) needs { std.sys.Process, std.sys.Env } {
+    if !(std.os.target() is .Windows) { return }
+    let user = std.sys.Env.var("USERNAME") ?? ""
+    let domain = std.sys.Env.var("USERDOMAIN") ?? ""
+    if user.is_empty() { return }
+    let who = if domain.is_empty() { user } else { "$domain\\$user" }
+    let cmd = std.sys.command("icacls")
+    for a in [path.replace("/", "\\"), "/inheritance:r", "/grant:r", "$who:F"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+/// Registers Poseidon's own key pair. A machine created afterwards accepts it from its first second;
+/// one already running takes up to two minutes. The user's personal SSH keys are never used.
+priv fn ensure_ssh_key() needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let path = ssh_key_path()
+    let exists = std.sys.Fs.exists("${path}.pub") catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { path: at, .. } => fail io_failed("creating the SSH key folder", at) }
+        let cmd = std.sys.command("ssh-keygen")
+        for a in ["-q", "-t", "ed25519", "-N", "", "-C", "poseidon", "-f"] { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, path)
+        std.sys.timeout(mut cmd, 20_000_000_000)
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail poseidon.types.err_intervention("ssh_not_found", "ssh-keygen is required for the private tunnel", "install the OpenSSH client")
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0,
+            .Signal { .. } | .Unknown => false,
+        }
+        if !ok { fail io_failed("creating the tunnel key", path) }
+        restrict_to_owner(path)
+    }
+    let public_key = std.sys.Fs.read_text("${path}.pub") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail io_failed("reading the tunnel key", path)
+    }
+    let _ = try { api("POST", "/ssh-keys", "{\"public_key\":${js(public_key.trim())},\"name\":\"Poseidon\"}", "", 30)? } catch {
+        poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+            if code != "agent37_ssh_key_exists" {
+                fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+            }
+            ""
+        }
+    }
+}
+
+/// Command that keeps `local_port` connected to the machine's own loopback `remote_port`.
+pub fn build_forward_command(vm_id: str, key_path: str, local_port: u64, remote_port: u64, windows: bool) -> Vec<str> {
+    // PowerShell's npx wrapper swallows the `--`, so Windows goes through cmd.
+    let out: Vec<str> = if windows { ["cmd", "/d", "/c", "npx"] } else { ["npx"] }
+    for a in ["-y", TUNNEL_CLI, "ssh", vm_id.clone(), "--", "-i", key_path.clone(), "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes", "-N", "-L"] {
+        out.push(a.clone())
+    }
+    out.push("$local_port:127.0.0.1:$remote_port")
+    out
+}
+
+// ---------- Layer ----------
+
+/// Live Agent37 Cloud adapter.
+pub layer Agent37Provider: poseidon.services.ProviderService needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn provider_name() -> str { "agent37" }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities { agent37_capabilities() }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        let limits = try { parse_billing(api("GET", "/billing", "", "", 30)?)? } catch {
+            poseidon.types.PoseidonError { message, next_action, .. } => return poseidon.types.DoctorCheck {
+                name: "provider:agent37",
+                status: "error",
+                detail: message,
+                hint: next_action,
+            }
+        }
+        if !limits.can_start {
+            return poseidon.types.DoctorCheck {
+                name: "provider:agent37",
+                status: "warn",
+                detail: "signed in, but cannot start VMs: ${limits.blocked_reason}",
+                hint: "add credit at agent37.com/dashboard/cloud/billing",
+            }
+        }
+        poseidon.types.DoctorCheck {
+            name: "provider:agent37",
+            status: "ok",
+            detail: "signed in, ${poseidon.util.format_usd_cents(limits.credit_balance_cents)} in the wallet",
+        }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        let limits = parse_billing(api("GET", "/billing", "", "", 30)?)?
+        if limits.max_active_sandboxes > 0 {
+            for vm in list_all()? {
+                if vm.state == "running" || vm.state == "starting" { limits.active_sandboxes += 1 }
+            }
+        }
+        limits
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } { list_all()? }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        find_labeled(list_all()?, key, val)
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        settle_deadline(fetch(vm_id)?)
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let template = template_for(req.environment, req.from_snapshot)
+        if !is_template_name(template) {
+            fail poseidon.types.err_fail("invalid_template", "not an Agent37 template or snapshot name: $template")
+        }
+        ensure_ssh_key()?
+        let body = build_create_body(req, now_epoch())
+        let made = try { Option<poseidon.types.RemoteVm>.Some(parse_instance(parse_object(api("POST", "/instances", body, req.session_id, 180)?, "the new instance")?)?) } catch {
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+                // A lost answer may still have created the machine, and it already bills.
+                let lost = code == "agent37_idempotency_key_reused" || code == "agent37_timeout" || code == "agent37_unreachable"
+                let found: Option<poseidon.types.RemoteVm> = if lost && !req.session_id.is_empty() {
+                    try { find_labeled(list_all()?, poseidon.types.LABEL_SESSION_ID, req.session_id) } catch {
+                        poseidon.types.PoseidonError { .. } => .None
+                    }
+                } else {
+                    .None
+                }
+                if found is .None {
+                    fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+                }
+                found
+            }
+        }
+        let .Some(vm) = made else {
+            fail poseidon.types.err_retryable("agent37_bad_reply", "Agent37 did not confirm the new instance", "retry")
+        }
+        if vm.state == "running" { return vm }
+        wait_running(vm.id)?
+    }
+
+    fn exec_vm(vm_id: str, command: str, cwd: str, timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        require_awake(vm_id)?
+        try { run_in(vm_id, wrap_command(command, cwd, timeout_secs), timeout_secs)? } catch {
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+                if code != "agent37_timeout" {
+                    fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+                }
+                poseidon.types.ExecResult { exit_code: 124, stdout: "", stderr: message, timed_out: true }
+            }
+        }
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        require_awake(vm_id)?
+        put_file(vm_id, local_path, remote_path)?
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        require_awake(vm_id)?
+        get_file(vm_id, remote_path, local_path)?
+    }
+
+    fn stop_vm(vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        let vm = fetch(vm_id)?
+        if vm.state != "stopped" {
+            pause(vm_id)?
+            vm.state = "stopped"
+        }
+        vm.stopped_at = poseidon.util.now_rfc3339()
+        vm
+    }
+
+    fn resume_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        // The new deadline goes first: an old one would put the machine straight back to sleep.
+        if ttl_seconds > 0 { let _ = set_deadline(vm_id, ttl_seconds)? }
+        let _ = api("POST", "/instances/$vm_id/start", "{}", "", 180)?
+        wait_running(vm_id)?
+    }
+
+    fn extend_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        set_deadline(vm_id, ttl_seconds)?
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        let _ = try { api("DELETE", "/instances/$vm_id", "", "", 60)? } catch {
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+                if code != "vm_not_found" {
+                    fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+                }
+                ""
+            }
+        }
+    }
+
+    fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        // The spend report lags by up to two hours and only totals the whole account.
+        let obj = parse_object(api("GET", "/instances/$vm_id", "", "", 30)?, "the instance")?
+        let now = now_epoch()
+        let awake = awake_seconds(api("GET", "/instances/$vm_id/events", "", "", 30)?, now)?
+        let born = number_of(obj, "created")
+        (awake, spent_cents(shape_of(obj), text_of(obj, "type"), awake, if now > born && born > 0 { now - born } else { 0 }))
+    }
+
+    fn host_port(vm_id: str, port: u64, is_public: bool, title: str) -> str fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        if !is_public {
+            let text = api("POST", "/instances/$vm_id/signed-url", "{\"port\":$port,\"ttl_seconds\":$PREVIEW_TTL_SECONDS}", "", 30)?
+            return text_of(parse_object(text, "the preview")?, "url")
+        }
+        let label = if title.trim().is_empty() { "poseidon-$port" } else { poseidon.util.truncate_utf8(title.trim(), 60) }
+        try { text_of(parse_object(api("POST", "/instances/$vm_id/public-ports", "{\"port\":$port,\"label\":${js(label)}}", "", 30)?, "the public port")?, "url") } catch {
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+                if code == "agent37_public_port_exists" {
+                    let known = public_port_url(api("GET", "/instances/$vm_id/public-ports", "", "", 30)?, port)?
+                    if !known.is_empty() { return known }
+                }
+                fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action }
+            }
+        }
+    }
+
+    fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str> {
+        // Machines adopted from the dashboard may predate the key, so register it here as well.
+        let _ = try { ensure_ssh_key()?
+            true
+        } catch { poseidon.types.PoseidonError { .. } => false }
+        build_forward_command(vm_id, ssh_key_path(), local_port, remote_port, std.os.target() is .Windows)
+    }
+
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        check_id(vm_id)?
+        if !is_template_name(snap_name) || snap_name.starts_with("agent37-") {
+            fail poseidon.types.err_fail("invalid_snapshot", "Agent37 snapshot names use lowercase letters, digits and dashes, and start with a letter: $snap_name")
+        }
+        if exact {
+            fail poseidon.types.err_conflict("capability_missing", "Agent37 keeps only the disk in a snapshot of this kind of machine", "save it without --exact")
+        }
+        let body = "{\"name\":${js(snap_name)},\"description\":\"Saved by Poseidon\",\"mode\":\"filesystem\"}"
+        let first = parse_object(api("POST", "/instances/$vm_id/snapshot", body, "", 180)?, "the snapshot")?
+        loop (tick: u64 = 0, state: str = text_of(first, "status")) {
+            if state == "ready" { break }
+            if state != "saving" || tick >= 150 {
+                fail poseidon.types.err_fail("agent37_snapshot_failed", "snapshot '$snap_name' is still '$state'")
+            }
+            std.sys.Clock.sleep(std.time.seconds(2))
+            let now = parse_object(api("GET", "/templates/$snap_name", "", "", 30)?, "the snapshot")?
+            continue(tick + 1, text_of(now, "status"))
+        }
+        poseidon.types.SnapshotRecord {
+            snapshot_id: snap_name.clone(),
+            name: snap_name.clone(),
+            provider: "agent37",
+            source_vm_id: vm_id.clone(),
+            created_at: poseidon.util.now_rfc3339(),
+            exact: false,
+        }
+    }
+
+    fn share_snapshot(_snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict("capability_missing", "Agent37 snapshots stay inside your account and cannot be shared", "use a Boat snapshot to share")
+    }
+
+    fn delete_snapshot(snap_name: str) fails { poseidon.types.PoseidonError } {
+        if !is_template_name(snap_name) || snap_name.starts_with("agent37-") {
+            fail poseidon.types.err_fail("invalid_snapshot", "not one of your Agent37 snapshots: $snap_name")
+        }
+        let _ = api("DELETE", "/templates/$snap_name", "", "", 60)?
+    }
+}
+
+/// Address of `port` in a `GET public-ports` answer, or empty.
+pub fn public_port_url(text: str, port: u64) -> str fails { poseidon.types.PoseidonError } {
+    let root = parse_object(text, "the public ports")?
+    let .Some(items) = root.get_view("data") else { return "" }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) {
+            if number_of(item, "port") == port { return text_of(item, "url") }
+        }
+    }
+    ""
+}
+
+/// Moves the deadline and the platform's idle timer together.
+priv fn set_deadline(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let body = "{\"auto_sleep\":true,\"idle_timeout_seconds\":${idle_seconds(ttl_seconds)},\"metadata\":{${deadline_metadata(ttl_seconds, now_epoch())}}}"
+    parse_instance(parse_object(api("PATCH", "/instances/$vm_id", body, "", 60)?, "the instance")?)?
+}

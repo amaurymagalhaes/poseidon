@@ -52,8 +52,10 @@ pub fn check_start_allowed(
     }
 
     let base_hour_cents = resolve_base_hour_cents(limits)
-    let hourly_cents = poseidon.util.estimated_vm_hourly_cents(vm_size, base_hour_cents)
-    let est_session_cents = poseidon.util.estimated_ttl_cost_cents(ttl_seconds, hourly_cents)
+    let provider = if limits is .Some(l) { l.provider } else { "" }
+    let hourly_micros = poseidon.util.size_hour_micros(provider, vm_size, base_hour_cents)
+    let hourly_cents = poseidon.util.micros_to_cents(hourly_micros)
+    let est_session_cents = poseidon.util.estimated_ttl_cost_cents(ttl_seconds, hourly_micros)
 
     if policy.max_session_spend_cents > 0 && est_session_cents > policy.max_session_spend_cents {
         fail poseidon.types.err_conflict(
@@ -278,8 +280,8 @@ priv fn sum_active_hourly_cents(idx: poseidon.types.IndexState, base_hour_cents:
     let total: u64 = 0
     for s in idx.sessions {
         if is_active_machine(s.machine) {
-            total = total + poseidon.util.estimated_vm_hourly_cents(s.vm_size, base_hour_cents)
+            total = total + poseidon.util.size_hour_micros(s.provider, s.vm_size, base_hour_cents)
         }
     }
-    total
+    poseidon.util.micros_to_cents(total)
 }

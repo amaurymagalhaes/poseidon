@@ -199,7 +199,7 @@ pub fn render_help(p: Palette) -> str {
 
     // Core Voyage Lifecycle (12 commands)
     out.push_str(section_title(p, "VOYAGE LIFECYCLE COMMANDS (12)"))
-    push_cmd_row(mut out, p, "doctor", "Inspect Boat, Git, T3, provider readiness & account limits")
+    push_cmd_row(mut out, p, "doctor", "Inspect provider, Git, T3 readiness & account limits")
     push_cmd_row(mut out, p, "plan <name>", "Resolve Git base, cost estimate & exclusions (no VM billed)")
     push_cmd_row(mut out, p, "start", "Provision VM from plan, sync code, start T3 worktree thread")
     push_cmd_row(mut out, p, "status <target>", "Query machine + T3 thread state, TTL countdown & telemetry")
@@ -214,7 +214,7 @@ pub fn render_help(p: Palette) -> str {
     out.push_byte('\n')
 
     // Fleet, Orchestration & Sanctuary Operations (13 commands -> 25 total)
-    out.push_str(section_title(p, "FLEET, ORCHESTRATION & SANCTUARY COMMANDS (13)"))
+    out.push_str(section_title(p, "FLEET, ORCHESTRATION & SANCTUARY COMMANDS (15)"))
     push_cmd_row(mut out, p, "list", "Fleet ledger of managed sessions + orphan/external VMs")
     push_cmd_row(mut out, p, "discover", "Scan provider for managed, orphan & external dashboard VMs")
     push_cmd_row(mut out, p, "adopt <vm-id>", "Adopt an orphan or dashboard-created external VM")
@@ -223,6 +223,7 @@ pub fn render_help(p: Palette) -> str {
     push_cmd_row(mut out, p, "preview <target>", "Expose or inspect private/public preview port endpoints")
     push_cmd_row(mut out, p, "profile (profiles)", "List, inspect, or create reusable Olympian sanctuary profiles")
     push_cmd_row(mut out, p, "budget (limits)", "Inspect or update VM concurrency, TTL & spend guardrails")
+    push_cmd_row(mut out, p, "provider (use|login)", "Choose where new VMs are created, or sign in to Agent37")
     push_cmd_row(mut out, p, "notify", "Inspect notification channels, history, or fire test alert")
     push_cmd_row(mut out, p, "app (ui|gui)", "Launch standalone interactive Aquatic-Olympian desktop app")
     push_cmd_row(mut out, p, "dashboard", "Generate or serve the Aquatic-Olympian visual Fleet Console")
@@ -235,7 +236,7 @@ pub fn render_help(p: Palette) -> str {
     out.push_str(section_title(p, "KEY FLAGS"))
     push_flag_row(mut out, p, "--json", "Emit single JSON envelope (schemaVersion: 1) on stdout; logs on stderr")
     push_flag_row(mut out, p, "--no-color", "Disable ANSI escape colors (also honors NO_COLOR env var)")
-    push_flag_row(mut out, p, "--provider boat|docker|ssh", "Select sandbox provider (default: boat | docker | ssh)")
+    push_flag_row(mut out, p, "--provider <name>", "Sandbox for this command: boat | agent37 | docker | ssh")
     push_flag_row(mut out, p, "--from <snapshot|code>", "Warm-start VM from a saved snapshot name or share code")
     push_flag_row(mut out, p, "--source <mode>", "Source transfer mode for plan: bundle | remote")
     push_flag_row(mut out, p, "--size <tier>", "VM size tier: small | default | large | xlarge")
@@ -381,7 +382,7 @@ pub fn render_plan(p: Palette, plan: poseidon.types.PlanRecord) -> str {
     }
 
     let ttl_text = poseidon.util.format_duration(plan.ttl_seconds)
-    let hourly = poseidon.util.format_usd_cents(plan.estimated_hourly_cents)
+    let hourly = poseidon.util.format_usd_micros(plan.estimated_hourly_micros, plan.estimated_hourly_cents)
     let max_cost = poseidon.util.format_usd_cents(plan.estimated_max_cents)
     push_kv(mut out, p, "VM Tier & TTL", "${p.marble(plan.vm_size)} · ${p.cyan(ttl_text)}")
     push_kv(mut out, p, "Cost Estimate", "${p.gold(hourly)}/hr · max ${p.gold(max_cost)} for full TTL")

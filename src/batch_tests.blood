@@ -322,7 +322,7 @@ test "starter manifest JSON round-trip, disk loading, and estimate_batch_max_cen
     assert decoded == starter
 
     // Starter cost estimate: 3 default VMs @ 4c/hr for 7200s (2h) = 3 * 8 = 24c
-    assert poseidon.batch.estimate_batch_max_cents(starter, 4) == 24
+    assert poseidon.batch.estimate_batch_max_cents(starter, 4, "boat") == 24
 
     // Mixed VM size & TTL estimate:
     // small (2c/hr) * 1h = 2c
@@ -339,7 +339,7 @@ test "starter manifest JSON round-trip, disk loading, and estimate_batch_max_cen
             poseidon.types.BatchTaskSpec { id: "x", prompt: "p", vm_size: "xlarge", ttl_seconds: 1800 },
         ],
     }
-    assert poseidon.batch.estimate_batch_max_cents(mixed, 4) == 32
+    assert poseidon.batch.estimate_batch_max_cents(mixed, 4, "boat") == 32
 
     // load_batch_manifest reads valid JSON from disk and rejects missing/malformed files
     provide { std.sys.Host } {
@@ -393,6 +393,7 @@ test "build_initial_batch_record, find_task_spec, update_task_status, and summar
             waves,
             2,
             4,
+            "boat",
         )
 
         assert rec.batch_id.starts_with("bt_")

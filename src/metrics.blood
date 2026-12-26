@@ -6,7 +6,7 @@ namespace poseidon.metrics
 /// `ProviderService.exec_vm` to emit structured `KEY=VALUE` telemetry lines
 /// (two `/proc/stat` samples 200ms apart for CPU%, `/proc/loadavg`, `/proc/meminfo`,
 /// `df -Pk`, `/proc/uptime`, and `ps` process count).
-pub const METRICS_PROBE_SH: str = "CPU_PCT=\nif [ -r /proc/stat ]; then\n  read _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat\n  sleep 0.2 2>/dev/null || sleep 1\n  read _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat\n  w1=$${w1:-0}; q1=$${q1:-0}; sq1=$${sq1:-0}; st1=$${st1:-0}\n  w2=$${w2:-0}; q2=$${q2:-0}; sq2=$${sq2:-0}; st2=$${st2:-0}\n  t1=$$((u1 + n1 + s1 + i1 + w1 + q1 + sq1 + st1))\n  t2=$$((u2 + n2 + s2 + i2 + w2 + q2 + sq2 + st2))\n  id1=$$((i1 + w1))\n  id2=$$((i2 + w2))\n  dt=$$((t2 - t1))\n  did=$$((id2 - id1))\n  if [ \"$$dt\" -gt 0 ]; then\n    busy=$$((dt - did))\n    [ \"$$busy\" -lt 0 ] && busy=0\n    CPU_PCT=$$(( (busy * 100) / dt ))\n  fi\nfi\nif [ -n \"$$CPU_PCT\" ]; then\n  echo \"CPU_PCT=$$CPU_PCT\"\nfi\nif [ -r /proc/loadavg ]; then\n  read l1 l5 l15 _ < /proc/loadavg\n  echo \"LOAD=$$l1 $$l5 $$l15\"\nfi\nif [ -r /proc/meminfo ]; then\n  mt=0; ma=0; mf=0; mb=0; mc=0\n  while read k v _; do\n    case \"$$k\" in\n      MemTotal:) mt=$$v ;;\n      MemAvailable:) ma=$$v ;;\n      MemFree:) mf=$$v ;;\n      Buffers:) mb=$$v ;;\n      Cached:) mc=$$v ;;\n    esac\n  done < /proc/meminfo\n  if [ \"$$ma\" -eq 0 ] && [ \"$$mf\" -gt 0 ]; then\n    ma=$$((mf + mb + mc))\n  fi\n  echo \"MEM_TOTAL_KB=$$mt\"\n  echo \"MEM_AVAIL_KB=$$ma\"\nfi\ndf_line=$$( (df -Pk /home/user 2>/dev/null || df -Pk /) | tail -n 1 )\nset -- $$df_line\nif [ -n \"$$2\" ] && [ -n \"$$3\" ]; then\n  echo \"DISK_TOTAL_KB=$$2\"\n  echo \"DISK_USED_KB=$$3\"\nfi\nif [ -r /proc/uptime ]; then\n  read up _ < /proc/uptime\n  echo \"UPTIME_SECS=$${up%%.*}\"\nfi\nprocs=$$(ps -e --no-headers 2>/dev/null | wc -l | tr -d ' ')\nif [ -z \"$$procs\" ] || [ \"$$procs\" = \"0\" ]; then\n  procs=$$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')\nfi\necho \"PROCS=$${procs:-0}\"\n"
+pub const METRICS_PROBE_SH: str = "CPU_PCT=\nif [ -r /proc/stat ]; then\n  read _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat\n  sleep 0.2 2>/dev/null || sleep 1\n  read _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat\n  w1=$${w1:-0}; q1=$${q1:-0}; sq1=$${sq1:-0}; st1=$${st1:-0}\n  w2=$${w2:-0}; q2=$${q2:-0}; sq2=$${sq2:-0}; st2=$${st2:-0}\n  t1=$$((u1 + n1 + s1 + i1 + w1 + q1 + sq1 + st1))\n  t2=$$((u2 + n2 + s2 + i2 + w2 + q2 + sq2 + st2))\n  id1=$$((i1 + w1))\n  id2=$$((i2 + w2))\n  dt=$$((t2 - t1))\n  did=$$((id2 - id1))\n  if [ \"$$dt\" -gt 0 ]; then\n    busy=$$((dt - did))\n    [ \"$$busy\" -lt 0 ] && busy=0\n    CPU_PCT=$$(( (busy * 100) / dt ))\n  fi\nfi\nif [ -n \"$$CPU_PCT\" ]; then\n  echo \"CPU_PCT=$$CPU_PCT\"\nfi\nif [ -r /proc/loadavg ]; then\n  read l1 l5 l15 _ < /proc/loadavg\n  echo \"LOAD=$$l1 $$l5 $$l15\"\nfi\nif [ -r /proc/meminfo ]; then\n  mt=0; ma=0; mf=0; mb=0; mc=0\n  while read k v _; do\n    case \"$$k\" in\n      MemTotal:) mt=$$v ;;\n      MemAvailable:) ma=$$v ;;\n      MemFree:) mf=$$v ;;\n      Buffers:) mb=$$v ;;\n      Cached:) mc=$$v ;;\n    esac\n  done < /proc/meminfo\n  if [ \"$$ma\" -eq 0 ] && [ \"$$mf\" -gt 0 ]; then\n    ma=$$((mf + mb + mc))\n  fi\n  echo \"MEM_TOTAL_KB=$$mt\"\n  echo \"MEM_AVAIL_KB=$$ma\"\nfi\ndf_line=$$( (df -Pk /home/user 2>/dev/null || df -Pk \"$$HOME\" 2>/dev/null || df -Pk /) | tail -n 1 )\nset -- $$df_line\nif [ -n \"$$2\" ] && [ -n \"$$3\" ]; then\n  echo \"DISK_TOTAL_KB=$$2\"\n  echo \"DISK_USED_KB=$$3\"\nfi\nif [ -r /proc/uptime ]; then\n  read up _ < /proc/uptime\n  echo \"UPTIME_SECS=$${up%%.*}\"\nfi\nprocs=$$(ps -e --no-headers 2>/dev/null | wc -l | tr -d ' ')\nif [ -z \"$$procs\" ] || [ \"$$procs\" = \"0\" ]; then\n  procs=$$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')\nfi\necho \"PROCS=$${procs:-0}\"\n"
 
 /// Parses `KEY=VALUE` probe output safely into `VmMetrics`, computing MB/percent
 /// values and evaluating alert thresholds without ever panicking on partial or
@@ -173,6 +173,7 @@ pub fn parse_metrics_probe(
         usage_seconds: usage_seconds,
         estimated_cost_cents: cost_cents,
         hourly_rate_cents: compute_hourly_rate_cents(vm),
+        hourly_micros: vm.hourly_micros,
         alerts: alerts,
     }
 }
@@ -313,6 +314,7 @@ priv fn zeroed_vm_metrics(
         usage_seconds: usage_seconds,
         estimated_cost_cents: cost_cents,
         hourly_rate_cents: compute_hourly_rate_cents(vm),
+        hourly_micros: vm.hourly_micros,
         alerts: [],
     }
 }
@@ -323,8 +325,8 @@ priv fn is_vm_live_state(state: str) -> bool {
 }
 
 priv fn compute_hourly_rate_cents(vm: poseidon.types.RemoteVm) -> u64 {
-    if vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") {
-        return 0
+    if vm.hourly_micros > 0 || vm.provider == "docker" || (vm.billing_multiplier == 0 && vm.provider != "boat") {
+        return poseidon.util.micros_to_cents(poseidon.util.vm_hour_micros(vm))
     }
     if vm.vm_type == "small" || vm.vm_type == "default" || vm.vm_type == "large" || vm.vm_type == "xlarge" {
         return poseidon.util.estimated_vm_hourly_cents(vm.vm_type, 4)

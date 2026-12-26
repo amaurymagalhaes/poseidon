@@ -20,6 +20,8 @@ pub struct DashboardSnapshot {
     pub batches: Vec<poseidon.types.BatchRunRecord> = []
     pub profiles: Vec<poseidon.types.ProfileSpec> = []
     pub provider: str = "boat"
+    /// Whether an Agent37 key is stored, so the app can offer it for new VMs.
+    pub agent37_ready: bool = false
     /// Repository folders used by earlier plans and sessions, most recent first.
     pub recent_repos: Vec<str> = []
     pub version: str = poseidon.cli.VERSION

@@ -1,0 +1,230 @@
+/// Boat and Agent37 side by side.
+///
+/// One provider receives new machines (the configured default). Machines that already exist keep
+/// working wherever they live: every call about one VM goes to the provider its id belongs to.
+/// Agent37 ids are ten lowercase letters or digits, Boat ids always carry an underscore, so the id
+/// alone decides and no lookup table can go stale.
+namespace poseidon.provider.fleet
+
+/// Provider that owns `vm_id`, falling back to `primary` for ids neither service would mint.
+pub fn owner_of(vm_id: str, primary: str) -> str {
+    if poseidon.provider.agent37.is_instance_id(vm_id) { return "agent37" }
+    if vm_id.contains("_") { return "boat" }
+    primary.clone()
+}
+
+/// Whether `name` can be the primary of a fleet, and so be switched while the app is open.
+pub fn is_member(name: str) -> bool {
+    name == "boat" || name == "agent37"
+}
+
+/// Provider of new machines: `pinned` from `--provider`, else the saved default.
+priv fn primary_of(pinned: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if is_member(pinned) { return pinned.clone() }
+    let saved = try { poseidon.store.load_config(poseidon.store.poseidon_home())?.default_provider } catch {
+        poseidon.types.PoseidonError { .. } => "boat"
+    }
+    if is_member(saved) { saved } else { "boat" }
+}
+
+/// Provider that made the snapshot called `name`.
+priv fn snapshot_owner(name: str, primary: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = try { poseidon.store.find_snapshot(poseidon.store.load_index(poseidon.store.poseidon_home())?, name) } catch {
+        poseidon.types.PoseidonError { .. } => .None
+    }
+    match found {
+        .Some(s) => if is_member(s.provider) { s.provider } else { primary.clone() },
+        .None => primary.clone(),
+    }
+}
+
+/// The other provider's machines. It is optional, so its failures never hide the primary's.
+priv fn others(primary: str) -> Vec<poseidon.types.RemoteVm> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if primary == "agent37" {
+        return try { provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.list_vms()? } } catch {
+            poseidon.types.PoseidonError { .. } => []
+        }
+    }
+    if poseidon.provider.agent37.find_api_key() is .None { return [] }
+    try { provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.list_vms()? } } catch {
+        poseidon.types.PoseidonError { .. } => []
+    }
+}
+
+/// Routes every provider call. `pinned` is the `--provider` flag, or empty to follow the saved
+/// default, which the app can change while it runs.
+pub layer FleetProvider(move pinned: str): poseidon.services.ProviderService needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn provider_name() -> str { primary_of(pinned) }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let primary = primary_of(pinned)
+        let more = others(primary)
+        let vms = try {
+            if primary == "agent37" {
+                provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.list_vms()? }
+            } else {
+                provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.list_vms()? }
+            }
+        } catch {
+            // One provider being down must not hide the machines that run on the other.
+            poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } => {
+                if more.is_empty() { fail poseidon.types.PoseidonError { code, message, exit_code, retryable, next_action } }
+                []
+            }
+        }
+        for vm in more { vms.push(vm.clone()) }
+        vms
+    }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        if primary_of(pinned) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.capabilities() }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.capabilities() }
+        }
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        if primary_of(pinned) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.check_ready()? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.check_ready()? }
+        }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        if primary_of(pinned) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.account_limits()? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.account_limits()? }
+        }
+    }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        if primary_of(pinned) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.find_by_label(key, val)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.find_by_label(key, val)? }
+        }
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if primary_of(pinned) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.create_vm(req)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.create_vm(req)? }
+        }
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.get_vm(vm_id)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.get_vm(vm_id)? }
+        }
+    }
+
+    fn exec_vm(vm_id: str, command: str, cwd: str, timeout_secs: u64) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.exec_vm(vm_id, command, cwd, timeout_secs)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.exec_vm(vm_id, command, cwd, timeout_secs)? }
+        }
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.upload_file(vm_id, local_path, remote_path)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.upload_file(vm_id, local_path, remote_path)? }
+        }
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.download_file(vm_id, remote_path, local_path)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.download_file(vm_id, remote_path, local_path)? }
+        }
+    }
+
+    fn stop_vm(vm_id: str, exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.stop_vm(vm_id, exact)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.stop_vm(vm_id, exact)? }
+        }
+    }
+
+    fn resume_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.resume_vm(vm_id, ttl_seconds)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.resume_vm(vm_id, ttl_seconds)? }
+        }
+    }
+
+    fn extend_vm(vm_id: str, ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.extend_vm(vm_id, ttl_seconds)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.extend_vm(vm_id, ttl_seconds)? }
+        }
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.delete_vm(vm_id)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.delete_vm(vm_id)? }
+        }
+    }
+
+    fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.vm_usage_cents(vm_id)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.vm_usage_cents(vm_id)? }
+        }
+    }
+
+    fn host_port(vm_id: str, port: u64, is_public: bool, title: str) -> str fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.host_port(vm_id, port, is_public, title)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.host_port(vm_id, port, is_public, title)? }
+        }
+    }
+
+    fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str> {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.forward_command(vm_id, local_port, remote_port) }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.forward_command(vm_id, local_port, remote_port) }
+        }
+    }
+
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        if owner_of(vm_id, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.save_snapshot(vm_id, snap_name, exact)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.save_snapshot(vm_id, snap_name, exact)? }
+        }
+    }
+
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        if snapshot_owner(snap_name, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.share_snapshot(snap_name)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.share_snapshot(snap_name)? }
+        }
+    }
+
+    fn delete_snapshot(snap_name: str) fails { poseidon.types.PoseidonError } {
+        if snapshot_owner(snap_name, primary_of(pinned)) == "agent37" {
+            provide { poseidon.provider.agent37.Agent37Provider } { poseidon.services.ProviderService.delete_snapshot(snap_name)? }
+        } else {
+            provide { poseidon.provider.boat.BoatProvider } { poseidon.services.ProviderService.delete_snapshot(snap_name)? }
+        }
+    }
+}

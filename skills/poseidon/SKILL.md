@@ -1,6 +1,6 @@
 ---
 name: poseidon
-description: Orchestrate isolated remote worktree sandboxes (Boat VMs, Docker, or OpenSSH hosts + remote T3 Code servers) via the Poseidon CLI (`--json` contract, idempotent `plan`/`start`, warm-start `snapshot`/`--from`, dependency-ordered `batch`/`queue` DAG waves, `watch` guardian loop, `needs_auth` handling, verified `export` + `destroy` receipts, `--auto-destroy-on-merge` reconciliation, external VM discovery/adoption, live CPU/RAM/Disk telemetry, notifications, and the Olympian web dashboard). Use whenever offloading heavy builds, tests, parallel agent tasks, or remote T3 Code worktrees off the local machine.
+description: Orchestrate isolated remote worktree sandboxes (Boat or Agent37 VMs, Docker, or OpenSSH hosts + remote T3 Code servers) via the Poseidon CLI (`--json` contract, idempotent `plan`/`start`, warm-start `snapshot`/`--from`, dependency-ordered `batch`/`queue` DAG waves, `watch` guardian loop, `needs_auth` handling, verified `export` + `destroy` receipts, `--auto-destroy-on-merge` reconciliation, external VM discovery/adoption, live CPU/RAM/Disk telemetry, notifications, and the Olympian web dashboard). Use whenever offloading heavy builds, tests, parallel agent tasks, or remote T3 Code worktrees off the local machine.
 ---
 
 # Poseidon — Remote Worktree Sandbox Orchestrator
@@ -290,7 +290,7 @@ Pre-warm dependencies, toolchains, and build caches once without embedding perso
 - **Save:** `poseidon snapshot save <session> --name <snap> [--exact] --json` records a `SnapshotRecord` (`snapshotId`, `name`, `provider`, `sourceVmId`, `sourceSessionId`, `exact`, `createdAt`).
 - **Share:** `poseidon snapshot share <snap> --json` produces a reusable `bsh_...` `shareCode` so teammates or secondary agents can reference the baseline.
 - **Warm-Start:** Pass `--from <snapshot-name>` or `--from <bsh_share_code>` to `poseidon plan` (persisted on both `PlanRecord.fromSnapshot` and `SessionRecord.fromSnapshot`).
-- **Capability Guard:** Snapshots require `supportsSnapshots: true` (available on `boat`; pre-flight rejected with exit code **`3`** / `capability_missing` on `docker` and `ssh` before any billing).
+- **Capability Guard:** Snapshots require `supportsSnapshots: true` (available on `boat` and `agent37`; pre-flight rejected with exit code **`3`** / `capability_missing` on `docker` and `ssh` before any billing).
 
 ---
 
@@ -330,6 +330,21 @@ Run the same Poseidon lifecycle against any Linux VPS, bare-metal machine, or Ta
 | `POSEIDON_SSH_ROOT` | No | `/home/user/.poseidon-vms` | Remote root directory storing isolated sandbox folders |
 
 - **Declared Capabilities:** `preservesDisk: true`, `supportsPrivateTunnel: true`, `supportsLabels: true`, `supportsMetricsExec: true`, `supportsNoEnv: true`; `supportsTtl: false`, `supportsSnapshots: false`, `supportsPreviewHost: false`. Operations requiring unsupported guarantees fail cleanly before allocation (`EXIT_CONFLICT` / `capability_missing`).
+
+---
+
+## 11b. Agent37 Provider (`--provider agent37`)
+
+Same lifecycle as Boat. `poseidon provider list --json` shows which provider receives new VMs, and `poseidon provider use <boat|agent37>` changes it. Commands about an existing VM always reach the provider it lives on, so no flag is needed there.
+
+- **Key:** exit `2` / `agent37_login_required` means a human has to run `poseidon provider login agent37` (key on stdin or `--key-file`) or paste it in the app. Never put the key in arguments, prompts or logs.
+- **First start:** installs T3 Code and Claude Code, then returns `needs_auth` until someone signs in. Start from a snapshot taken after sign-in (`--from <snap>`) to skip both.
+- **Snapshots:** disk only. `--exact` and `snapshot share` return exit `3` / `capability_missing`. A snapshot only starts VMs on the provider that made it (`snapshot_provider_mismatch`).
+- **Prices** are below one cent per hour, so read `estimatedHourlyMicros` and `hourlyMicros` (millionths of a dollar). The `*Cents` fields round up.
+- **Previews:** bind the server to `0.0.0.0`. The private URL carries a signed token that lasts 24 hours: treat it as a secret.
+- **Paths:** the repository is at `/home/node/workspace`. Keep files under `/home/node`.
+- **No Docker** in the default image.
+- **Transient codes:** retry `agent37_busy`, `agent37_timeout`, `agent37_unreachable` and `agent37_unavailable`.
 
 ---
 

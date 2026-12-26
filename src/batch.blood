@@ -232,11 +232,11 @@ pub fn validate_and_schedule_waves(
     out_waves
 }
 
-/// Sums worst-case TTL VM compute cost in cents across all tasks in a manifest.
-pub fn estimate_batch_max_cents(manifest: poseidon.types.BatchManifest, base_hour_cents: u64) -> u64 {
+/// Sums worst-case TTL VM compute cost in cents across all tasks in a manifest on `provider`.
+pub fn estimate_batch_max_cents(manifest: poseidon.types.BatchManifest, base_hour_cents: u64, provider: str) -> u64 {
     let total: u64 = 0
     for task in manifest.tasks {
-        let hourly = poseidon.util.estimated_vm_hourly_cents(task.vm_size, base_hour_cents)
+        let hourly = poseidon.util.size_hour_micros(provider, task.vm_size, base_hour_cents)
         let task_cents = poseidon.util.estimated_ttl_cost_cents(task.ttl_seconds, hourly)
         total = total + task_cents
     }
@@ -253,6 +253,7 @@ pub fn build_initial_batch_record(
     waves: Vec<Vec<str>>,
     eff_concurrency: u64,
     base_hour_cents: u64,
+    provider: str,
 ) -> poseidon.types.BatchRunRecord needs { std.sys.Clock } {
     let now = poseidon.util.now_rfc3339()
     let batch_id = poseidon.util.short_id("bt", "${manifest.name}:${git_info.base_commit}")
@@ -305,7 +306,7 @@ pub fn build_initial_batch_record(
         waves: waves.clone(),
         tasks: statuses,
         status: "planned",
-        estimated_max_cents: estimate_batch_max_cents(manifest, base_hour_cents),
+        estimated_max_cents: estimate_batch_max_cents(manifest, base_hour_cents, provider),
         created_at: now.clone(),
         updated_at: now,
     }

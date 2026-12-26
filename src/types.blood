@@ -5,6 +5,9 @@ namespace poseidon.types
 pub const SCHEMA_VERSION: u64 = 1
 
 /// Exit codes defined by the Poseidon agent CLI contract.
+/// Folder that holds the shipped repository inside a VM, unless the provider has another home.
+pub const DEFAULT_REMOTE_REPO_PATH: str = "/home/user/workspace"
+
 pub const EXIT_OK: u8 = 0
 pub const EXIT_ERROR: u8 = 1
 pub const EXIT_INTERVENTION: u8 = 2
@@ -111,6 +114,8 @@ pub struct RemoteVm {
     pub vcpu: u64 = 4
     pub memory_gb: u64 = 8
     pub billing_multiplier: u64 = 1
+    /// List price per awake hour in millionths of a dollar, when the provider states one.
+    pub hourly_micros: u64 = 0
     pub created_at: str = ""
     pub updated_at: str = ""
     pub stopped_at: str = ""
@@ -187,6 +192,8 @@ pub struct VmMetrics {
     pub usage_seconds: u64 = 0
     pub estimated_cost_cents: u64 = 0
     pub hourly_rate_cents: u64 = 0
+    /// The same rate in millionths of a dollar: some machines cost less than a cent an hour.
+    pub hourly_micros: u64 = 0
     pub alerts: Vec<str> = []
 }
 
@@ -247,6 +254,7 @@ pub struct PlanRecord {
     pub untracked_excluded: Vec<str> = []
     pub warnings: Vec<str> = []
     pub estimated_hourly_cents: u64 = 4
+    pub estimated_hourly_micros: u64 = 0
     pub estimated_max_cents: u64 = 8
     pub created_at: str
     pub consumed_by_session: Option<str> = .None
@@ -314,7 +322,7 @@ pub struct SessionRecord {
     pub base_ref: str
     pub base_commit: str
     pub branch: str
-    pub remote_repo_path: str = "/home/user/workspace"
+    pub remote_repo_path: str = DEFAULT_REMOTE_REPO_PATH
     pub remote_worktree_path: str = ""
     pub project_id: Option<str> = .None
     pub thread_id: Option<str> = .None
@@ -361,6 +369,8 @@ pub struct AccountLimits {
     pub credit_balance_cents: u64 = 0
     pub credit_balance_hours_tenths: u64 = 0
     pub vm_hour_cents: u64 = 4
+    /// Price per hour of each VM size in millionths of a dollar, for providers that sell by size.
+    pub size_hour_micros: Map<str, u64> = Map.new()
     pub starts_today_used: u64 = 0
     pub starts_today_limit: u64 = 0
     pub account_plan: str = ""

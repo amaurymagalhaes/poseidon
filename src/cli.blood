@@ -70,7 +70,7 @@ priv fn is_value_flag(name: str) -> bool {
         | "target" | "title" | "body" | "webhook" | "url" | "cmd" | "hook"
         | "out" | "description" | "set-max-vms" | "set-default-ttl"
         | "set-max-cents" | "channel" | "concurrency" | "interval"
-        | "max-ticks" | "max-requests" => true,
+        | "max-ticks" | "max-requests" | "key-file" => true,
         _ => false,
     }
 }
@@ -116,6 +116,24 @@ priv fn read_message(p: ParsedArgs) -> str needs { std.sys.Stdio } fails { posei
     ""
 }
 
+/// Reads an account key from `--key-file` or standard input, never from an argument.
+priv fn read_secret(p: ParsedArgs) -> str needs { std.sys.Stdio, std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let path = flag_str(p, "key-file")
+    if !path.is_empty() {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail poseidon.types.err_fail("key_file_error", "could not read the key file: $path")
+        }
+        return text.trim()
+    }
+    std.sys.Stdio.eprintln("Paste the key and press Enter:")
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf) catch {
+        std.sys.IoError { .. } => fail poseidon.types.err_fail("stdin_error", "failed to read the key from stdin")
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => fail poseidon.types.err_fail("stdin_utf8", "the key must be plain text") }
+    text.trim()
+}
+
 /// Runs a parsed Poseidon command using the currently provided services (`ProviderService`,
 /// `GitService`, `NotifyService`, plus OS services) and writes formatted output to stdout.
 pub fn dispatch_with_services(
@@ -153,7 +171,7 @@ pub fn dispatch_with_services(
             let env = poseidon.orchestrator.ok_envelope(
                 "help",
                 "Poseidon CLI v$VERSION",
-                "{\"version\":\"$VERSION\",\"commands\":[\"app\",\"ui\",\"gui\",\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"snapshot\",\"batch\",\"queue\",\"watch\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
+                "{\"version\":\"$VERSION\",\"commands\":[\"app\",\"ui\",\"gui\",\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"snapshot\",\"batch\",\"queue\",\"watch\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"provider\",\"dashboard\"]}",
                 .None,
                 .None,
             )
@@ -203,6 +221,7 @@ priv fn execute_command(
     poseidon.services.GitService,
     poseidon.services.NotifyService,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Process,
     std.sys.Net,
     std.sys.Stdio,
@@ -549,6 +568,12 @@ priv fn execute_command(
         return poseidon.orchestrator.cmd_budget(home, max_vms, def_ttl, max_cents, palette)?
     }
 
+    if cmd == "provider" || cmd == "providers" {
+        let action = if pos_str(p, 0).is_empty() { "list" } else { pos_str(p, 0) }
+        let secret = if action == "login" { read_secret(p)? } else { "" }
+        return poseidon.orchestrator.cmd_provider(home, action, pos_str(p, 1), secret, palette)?
+    }
+
     if cmd == "app" || cmd == "ui" || cmd == "gui" {
         let port_u64 = parse_opt_u64(flag_str(p, "port"), "port")? ?? 19090
         let port_u16 = if port_u64 > 65535 { 19090u16 } else { port_u64.to_u16() }
@@ -599,7 +624,7 @@ priv fn write_line_out(text: str) needs { std.sys.Stdio } {
     write_raw_out("$text\n")
 }
 
-/// Top-level live runner selecting the configured provider (`boat` default, `docker`, or `ssh`).
+/// Top-level live runner selecting the configured provider (`boat` default, `agent37`, `docker`, or `ssh`).
 /// Fails closed on unknown providers rather than silently falling back to a paid provider!
 pub fn run_live(args: Vec<str>) -> u8 needs {
     std.sys.Fs,
@@ -640,9 +665,9 @@ pub fn run_live(args: Vec<str>) -> u8 needs {
         }
     }
 
-    if prov == "boat" {
+    if poseidon.provider.fleet.is_member(prov) {
         provide {
-            poseidon.provider.boat.BoatProvider,
+            poseidon.provider.fleet.FleetProvider(explicit_prov),
             poseidon.workspace.GitLive,
             poseidon.notify.NotifierLive,
         } {
@@ -652,7 +677,7 @@ pub fn run_live(args: Vec<str>) -> u8 needs {
 
     let err = poseidon.types.err_fail(
         "unknown_provider",
-        "unknown provider '$prov'; supported providers: boat, docker, ssh",
+        "unknown provider '$prov'; supported providers: boat, agent37, docker, ssh",
     )
     if has_flag(parsed, "json") {
         let env = poseidon.orchestrator.error_envelope(parsed.command, err, .None)

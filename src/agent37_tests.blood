@@ -1,0 +1,193 @@
+/// Agent37 adapter: parsers, request builders and fleet routing, against replies recorded from the
+/// live API. Never touches the network.
+namespace poseidon.agent37_tests
+
+priv const INSTANCE: str = r##"{"id":"15kb7i28km","status":"running","status_reason":null,"template":"agent37-claude-code","type":"default","region":"us","mount_path":"/home/node","resources":{"cpu":2,"memory":4,"disk":8},"url":"https://15kb7i28km.agent37.app","domain_urls":[],"public_ports":[],"name":"poseidon-login","metadata":{"poseidon.managed":"true","poseidon.session_id":"ps_a1","poseidon.expires_at":"1798270000","poseidon.ttl_seconds":"7200"},"auto_sleep":true,"auto_wake":false,"idle_timeout_seconds":1800,"network":"allow-all","past_due":false,"created":1798263674}"##
+priv const BILLING: str = r##"{"balance_usd":4.999029,"tier":1,"memory_limit_gb":40,"instance_limit":10,"auto_top_up":{"enabled":false,"threshold_usd":3,"amount_usd":5},"past_due":false}"##
+
+priv fn instance(text: str) -> poseidon.types.RemoteVm {
+    try { poseidon.provider.agent37.parse_instance(std.json.Value.parse(text)?)? } catch {
+        std.json.Bad { .. } | poseidon.types.PoseidonError { .. } => poseidon.types.RemoteVm { id: "", provider: "", name: "", state: "" }
+    }
+}
+
+test "agent37 instance maps to a provider-neutral VM" {
+    let vm = instance(INSTANCE)
+    assert vm.id == "15kb7i28km" && vm.provider == "agent37" && vm.name == "poseidon-login"
+    assert vm.state == "running" && vm.vm_type == "small" && vm.vcpu == 2 && vm.memory_gb == 4
+    assert vm.hourly_micros == 6904
+    assert vm.ttl_seconds == .Some(7200u64)
+    assert vm.created_at.starts_with("2026-12-26T")
+    assert vm.labels.get_view(poseidon.types.LABEL_SESSION_ID) is .Some(s) && s == "ps_a1"
+}
+
+test "agent37 states fold into running, starting, stopped and failed" {
+    for pair in [("sleeping", "stopped"), ("stopped", "stopped"), ("stopping", "stopped"), ("waking", "starting"), ("provisioning", "starting"), ("failed", "failed")] {
+        let (raw, want) = pair
+        assert instance(INSTANCE.replace("\"status\":\"running\"", "\"status\":\"$raw\"")).state == want
+    }
+}
+
+test "agent37 list keeps every instance and rejects one without an id" {
+    let two = "{\"data\":[$INSTANCE,${INSTANCE.replace("15kb7i28km", "q1w2e3r4t5")}],\"has_more\":false}"
+    assert poseidon.provider.agent37.parse_instance_list(two)?.len() == 2
+    assert poseidon.provider.agent37.parse_instance_list("{\"data\":[]}")?.is_empty()
+    let refused = try {
+        let _ = poseidon.provider.agent37.parse_instance_list("{\"data\":[{\"status\":\"running\"}]}")?
+        false
+    } catch { poseidon.types.PoseidonError { code, .. } => code == "agent37_bad_reply" }
+    assert refused
+}
+
+test "agent37 deadline applies only to awake machines Poseidon manages" {
+    let vm = instance(INSTANCE)
+    assert !poseidon.provider.agent37.is_past_due(vm, 1_798_269_999)
+    assert poseidon.provider.agent37.is_past_due(vm, 1_798_270_000)
+    let asleep = instance(INSTANCE.replace("\"status\":\"running\"", "\"status\":\"sleeping\""))
+    assert !poseidon.provider.agent37.is_past_due(asleep, 1_798_280_000)
+    let foreign = instance(INSTANCE.replace("\"poseidon.managed\":\"true\",", ""))
+    assert !poseidon.provider.agent37.is_past_due(foreign, 1_798_280_000)
+}
+
+test "agent37 prices follow the public rates and never round to zero" {
+    assert poseidon.provider.agent37.size_hourly_micros("small") == 6904
+    assert poseidon.provider.agent37.size_hourly_micros("default") == 13808
+    let shape = poseidon.provider.agent37.shape_for("small")
+    assert poseidon.provider.agent37.hourly_micros(shape, "vm") > 2 * 6904
+    for size in ["small", "default", "large", "xlarge"] {
+        let s = poseidon.provider.agent37.shape_for(size)
+        assert poseidon.provider.agent37.size_name(s.cpu, s.memory) == size
+    }
+    assert poseidon.util.format_usd_micros(6904, 1) == "$$0.007"
+    assert poseidon.util.format_usd_micros(40_000, 4) == "$$0.04"
+    assert poseidon.util.estimated_ttl_cost_cents(7200, 13808) == 3
+}
+
+test "agent37 wallet reports balance, plan and sizes over the memory limit" {
+    let lim = poseidon.provider.agent37.parse_billing(BILLING)?
+    assert lim.can_start && lim.credit_balance_cents == 499 && lim.account_plan == "Agent37 tier 1"
+    assert lim.unavailable_sizes.is_empty()
+    assert lim.size_hour_micros.get_view("small") is .Some(m) && m == 6904
+    let tight = poseidon.provider.agent37.parse_billing(BILLING.replace("\"memory_limit_gb\":40", "\"memory_limit_gb\":8"))?
+    assert tight.unavailable_sizes.len() == 2
+    let empty = poseidon.provider.agent37.parse_billing(BILLING.replace("4.999029", "0"))?
+    assert !empty.can_start && !empty.blocked_reason.is_empty()
+    let owing = poseidon.provider.agent37.parse_billing(BILLING.replace("\"past_due\":false", "\"past_due\":true"))?
+    assert !owing.can_start
+}
+
+test "agent37 spend counts awake time at full rate and sleep at the disk rate" {
+    let history = r##"{"events":[{"type":"instance.started","at":1000},{"type":"instance.slept","at":4600},{"type":"instance.woke","at":8200}]}"##
+    assert poseidon.provider.agent37.awake_seconds(history, 10_000)? == 5400
+    assert poseidon.provider.agent37.awake_seconds(history, 8_200)? == 3600
+    assert poseidon.provider.agent37.awake_seconds("{\"events\":[]}", 10_000)? == 0
+    let small = poseidon.provider.agent37.shape_for("small")
+    assert poseidon.provider.agent37.spent_cents(small, "default", 540, 540) == 1
+    assert poseidon.provider.agent37.spent_cents(small, "default", 36_000, 36_000) == 7
+    assert poseidon.provider.agent37.spent_cents(small, "default", 0, 86_400) == 3
+    assert poseidon.provider.agent37.spent_cents(small, "default", 0, 0) == 0
+}
+
+test "agent37 create body carries labels, deadline and no auto wake" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert(poseidon.types.LABEL_NAME.clone(), "say \"hi\"")
+    let req = poseidon.types.CreateVmRequest { session_id: "ps_a1", name: "poseidon-login", vm_type: "large", ttl_seconds: 7200, labels }
+    let body = std.json.Value.parse(poseidon.provider.agent37.build_create_body(req, 1_000))?
+    let text = std.json.encode(body)
+    assert text.contains("\"template\":\"agent37-base\"") && text.contains("\"type\":\"default\"")
+    assert text.contains("\"memory\":16") && text.contains("\"auto_wake\":false") && text.contains("\"auto_sleep\":true")
+    assert text.contains("\"poseidon.managed\":\"true\"") && text.contains("\"poseidon.session_id\":\"ps_a1\"")
+    assert text.contains("\"poseidon.expires_at\":\"8200\"")
+    assert text.contains("say \\\"hi\\\"")
+    let from_snap = poseidon.types.CreateVmRequest { session_id: "s", name: "n", vm_type: "small", ttl_seconds: 0, from_snapshot: "node-claude" }
+    let snap_body = poseidon.provider.agent37.build_create_body(from_snap, 1_000)
+    assert snap_body.contains("\"template\":\"node-claude\"") && snap_body.contains("\"auto_sleep\":false")
+    assert poseidon.provider.agent37.build_create_body(poseidon.types.CreateVmRequest { session_id: "s", name: "n", vm_type: "small", ttl_seconds: 0, environment: "agent37-ubuntu" }, 1).contains("\"type\":\"vm\"")
+}
+
+test "agent37 curl config keeps hostile values on their own line" {
+    let api = poseidon.provider.agent37.build_curl_config(poseidon.provider.agent37.CurlRequest { url: "https://api.agent37.com/v1/billing", key: "sk_live_abc" })
+    assert api.contains("header = \"Authorization: Bearer sk_live_abc\"")
+    let edge = poseidon.provider.agent37.build_curl_config(poseidon.provider.agent37.CurlRequest {
+        method: "PUT", url: "https://x-1.agent37.app/t", key: "k", edge: true, upload_file: "C:\\a \"b\"\noutput = \"evil", body_file: "",
+    })
+    assert edge.contains("header = \"X-Agent37-Key: k\"") && !edge.contains("Bearer")
+    assert edge.contains("upload-file = \"C:\\\\a \\\"b\\\"output = \\\"evil\"")
+    let lines = edge.lines()
+    for l in lines { assert !l.starts_with("output") }
+}
+
+test "agent37 replies split into status and body" {
+    let (ok, body) = poseidon.provider.agent37.split_reply("{\"a\":1}\n\n200")
+    assert ok == 200 && body == "{\"a\":1}"
+    let (none, raw) = poseidon.provider.agent37.split_reply("curl exploded")
+    assert none == 0 && raw == "curl exploded"
+}
+
+priv fn code_of(status: u64, body: str) -> str { poseidon.provider.agent37.error_from_reply(status, body).code }
+
+test "agent37 refusals become codes agents can act on" {
+    assert code_of(401, r##"{"error":{"code":"invalid_api_key","message":"no"}}"##) == "agent37_login_required"
+    assert code_of(402, r##"{"error":{"code":"insufficient_balance","message":"no"}}"##) == "provider_quota_blocked"
+    assert code_of(404, r##"{"error":{"code":"not_found","message":"no"}}"##) == "vm_not_found"
+    assert code_of(409, r##"{"error":"container_unavailable"}"##) == "vm_not_running"
+    assert code_of(429, "") == "agent37_busy"
+    assert code_of(502, "<html>") == "agent37_unavailable"
+    assert code_of(400, r##"{"error":{"code":"invalid_request","message":"no"}}"##) == "agent37_invalid_request"
+}
+
+test "agent37 commands run with a deadline and report it" {
+    let cmd = poseidon.provider.agent37.wrap_command("echo it's", "/home/node/workspace", 30)
+    assert cmd.starts_with("timeout -k 5 30 sh -c ") && cmd.contains(".npm-global/bin")
+    let done = poseidon.provider.agent37.parse_exec(r##"{"exit_code":0,"stdout":"hi\n","stderr":"","truncated":false}"##)?
+    assert done.exit_code == 0 && done.stdout == "hi\n" && !done.timed_out
+    let late = poseidon.provider.agent37.parse_exec(r##"{"exit_code":124,"stdout":"","stderr":""}"##)?
+    assert late.timed_out
+}
+
+test "agent37 tunnel command pins the CLI and Poseidon's own key" {
+    let win = poseidon.provider.agent37.build_forward_command("15kb7i28km", "C:\\Ana Souza\\k", 19100, 3773, true)
+    assert win[0] == "cmd" && win.contains("agent37@0.4.1") && win.contains("C:\\Ana Souza\\k")
+    assert win[win.len() - 1] == "19100:127.0.0.1:3773"
+    assert poseidon.provider.agent37.build_forward_command("15kb7i28km", "/k", 1, 2, false)[0] == "npx"
+}
+
+test "agent37 keys and names are checked before they reach a request" {
+    assert poseidon.provider.agent37.is_api_key("sk_live_0123456789abcdef")
+    for bad in ["", "sk_live_", "pk_live_0123456789abcdef", "sk_live_0123456789\nabcdef", "sk_live_0123456789\"abcdef"] {
+        assert !poseidon.provider.agent37.is_api_key(bad)
+    }
+    assert poseidon.provider.agent37.is_template_name("node-claude")
+    for bad in ["", "Node", "1a", "a b", "a/../b"] { assert !poseidon.provider.agent37.is_template_name(bad) }
+}
+
+test "fleet routes each VM to the provider that minted its id" {
+    assert poseidon.provider.fleet.owner_of("15kb7i28km", "boat") == "agent37"
+    assert poseidon.provider.fleet.owner_of("bx_pftt8992", "agent37") == "boat"
+    assert poseidon.provider.fleet.owner_of("weird", "agent37") == "agent37"
+    assert poseidon.provider.fleet.is_member("boat") && poseidon.provider.fleet.is_member("agent37") && !poseidon.provider.fleet.is_member("docker")
+}
+
+test "provider command switches, refuses the unknown and never echoes a key" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_provider_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let pal = poseidon.theme.Palette { color: false }
+        let out = poseidon.orchestrator.cmd_provider(home, "use", "docker", "", pal)?
+        assert out.envelope.data.contains("\"active\":\"docker\"")
+        assert poseidon.store.load_config(home)?.default_provider == "docker"
+        let bad = try {
+            let _ = poseidon.orchestrator.cmd_provider(home, "use", "nimbus", "", pal)?
+            ""
+        } catch { poseidon.types.PoseidonError { code, .. } => code }
+        assert bad == "invalid_provider"
+        let secret = "sk_live_bad key"
+        let refused = try {
+            let _ = poseidon.orchestrator.cmd_provider(home, "login", "agent37", secret, pal)?
+            ""
+        } catch { poseidon.types.PoseidonError { code, message, .. } => if message.contains(secret) { "leaked" } else { code } }
+        assert refused == "invalid_api_key_format"
+        assert poseidon.store.load_config(home)?.default_provider == "docker"
+    }
+}
