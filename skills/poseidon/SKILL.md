@@ -1,6 +1,6 @@
 ---
 name: poseidon
-description: Orchestrate isolated remote worktree sandboxes (Boat VMs + remote T3 Code servers) via the Poseidon CLI (`--json` contract, idempotent `plan`/`start`, `needs_auth` handling, verified `export` + `destroy` receipts, `--auto-destroy-on-merge` reconciliation, external VM discovery/adoption, live CPU/RAM/Disk telemetry, notifications, and the Olympian web dashboard). Use whenever offloading heavy builds, tests, parallel agent tasks, or remote T3 Code worktrees off the local machine.
+description: Orchestrate isolated remote worktree sandboxes (Boat VMs, Docker, or OpenSSH hosts + remote T3 Code servers) via the Poseidon CLI (`--json` contract, idempotent `plan`/`start`, warm-start `snapshot`/`--from`, dependency-ordered `batch`/`queue` DAG waves, `watch` guardian loop, `needs_auth` handling, verified `export` + `destroy` receipts, `--auto-destroy-on-merge` reconciliation, external VM discovery/adoption, live CPU/RAM/Disk telemetry, notifications, and the Olympian web dashboard). Use whenever offloading heavy builds, tests, parallel agent tasks, or remote T3 Code worktrees off the local machine.
 ---
 
 # Poseidon — Remote Worktree Sandbox Orchestrator
@@ -75,6 +75,8 @@ poseidon profile --json   # alias: poseidon profiles --json
 ```powershell
 # 1. Resolve commit & inspect excluded dirty/untracked files (no VM created)
 poseidon plan <name> --source bundle --base HEAD --size default --ttl 2h --json
+# Warm-start from a saved snapshot name or Boat share code (bsh_...):
+poseidon plan <name> --from <snapshot-or-share-code> --source bundle --base HEAD --json
 # For repos with an accessible Git remote:
 poseidon plan <name> --source remote --base HEAD --size default --ttl 2h --auto-destroy-on-merge --json
 
@@ -123,6 +125,62 @@ poseidon discover --json
 
 # Bring an externally created or orphaned VM under Poseidon tracking & telemetry
 poseidon discover --adopt <vm-id> --as <session-name> --json
+```
+
+### VM Snapshots & Warm-Start Provisioning
+```powershell
+# Save a warm snapshot from an existing session VM (add --exact for exact disk/memory capture)
+poseidon snapshot save <session> --name warm-deps --exact --json
+
+# List saved snapshots and warm-start hints
+poseidon snapshot list --json
+
+# Generate a shareable snapshot code (bsh_...)
+poseidon snapshot share warm-deps --json
+
+# Delete a saved snapshot
+poseidon snapshot rm warm-deps --json
+
+# Launch a new planned session warm-started from a snapshot name or share code
+poseidon plan <task-name> --from warm-deps --source bundle --base HEAD --json
+poseidon plan <task-name> --from bsh_xxxxxxxx --source bundle --base HEAD --json
+```
+
+### Multi-Task Batch / Queue DAG Waves (`batch` / `queue`)
+```powershell
+# 1. Generate a starter dependency DAG manifest (alias: `poseidon queue ...`)
+poseidon batch init --name feature-wave --out batch.json --json
+
+# 2. Validate DAG, pin shared base commit, schedule concurrency-capped waves & estimate max cost
+poseidon batch plan batch.json --json
+
+# 3. Execute scheduled waves in topological order (exports refs; blocks dependents on upstream failure)
+poseidon batch run <batchId> --json
+
+# 4. Inspect one DAG run or list all batch runs
+poseidon batch status <batchId> --json
+poseidon batch list --json
+```
+
+### Continuous Guardian Watch Loop (`watch`)
+```powershell
+# Run a bounded guardian loop (recommended for automated checks)
+poseidon watch --interval 30s --max-ticks 5 --metrics --auto-destroy --json
+
+# Run continuously in a dedicated terminal
+poseidon watch --interval 1m --metrics --auto-destroy
+```
+
+### Portable OpenSSH Provider (`--provider ssh`)
+```powershell
+$env:POSEIDON_SSH_HOST = "devbox.internal"
+$env:POSEIDON_SSH_USER = "ubuntu"
+$env:POSEIDON_SSH_PORT = "22"
+$env:POSEIDON_SSH_KEY  = "$HOME\.ssh\id_ed25519"
+$env:POSEIDON_SSH_ROOT = "/home/ubuntu/.poseidon-vms"
+
+poseidon doctor --provider ssh --json
+poseidon plan auth-fix --provider ssh --source bundle --base HEAD --json
 ```
 
 ### Telemetry, Notifications & Olympian Visual Dashboard
@@ -222,4 +280,65 @@ VMs created directly in the Boat Dashboard or orphaned by an interrupted run sti
 
 - **Telemetry (`poseidon metrics --json`):** Collects per-VM CPU %, 1m/5m/15m load average, RAM used/total MB & %, Disk used/total MB & %, uptime, process count, metered usage seconds, and estimated VM compute cost. Automatically flags threshold breaches (defaults: CPU `>= 90%`, RAM `>= 85%`, Disk `>= 85%`) and appends sparkline samples to `metricsHistory`.
 - **Notifications (`poseidon notify`):** Dispatches structured alerts across Windows toast notifications, terminal bell, optional webhooks, and command hooks for `turn_completed`, `needs_auth`, `resource_alert`, `ttl_warning`, `external_vm_detected`, and `merged_and_destroyed`.
-- **Olympian Visual Dashboard (`poseidon dashboard`):** Generates a zero-CDN, single-file Aquatic-Olympian HTML5 control sanctuary (`Fleet Sanctuary`, `Uncharted Waters`, `Olympian Telemetry` with radial gauges & sparklines, and `Herald Feed`). Run `poseidon dashboard --serve` for live 5-second `/api/snapshot` HTTP polling, or open the static snapshot file directly offline.
+- **Olympian Visual Dashboard (`poseidon dashboard`):** Generates a zero-CDN, single-file Aquatic-Olympian HTML5 control sanctuary with **5 interactive tabs** (`Fleet Sanctuary`, `Uncharted Waters`, `Olympian Telemetry` with radial gauges & sparklines, `Herald Feed`, and `Waves & Snapshots` visualizing DAG wave columns and warm-start snapshot cards). Run `poseidon dashboard --serve` for live 5-second `/api/snapshot` HTTP polling, or open the static snapshot file directly offline.
+
+---
+
+## 9. Snapshots & Warm-Start (`snapshot` / `--from`)
+
+Pre-warm dependencies, toolchains, and build caches once without embedding personal secrets, then spin up new tasks from that baseline:
+- **Save:** `poseidon snapshot save <session> --name <snap> [--exact] --json` records a `SnapshotRecord` (`snapshotId`, `name`, `provider`, `sourceVmId`, `sourceSessionId`, `exact`, `createdAt`).
+- **Share:** `poseidon snapshot share <snap> --json` produces a reusable `bsh_...` `shareCode` so teammates or secondary agents can reference the baseline.
+- **Warm-Start:** Pass `--from <snapshot-name>` or `--from <bsh_share_code>` to `poseidon plan` (persisted on both `PlanRecord.fromSnapshot` and `SessionRecord.fromSnapshot`).
+- **Capability Guard:** Snapshots require `supportsSnapshots: true` (available on `boat`; pre-flight rejected with exit code **`3`** / `capability_missing` on `docker` and `ssh` before any billing).
+
+---
+
+## 10. Multi-Task DAG Orchestration (`batch` / `queue`)
+
+Coordinate parallel and dependent tasks anchored to a single resolved Git commit:
+- **Subcommands (`batch` or alias `queue`):** `init`, `plan`, `run`, `status`, `list`.
+- **Manifest Schema (`BatchManifest`):**
+  ```json
+  {
+    "name": "feature-wave",
+    "baseRef": "HEAD",
+    "sourceMode": "bundle",
+    "maxConcurrency": 2,
+    "tasks": [
+      { "id": "auth", "prompt": "Fix OAuth refresh", "dependsOn": [], "vmSize": "default", "ttlSeconds": 7200, "fromSnapshot": "", "autoDestroyOnMerge": true },
+      { "id": "db-schema", "prompt": "Add token index", "dependsOn": [], "vmSize": "default", "ttlSeconds": 7200 },
+      { "id": "integration", "prompt": "Verify auth + DB end-to-end", "dependsOn": ["auth", "db-schema"] }
+    ]
+  }
+  ```
+- **Deterministic Wave Scheduling:** Kahn's topological sort rejects cycles or missing dependency IDs (`EXIT_CONFLICT`), anchors all tasks to one `baseCommit`, and chunks each wave to `min(manifest.maxConcurrency, budget.maxConcurrentVms)`.
+- **Failure Isolation:** When a task fails in an earlier wave, downstream dependents are marked `blocked` automatically so Poseidon never wastes VM compute on doomed work. Each completed task records its `sessionId`, `vmId`, and `exportedRef`.
+
+---
+
+## 11. Portable OpenSSH Provider (`--provider ssh`)
+
+Run the same Poseidon lifecycle against any Linux VPS, bare-metal machine, or Tailscale host using standard OpenSSH (`ssh`, `scp`, and loopback-only `ssh -N -L`):
+
+| Environment Variable | Required | Default | Purpose |
+| --- | :---: | --- | --- |
+| `POSEIDON_SSH_HOST` | **Yes** | — | Target SSH hostname or IP (missing raises exit `2` / `ssh_host_required`) |
+| `POSEIDON_SSH_USER` | No | `user` | Remote SSH login username |
+| `POSEIDON_SSH_PORT` | No | `22` | Remote SSH TCP port (`1..65535`) |
+| `POSEIDON_SSH_KEY` | No | SSH default | Path to private identity key file |
+| `POSEIDON_SSH_ROOT` | No | `/home/user/.poseidon-vms` | Remote root directory storing isolated sandbox folders |
+
+- **Declared Capabilities:** `preservesDisk: true`, `supportsPrivateTunnel: true`, `supportsLabels: true`, `supportsMetricsExec: true`, `supportsNoEnv: true`; `supportsTtl: false`, `supportsSnapshots: false`, `supportsPreviewHost: false`. Operations requiring unsupported guarantees fail cleanly before allocation (`EXIT_CONFLICT` / `capability_missing`).
+
+---
+
+## 12. Guardian Watch Loop (`poseidon watch`)
+
+Continuously supervise your fleet on a fixed cadence without writing shell polling scripts:
+- **Flags:**
+  - `--interval <duration>` — sleep duration between guardian ticks (e.g., `30s`, `1m`, `5m`).
+  - `--max-ticks <N>` — stop cleanly after `N` ticks (ideal for CI jobs and bounded agent supervision).
+  - `--auto-destroy` — automatically destroy merged sessions armed with `--auto-destroy-on-merge` on every tick.
+  - `--metrics` — sample live CPU/RAM/Disk metrics on running VMs, append sparkline history, and fire resource threshold alerts.
+- **Per-Tick Telemetry (`WatchTickSummary`):** Reports `tick`, `timestamp`, `discoveredExternal`, `newlyDetectedExternal`, `metricsSampled`, `resourceAlerts`, `expiringTtls`, `mergedFound`, and `autoDestroyed` while dispatching Herald alerts for newly discovered external VMs, resource spikes, expiring TTLs, and merged auto-destroys.

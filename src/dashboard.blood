@@ -16,6 +16,8 @@ pub struct DashboardSnapshot {
     pub notifications: Vec<poseidon.types.NotifyRecord>
     pub budget_policy: poseidon.types.BudgetPolicy
     pub account_limits: Option<poseidon.types.AccountLimits>
+    pub snapshots: Vec<poseidon.types.SnapshotRecord> = []
+    pub batches: Vec<poseidon.types.BatchRunRecord> = []
 }
 
 /// Escapes raw JSON so it can be embedded safely inside an HTML `<script>` element
@@ -34,7 +36,7 @@ pub fn render_dashboard_html(snapshot: DashboardSnapshot) -> str {
     let raw_json = std.json.encode(snapshot)
     let safe_json = escape_json_for_script_tag(raw_json)
 
-    let buf = std.bytes.Bytes.with_capacity(safe_json.len() + 68000)
+    let buf = std.bytes.Bytes.with_capacity(safe_json.len() + 84000)
     buf.push_str(html_head_and_styles())
     buf.push_str(html_shell_markup())
     buf.push_str("<script id=\"poseidon-data\" type=\"application/json\">")
@@ -866,6 +868,158 @@ body {
   color: var(--gold-300);
 }
 
+.section-block {
+  margin-bottom: 26px;
+}
+
+.section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(212, 175, 55, 0.24);
+}
+
+.section-heading h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.18rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gold-300);
+}
+
+.section-heading-sub {
+  font-size: 0.78rem;
+  color: var(--marble-400);
+}
+
+.batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.batch-card {
+  background: linear-gradient(165deg, rgba(9, 25, 41, 0.94), rgba(13, 37, 59, 0.84));
+  border: 1px solid rgba(212, 175, 55, 0.28);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow-abyss);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wave-columns {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  align-items: stretch;
+}
+
+.wave-col {
+  flex: 1 1 250px;
+  min-width: 240px;
+  background: rgba(5, 14, 23, 0.72);
+  border: 1px solid rgba(34, 211, 238, 0.22);
+  border-radius: 13px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wave-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(212, 175, 55, 0.22);
+}
+
+.wave-col-title {
+  font-family: var(--font-display);
+  font-size: 0.86rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--gold-300);
+}
+
+.wave-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 18px;
+  color: var(--gold-500);
+  font-size: 1.1rem;
+  opacity: 0.78;
+}
+
+.wave-task {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgba(13, 37, 59, 0.72);
+  border: 1px solid rgba(126, 151, 176, 0.22);
+  border-left: 3px solid var(--marble-400);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wave-task.state-running { border-left-color: var(--cyan-400); }
+.wave-task.state-done { border-left-color: var(--teal-500); }
+.wave-task.state-failed { border-left-color: var(--coral-400); }
+.wave-task.state-blocked { border-left-color: var(--amber-400); }
+.wave-task.state-queued { border-left-color: var(--gold-500); }
+
+.wave-task-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wave-task-name {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--marble-100);
+  word-break: break-word;
+}
+
+.wave-task-meta {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--marble-400);
+  word-break: break-all;
+}
+
+.wave-task-ref {
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(20, 184, 166, 0.12);
+  border: 1px solid rgba(20, 184, 166, 0.34);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--teal-300);
+  word-break: break-all;
+}
+
+.wave-task-err {
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(251, 113, 133, 0.14);
+  border: 1px solid rgba(251, 113, 133, 0.38);
+  font-size: 0.73rem;
+  color: #FDA4AF;
+  word-break: break-word;
+}
+
 .toast {
   position: fixed;
   right: 22px;
@@ -1015,6 +1169,9 @@ priv fn html_shell_markup() -> str {
     <button class="tab-btn" role="tab" id="tab-btn-herald" aria-controls="panel-herald" aria-selected="false" data-tab="herald" type="button">
       Herald Feed <span class="tab-count" id="count-herald">0</span>
     </button>
+    <button class="tab-btn" role="tab" id="tab-btn-waves" aria-controls="panel-waves" aria-selected="false" data-tab="waves" type="button">
+      Waves &amp; Snapshots <span class="tab-count" id="count-waves">0</span>
+    </button>
   </nav>
 
   <main class="panel-wrap">
@@ -1022,6 +1179,7 @@ priv fn html_shell_markup() -> str {
     <section class="tab-panel" id="panel-uncharted" role="tabpanel" aria-labelledby="tab-btn-uncharted"></section>
     <section class="tab-panel" id="panel-telemetry" role="tabpanel" aria-labelledby="tab-btn-telemetry"></section>
     <section class="tab-panel" id="panel-herald" role="tabpanel" aria-labelledby="tab-btn-herald"></section>
+    <section class="tab-panel" id="panel-waves" role="tabpanel" aria-labelledby="tab-btn-waves"></section>
   </main>
 
   <footer class="sanctuary-footer">
@@ -1136,6 +1294,23 @@ priv fn html_script_body() -> str {
     if (s === "warning" || s === "warn") return { cls: "warn", glyph: "▲", label: "WARNING" };
     if (s === "success" || s === "ok") return { cls: "success", glyph: "✓", label: "SUCCESS" };
     return { cls: "info", glyph: "Ψ", label: "INFO" };
+  }
+
+  function batchTaskMeta(taskState) {
+    var s = String(taskState || "queued").toLowerCase();
+    if (s === "running" || s === "active" || s === "working" || s === "in_progress" || s === "starting") {
+      return { badgeCls: "badge-cyan", cardCls: "state-running", label: "🌊 RUNNING" };
+    }
+    if (s === "done" || s === "completed" || s === "exported" || s === "ok" || s === "merged") {
+      return { badgeCls: "badge-running", cardCls: "state-done", label: "✦ DONE" };
+    }
+    if (s === "failed" || s === "error") {
+      return { badgeCls: "badge-crit", cardCls: "state-failed", label: "✖ FAILED" };
+    }
+    if (s === "blocked" || s === "skipped" || s === "cancelled" || s === "canceled") {
+      return { badgeCls: "badge-warn", cardCls: "state-blocked", label: "⊘ BLOCKED" };
+    }
+    return { badgeCls: "badge-muted", cardCls: "state-queued", label: "◈ QUEUED" };
   }
 
   function showToast(msg) {
@@ -1684,6 +1859,219 @@ priv fn html_script_body() -> str {
     });
   }
 
+  function buildBatchWaveColumns(batch) {
+    var tasks = Array.isArray(batch.tasks) ? batch.tasks : [];
+    var waves = Array.isArray(batch.waves) ? batch.waves : [];
+    var taskById = {};
+    tasks.forEach(function (t) {
+      if (t && t.taskId) taskById[t.taskId] = t;
+    });
+
+    var columns = [];
+    if (waves.length > 0) {
+      var seen = {};
+      waves.forEach(function (ids, wIdx) {
+        var list = Array.isArray(ids) ? ids : [];
+        var items = list.map(function (tid) {
+          seen[tid] = true;
+          return taskById[tid] || { taskId: tid, name: tid, wave: wIdx, state: "queued" };
+        });
+        columns.push({ label: "WAVE " + (wIdx + 1), items: items });
+      });
+      var extras = tasks.filter(function (t) { return t && t.taskId && !seen[t.taskId]; });
+      if (extras.length > 0) {
+        columns.push({ label: "WAVE " + (columns.length + 1), items: extras });
+      }
+    } else if (tasks.length > 0) {
+      var groups = {};
+      var waveNums = [];
+      tasks.forEach(function (t) {
+        var w = Number(t.wave) || 0;
+        if (!groups[w]) {
+          groups[w] = [];
+          waveNums.push(w);
+        }
+        groups[w].push(t);
+      });
+      waveNums.sort(function (a, b) { return a - b; });
+      var zeroBased = waveNums.length > 0 && waveNums[0] === 0;
+      waveNums.forEach(function (w) {
+        columns.push({ label: "WAVE " + (zeroBased ? (w + 1) : w), items: groups[w] });
+      });
+    }
+    return columns;
+  }
+
+  function renderWavesPanel(snap) {
+    var batches = Array.isArray(snap.batches) ? snap.batches.slice().reverse() : [];
+    var snapshots = Array.isArray(snap.snapshots) ? snap.snapshots.slice().reverse() : [];
+
+    var html =
+      '<div class="banner-notice">' +
+        '<strong>Waves &amp; Snapshots Sanctuary:</strong> Coordinate multi-task dependency DAGs anchored to a shared base commit, and launch warm-start VMs in seconds from saved snapshots or <code>bsh_...</code> share codes.' +
+      '</div>';
+
+    // Section 1: Batch DAG Runs
+    html +=
+      '<div class="section-block">' +
+        '<div class="section-heading">' +
+          '<h2>Ψ Batch DAG Wave Runs (' + batches.length + ')</h2>' +
+          '<span class="section-heading-sub">Dependency-ordered parallel VM waves</span>' +
+        '</div>';
+
+    if (batches.length === 0) {
+      var initCmd = "poseidon batch init --out batch.json";
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>No Batch DAG Runs Yet</h3>' +
+          '<p>Create a multi-task manifest and schedule dependency-ordered waves with a shared base commit.</p>' +
+          '<div class="cmd-strip" style="max-width:440px;margin:12px auto 0;">' +
+            '<div class="cmd-row"><code class="cmd-code">' + escHtml(initCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(initCmd) + '">Copy</button></div>' +
+          '</div>' +
+        '</div>';
+    } else {
+      html += '<div class="batch-list">' + batches.map(function (b) {
+        var cols = buildBatchWaveColumns(b);
+        var tasks = Array.isArray(b.tasks) ? b.tasks : [];
+        var doneCount = tasks.filter(function (t) {
+          var s = String(t.state || "").toLowerCase();
+          return s === "done" || s === "completed" || s === "exported" || s === "ok" || s === "merged";
+        }).length;
+        var commitShort = b.baseCommit ? String(b.baseCommit).slice(0, 10) : "--";
+        var statusCmd = "poseidon batch status " + (b.batchId || "") + " --json";
+
+        var wavesHtml = cols.length === 0
+          ? '<div class="kpi-sub">No waves recorded for this batch.</div>'
+          : '<div class="wave-columns">' + cols.map(function (col, idx) {
+              var arrow = idx > 0 ? '<div class="wave-arrow" aria-hidden="true">→</div>' : '';
+              var cards = col.items.map(function (t) {
+                var tm = batchTaskMeta(t.state);
+                var titleText = t.name && t.name !== t.taskId ? (t.taskId + " · " + t.name) : (t.taskId || t.name || "task");
+                var idsLine = [
+                  t.sessionId ? ("session: " + t.sessionId) : "",
+                  t.vmId ? ("vm: " + t.vmId) : ""
+                ].filter(Boolean).join(" · ");
+
+                return (
+                  '<div class="wave-task ' + tm.cardCls + '">' +
+                    '<div class="wave-task-head">' +
+                      '<span class="wave-task-name">' + escHtml(titleText) + '</span>' +
+                      '<span class="badge ' + tm.badgeCls + '">' + escHtml(tm.label) + '</span>' +
+                    '</div>' +
+                    (idsLine ? '<div class="wave-task-meta">' + escHtml(idsLine) + '</div>' : '') +
+                    (t.exportedRef
+                      ? '<div class="wave-task-ref">↳ ' + escHtml(t.exportedRef) + '</div>'
+                      : '') +
+                    (t.error
+                      ? '<div class="wave-task-err">✕ ' + escHtml(t.error) + '</div>'
+                      : '') +
+                  '</div>'
+                );
+              }).join("");
+
+              return arrow +
+                '<div class="wave-col">' +
+                  '<div class="wave-col-head">' +
+                    '<span class="wave-col-title">' + escHtml(col.label) + '</span>' +
+                    '<span class="badge badge-muted">' + col.items.length + ' task' + (col.items.length === 1 ? '' : 's') + '</span>' +
+                  '</div>' +
+                  cards +
+                '</div>';
+            }).join("") + '</div>';
+
+        return (
+          '<article class="batch-card">' +
+            '<div class="card-head">' +
+              '<div>' +
+                '<h3 class="card-title">' + escHtml(b.name || b.batchId || "Batch Run") + '</h3>' +
+                '<div class="card-ids">' + escHtml(b.batchId || "--") + ' · Updated ' + escHtml(fmtTimestamp(b.updatedAt || b.createdAt)) + '</div>' +
+              '</div>' +
+              '<div class="badge-row">' +
+                '<span class="badge ' + taskBadgeClass(b.status) + '">' + escHtml(b.status || "planned") + '</span>' +
+                '<span class="badge badge-gold">' + doneCount + ' / ' + tasks.length + ' Done</span>' +
+                '<span class="badge badge-cyan">' + cols.length + ' Wave' + (cols.length === 1 ? '' : 's') + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="meta-grid">' +
+              '<div><span class="meta-item-label">Shared Base Commit</span><span class="meta-item-val">' + escHtml(b.baseRef || "HEAD") + ' @ ' + escHtml(commitShort) + ' (' + escHtml(b.sourceMode || "bundle") + ')</span></div>' +
+              '<div><span class="meta-item-label">Concurrency Cap</span><span class="meta-item-val">' + escHtml(b.maxConcurrency || 0) + ' concurrent VMs</span></div>' +
+              '<div><span class="meta-item-label">Estimated Max Cost</span><span class="meta-item-val">' + escHtml(fmtCents(b.estimatedMaxCents)) + '</span></div>' +
+              '<div><span class="meta-item-label">Repository</span><span class="meta-item-val" title="' + escHtml(b.repoRoot || "") + '">' + escHtml(b.repoRoot || "--") + '</span></div>' +
+            '</div>' +
+            wavesHtml +
+            '<div class="cmd-strip">' +
+              '<div class="cmd-row"><code class="cmd-code">' + escHtml(statusCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(statusCmd) + '">Copy Status</button></div>' +
+            '</div>' +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+    html += '</div>';
+
+    // Section 2: Saved VM Snapshots Gallery
+    html +=
+      '<div class="section-block">' +
+        '<div class="section-heading">' +
+          '<h2>◈ Saved VM Snapshots Gallery (' + snapshots.length + ')</h2>' +
+          '<span class="section-heading-sub">Warm-start images &amp; shareable bsh_ codes</span>' +
+        '</div>';
+
+    if (snapshots.length === 0) {
+      var saveCmd = "poseidon snapshot save <session> --name warm-base --json";
+      html +=
+        '<div class="empty-sanctuary">' +
+          '<h3>No Saved Snapshots Yet</h3>' +
+          '<p>Capture a prepared VM disk once, then launch future tasks rapidly with <code>--from</code>.</p>' +
+          '<div class="cmd-strip" style="max-width:480px;margin:12px auto 0;">' +
+            '<div class="cmd-row"><code class="cmd-code">' + escHtml(saveCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(saveCmd) + '">Copy</button></div>' +
+          '</div>' +
+        '</div>';
+    } else {
+      html += '<div class="card-grid">' + snapshots.map(function (s) {
+        var fromName = s.name || s.snapshotId || "snapshot";
+        var planCmd = "poseidon plan <task> --from " + fromName;
+        var sharePlanCmd = s.shareCode ? ("poseidon plan <task> --from " + s.shareCode) : "";
+
+        return (
+          '<article class="sanctuary-card">' +
+            '<div class="card-head">' +
+              '<div>' +
+                '<h3 class="card-title">' + escHtml(fromName) + '</h3>' +
+                '<div class="card-ids">' + escHtml(s.snapshotId || "--") + ' · ' + escHtml(fmtTimestamp(s.createdAt)) + '</div>' +
+              '</div>' +
+              '<div class="badge-row">' +
+                '<span class="badge badge-gold">' + escHtml(s.provider || "boat") + '</span>' +
+                (s.exact
+                  ? '<span class="badge badge-cyan">◈ Exact</span>'
+                  : '<span class="badge badge-muted">○ Standard</span>') +
+              '</div>' +
+            '</div>' +
+            '<div class="badge-row">' +
+              (s.shareCode
+                ? '<span class="badge badge-running">✦ Share Code: ' + escHtml(s.shareCode) + '</span>'
+                : '<span class="badge badge-muted">Private Snapshot</span>') +
+            '</div>' +
+            '<div class="meta-grid">' +
+              '<div><span class="meta-item-label">Source VM</span><span class="meta-item-val">' + escHtml(s.sourceVmId || "--") + '</span></div>' +
+              '<div><span class="meta-item-label">Source Session</span><span class="meta-item-val">' + escHtml(s.sourceSessionId || "--") + '</span></div>' +
+            '</div>' +
+            (s.note ? '<div class="kpi-sub" style="margin-top:0;">' + escHtml(s.note) + '</div>' : '') +
+            '<div class="cmd-strip">' +
+              '<div class="cmd-row"><code class="cmd-code">' + escHtml(planCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(planCmd) + '">Copy Plan</button></div>' +
+              (sharePlanCmd
+                ? '<div class="cmd-row"><code class="cmd-code">' + escHtml(sharePlanCmd) + '</code><button class="copy-btn" type="button" data-copy="' + escHtml(sharePlanCmd) + '">Copy Share</button></div>'
+                : '') +
+            '</div>' +
+          '</article>'
+        );
+      }).join("") + '</div>';
+    }
+    html += '</div>';
+
+    var panel = document.getElementById("panel-waves");
+    if (panel) panel.innerHTML = html;
+  }
+
   function renderAll() {
     var snap = state.snapshot;
     if (!snap) return;
@@ -1694,12 +2082,16 @@ priv fn html_script_body() -> str {
     document.getElementById("count-uncharted").textContent = String(unchartedLen);
     document.getElementById("count-telemetry").textContent = String((snap.metrics || []).length);
     document.getElementById("count-herald").textContent = String((snap.notifications || []).length);
+    var wavesCount = (snap.batches || []).length + (snap.snapshots || []).length;
+    var wavesEl = document.getElementById("count-waves");
+    if (wavesEl) wavesEl.textContent = String(wavesCount);
 
     renderKpis(snap);
     renderFleetPanel(snap);
     renderUnchartedPanel(snap);
     renderTelemetryPanel(snap);
     renderHeraldPanel(snap);
+    renderWavesPanel(snap);
   }
 
   function setActiveTab(tabId) {
@@ -1756,7 +2148,9 @@ priv fn html_script_body() -> str {
         metricsHistory: {},
         notifications: [],
         budgetPolicy: { maxConcurrentVms: 2, warnRemainingMinutes: 15, thresholds: { cpuWarnPct: 90, memWarnPct: 85, diskWarnPct: 85 } },
-        accountLimits: null
+        accountLimits: null,
+        snapshots: [],
+        batches: []
       };
     }
 

@@ -3,7 +3,7 @@
 /// and renders Aquatic-Olympian styled output for human terminals.
 namespace poseidon.cli
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// Parsed CLI invocation structure.
 @derive(Eq, Show)
@@ -65,11 +65,12 @@ pub fn parse_argv(args: Vec<str>) -> ParsedArgs {
 priv fn is_value_flag(name: str) -> bool {
     match name {
         "plan" | "source" | "base" | "size" | "ttl" | "provider" | "profile"
-        | "branch" | "message" | "request-id" | "cwd" | "port" | "timeout"
+        | "from" | "branch" | "message" | "request-id" | "cwd" | "port" | "timeout"
         | "poll" | "ref" | "confirm" | "adopt" | "as" | "name" | "session"
         | "target" | "title" | "body" | "webhook" | "url" | "cmd" | "hook"
         | "out" | "description" | "set-max-vms" | "set-default-ttl"
-        | "set-max-cents" | "channel" => true,
+        | "set-max-cents" | "channel" | "concurrency" | "interval"
+        | "max-ticks" => true,
         _ => false,
     }
 }
@@ -152,7 +153,7 @@ pub fn dispatch_with_services(
             let env = poseidon.orchestrator.ok_envelope(
                 "help",
                 "Poseidon CLI v$VERSION",
-                "{\"version\":\"$VERSION\",\"commands\":[\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
+                "{\"version\":\"$VERSION\",\"commands\":[\"doctor\",\"plan\",\"start\",\"connect\",\"status\",\"list\",\"discover\",\"adopt\",\"send\",\"wait\",\"export\",\"reconcile\",\"merge-watch\",\"stop\",\"resume\",\"extend\",\"destroy\",\"snapshot\",\"batch\",\"queue\",\"watch\",\"metrics\",\"top\",\"notify\",\"profile\",\"profiles\",\"preview\",\"budget\",\"limits\",\"dashboard\"]}",
                 .None,
                 .None,
             )
@@ -229,6 +230,7 @@ priv fn execute_command(
             ttl_explicit: !ttl_raw.is_empty(),
             provider: flag_str(p, "provider"),
             profile: flag_str(p, "profile"),
+            from_snapshot: flag_str(p, "from"),
             branch: flag_str(p, "branch"),
             auto_destroy_on_merge: auto_on && !auto_off,
             auto_destroy_explicit: auto_on || auto_off,
@@ -251,6 +253,7 @@ priv fn execute_command(
             ttl_seconds: parse_opt_duration(ttl_raw)?,
             ttl_explicit: !ttl_raw.is_empty(),
             profile: flag_str(p, "profile"),
+            from_snapshot: flag_str(p, "from"),
             branch: flag_str(p, "branch"),
             message: msg,
             request_id: flag_str(p, "request-id"),
@@ -382,11 +385,98 @@ priv fn execute_command(
     }
 
     if cmd == "metrics" || cmd == "top" {
+        if has_flag(p, "watch") {
+            let iv = parse_opt_duration(flag_str(p, "interval"))?
+            let mt = parse_opt_u64(flag_str(p, "max-ticks"), "max-ticks")? ?? 0
+            return poseidon.orchestrator.cmd_metrics_watch(
+                home,
+                pos_str(p, 0),
+                has_flag(p, "all") || has_flag(p, "all-remote"),
+                has_flag(p, "no-notify"),
+                iv,
+                mt,
+                json_mode,
+                palette,
+            )?
+        }
         return poseidon.orchestrator.cmd_metrics(
             home,
             pos_str(p, 0),
             has_flag(p, "all") || has_flag(p, "all-remote"),
             has_flag(p, "no-notify"),
+            palette,
+        )?
+    }
+
+    if cmd == "snapshot" || cmd == "snapshots" {
+        let sub = if pos_str(p, 0).is_empty() { "list" } else { pos_str(p, 0) }
+        let target = pos_str(p, 1)
+        let sname = if !flag_str(p, "name").is_empty() { flag_str(p, "name") } else { pos_str(p, 2) }
+        return poseidon.orchestrator.cmd_snapshot(
+            home,
+            sub,
+            target,
+            sname,
+            has_flag(p, "exact"),
+            palette,
+        )?
+    }
+
+    if cmd == "batch" || cmd == "queue" {
+        let sub = if pos_str(p, 0).is_empty() { "list" } else { pos_str(p, 0) }
+        if sub == "init" {
+            let out_p = if !flag_str(p, "out").is_empty() { flag_str(p, "out") } else { pos_str(p, 1) }
+            return poseidon.orchestrator.cmd_batch_init(out_p, flag_str(p, "name"), palette)?
+        }
+        if sub == "plan" {
+            let conc = parse_opt_u64(flag_str(p, "concurrency"), "concurrency")? ?? 0
+            return poseidon.orchestrator.cmd_batch_plan(home, pos_str(p, 1), cwd, conc, palette)?
+        }
+        if sub == "run" {
+            let conc = parse_opt_u64(flag_str(p, "concurrency"), "concurrency")? ?? 0
+            let w_to = parse_opt_duration(flag_str(p, "timeout"))?
+            let w_poll = parse_opt_duration(flag_str(p, "poll"))?
+            return poseidon.orchestrator.cmd_batch_run(
+                home,
+                pos_str(p, 1),
+                poseidon.orchestrator.BatchRunOptions {
+                    cwd,
+                    concurrency_override: conc,
+                    auto_export: has_flag(p, "auto-export"),
+                    auto_stop: has_flag(p, "auto-stop"),
+                    dry_run: has_flag(p, "dry-run"),
+                    wait_timeout_secs: if w_to == 0 { 300 } else { w_to },
+                    wait_poll_secs: if w_poll == 0 { 2 } else { w_poll },
+                    no_notify: has_flag(p, "no-notify"),
+                },
+                palette,
+            )?
+        }
+        if sub == "status" || sub == "show" {
+            return poseidon.orchestrator.cmd_batch_status(home, pos_str(p, 1), palette)?
+        }
+        if sub == "list" || sub == "ls" {
+            return poseidon.orchestrator.cmd_batch_list(home, palette)?
+        }
+        fail poseidon.types.err_fail("invalid_batch_action", "unknown batch action '$sub'; use init, plan, run, status, or list")
+    }
+
+    if cmd == "watch" {
+        let iv = parse_opt_duration(flag_str(p, "interval"))?
+        let mt = parse_opt_u64(flag_str(p, "max-ticks"), "max-ticks")? ?? 0
+        let do_metrics = !has_flag(p, "no-metrics")
+        return poseidon.orchestrator.cmd_watch(
+            home,
+            poseidon.orchestrator.WatchOptions {
+                interval_secs: if iv == 0 { 30 } else { iv },
+                max_ticks: mt,
+                auto_destroy: has_flag(p, "auto-destroy"),
+                collect_metrics: do_metrics,
+                target_branch: flag_str(p, "target"),
+                check_pr: !has_flag(p, "no-pr"),
+                no_notify: has_flag(p, "no-notify"),
+                json_mode,
+            },
             palette,
         )?
     }
@@ -492,7 +582,7 @@ priv fn write_line_out(text: str) needs { std.sys.Stdio } {
     write_raw_out("$text\n")
 }
 
-/// Top-level live runner selecting the configured provider (`boat` default, or `docker`).
+/// Top-level live runner selecting the configured provider (`boat` default, `docker`, or `ssh`).
 /// Fails closed on unknown providers rather than silently falling back to a paid provider!
 pub fn run_live(args: Vec<str>) -> u8 needs {
     std.sys.Fs,
@@ -523,6 +613,16 @@ pub fn run_live(args: Vec<str>) -> u8 needs {
         }
     }
 
+    if prov == "ssh" {
+        provide {
+            poseidon.provider.ssh.SshProvider,
+            poseidon.workspace.GitLive,
+            poseidon.notify.NotifierLive,
+        } {
+            return dispatch_with_services(home, parsed)
+        }
+    }
+
     if prov == "boat" {
         provide {
             poseidon.provider.boat.BoatProvider,
@@ -535,7 +635,7 @@ pub fn run_live(args: Vec<str>) -> u8 needs {
 
     let err = poseidon.types.err_fail(
         "unknown_provider",
-        "unknown provider '$prov'; supported providers: boat, docker",
+        "unknown provider '$prov'; supported providers: boat, docker, ssh",
     )
     if has_flag(parsed, "json") {
         let env = poseidon.orchestrator.error_envelope(parsed.command, err, .None)

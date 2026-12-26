@@ -1,0 +1,441 @@
+/// Multi-task queue and dependency DAG wave scheduler for Poseidon (Phase 6).
+/// Validates task manifests, resolves topological dependency waves via Kahn's
+/// algorithm, enforces concurrency limits via sub-wave chunking, estimates max
+/// VM compute cost, anchors batch runs to a single Git commit, and tracks
+/// downstream failure blocking so doomed VMs are never provisioned.
+namespace poseidon.batch
+
+/// Returns a realistic 3-task starter DAG manifest:
+/// Wave 1 (`auth` + `db-schema` in parallel) -> Wave 2 (`integration-tests`).
+pub fn starter_batch_manifest(name: str) -> poseidon.types.BatchManifest {
+    let trimmed = name.trim()
+    let manifest_name = if trimmed.is_empty() {
+        "feature-wave"
+    } else {
+        trimmed
+    }
+
+    poseidon.types.BatchManifest {
+        name: manifest_name,
+        base_ref: "HEAD",
+        source_mode: "",
+        max_concurrency: poseidon.types.DEFAULT_MAX_CONCURRENT_VMS,
+        tasks: [
+            poseidon.types.BatchTaskSpec {
+                id: "auth",
+                name: "auth",
+                prompt: "Implement OAuth2/JWT authentication middleware and session token verification with unit tests.",
+                depends_on: [],
+                profile: "olympus-ai",
+                vm_size: "default",
+                ttl_seconds: poseidon.types.DEFAULT_TTL_SECONDS,
+                from_snapshot: "",
+                auto_destroy_on_merge: true,
+            },
+            poseidon.types.BatchTaskSpec {
+                id: "db-schema",
+                name: "db-schema",
+                prompt: "Design and implement database schema migrations, indexes, and repository queries with tests.",
+                depends_on: [],
+                profile: "olympus-ai",
+                vm_size: "default",
+                ttl_seconds: poseidon.types.DEFAULT_TTL_SECONDS,
+                from_snapshot: "",
+                auto_destroy_on_merge: true,
+            },
+            poseidon.types.BatchTaskSpec {
+                id: "integration-tests",
+                name: "integration-tests",
+                prompt: "Add end-to-end integration tests verifying authentication flows against the migrated database schema.",
+                depends_on: ["auth", "db-schema"],
+                profile: "olympus-ai",
+                vm_size: "default",
+                ttl_seconds: poseidon.types.DEFAULT_TTL_SECONDS,
+                from_snapshot: "",
+                auto_destroy_on_merge: true,
+            },
+        ],
+    }
+}
+
+/// Reads and decodes a JSON `BatchManifest` from disk cleanly.
+pub fn load_batch_manifest(path: str) -> poseidon.types.BatchManifest needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("invalid_manifest_path", "batch manifest path cannot be empty")
+    }
+    let raw = std.sys.Fs.read_text(trimmed) catch {
+        std.sys.IoError { kind: .NotFound, path: ep } => fail poseidon.types.err_fail(
+            "manifest_not_found",
+            "batch manifest not found: $ep",
+        ),
+        std.sys.IoError { kind, path: ep } => fail poseidon.types.err_fail(
+            "manifest_io_error",
+            "failed to read batch manifest (${io_kind_label(kind)}): $ep",
+        ),
+        std.Malformed { .. } => fail poseidon.types.err_fail(
+            "manifest_invalid",
+            "batch manifest contains invalid UTF-8: $trimmed",
+        ),
+    }
+    if raw.trim().is_empty() {
+        fail poseidon.types.err_fail("manifest_invalid", "batch manifest file is empty: $trimmed")
+    }
+    std.json.decode<poseidon.types.BatchManifest>(raw) catch {
+        std.json.Bad { at, expected, .. } => fail poseidon.types.err_fail(
+            "manifest_invalid",
+            "failed to decode batch manifest JSON at byte $at (expected $expected): $trimmed",
+        ),
+    }
+}
+
+/// Validates a batch manifest and schedules tasks into deterministic execution waves
+/// using Kahn's topological sort, chunking any wave wider than
+/// `eff_cap = max(1, min(manifest.max_concurrency, concurrency_cap))`.
+pub fn validate_and_schedule_waves(
+    manifest: poseidon.types.BatchManifest,
+    concurrency_cap: u64,
+) -> Vec<Vec<str>> fails { poseidon.types.PoseidonError } {
+    let n = manifest.tasks.len()
+    if n == 0 {
+        fail poseidon.types.err_fail(
+            "empty_batch",
+            "batch manifest '${manifest.name}' contains no tasks",
+        )
+    }
+
+    let index_by_id: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let task = manifest.tasks[i].clone()
+        let validated = poseidon.util.validate_name(task.id)?
+        if validated != task.id {
+            fail poseidon.types.err_fail(
+                "invalid_name",
+                "task id must not have leading or trailing whitespace: '${task.id}'",
+            )
+        }
+        if index_by_id.get_cloned(task.id) is .Some(_) {
+            fail poseidon.types.err_conflict(
+                "duplicate_task_id",
+                "duplicate task id '${task.id}' in batch manifest '${manifest.name}'",
+                "assign a unique id to every task in the batch manifest",
+            )
+        }
+        if task.prompt.trim().is_empty() {
+            fail poseidon.types.err_fail(
+                "empty_task_prompt",
+                "task '${task.id}' in batch manifest '${manifest.name}' has an empty prompt",
+            )
+        }
+        index_by_id.insert(task.id.clone(), i)
+    }
+
+    let in_degree: Vec<u64> = []
+    let dependents: Vec<Vec<u64>> = []
+    for _i in 0..n {
+        in_degree.push(0)
+        let adj: Vec<u64> = []
+        dependents.push(move adj)
+    }
+
+    for v in 0..n {
+        let task = manifest.tasks[v].clone()
+        let seen_deps: Vec<u64> = []
+        for dep in task.depends_on {
+            if dep == task.id {
+                fail poseidon.types.err_conflict(
+                    "dag_cycle",
+                    "dependency cycle detected in batch manifest '${manifest.name}'",
+                    "remove circular dependsOn references",
+                )
+            }
+            let .Some(u) = index_by_id.get_cloned(dep) else {
+                fail poseidon.types.err_conflict(
+                    "unknown_dependency",
+                    "task '${task.id}' depends on unknown task '$dep' in batch manifest '${manifest.name}'",
+                    "define task '$dep' or fix dependsOn in task '${task.id}'",
+                )
+            }
+            if !contains_u64(seen_deps, u) {
+                seen_deps.push(u)
+                dependents[u].push(v)
+                in_degree[v] = in_degree[v] + 1
+            }
+        }
+    }
+
+    // Kahn's level-by-level topological sort preserving deterministic manifest order.
+    let raw_waves: Vec<Vec<u64>> = []
+    let current: Vec<u64> = []
+    for i in 0..n {
+        if in_degree[i] == 0 {
+            current.push(i)
+        }
+    }
+
+    let scheduled_count: u64 = 0
+    while !current.is_empty() {
+        scheduled_count = scheduled_count + current.len()
+        let ready_next: Vec<bool> = []
+        for _k in 0..n {
+            ready_next.push(false)
+        }
+        for u in current {
+            for v in dependents[u] {
+                in_degree[v] = in_degree[v] - 1
+                if in_degree[v] == 0 {
+                    ready_next[v] = true
+                }
+            }
+        }
+        raw_waves.push(current.clone())
+
+        let next_wave: Vec<u64> = []
+        for idx in 0..n {
+            if ready_next[idx] {
+                next_wave.push(idx)
+            }
+        }
+        current = next_wave
+    }
+
+    if scheduled_count < n {
+        fail poseidon.types.err_conflict(
+            "dag_cycle",
+            "dependency cycle detected in batch manifest '${manifest.name}'",
+            "remove circular dependsOn references",
+        )
+    }
+
+    let min_cap = if manifest.max_concurrency < concurrency_cap {
+        manifest.max_concurrency
+    } else {
+        concurrency_cap
+    }
+    let eff_cap = if min_cap < 1 { 1 } else { min_cap }
+
+    let out_waves: Vec<Vec<str>> = []
+    for wave_idxs in raw_waves {
+        let pos: u64 = 0
+        while pos < wave_idxs.len() {
+            let chunk: Vec<str> = []
+            let count: u64 = 0
+            while pos < wave_idxs.len() && count < eff_cap {
+                let task_idx = wave_idxs[pos]
+                chunk.push(manifest.tasks[task_idx].id.clone())
+                pos = pos + 1
+                count = count + 1
+            }
+            out_waves.push(move chunk)
+        }
+    }
+    out_waves
+}
+
+/// Sums worst-case TTL VM compute cost in cents across all tasks in a manifest.
+pub fn estimate_batch_max_cents(manifest: poseidon.types.BatchManifest, base_hour_cents: u64) -> u64 {
+    let total: u64 = 0
+    for task in manifest.tasks {
+        let hourly = poseidon.util.estimated_vm_hourly_cents(task.vm_size, base_hour_cents)
+        let task_cents = poseidon.util.estimated_ttl_cost_cents(task.ttl_seconds, hourly)
+        total = total + task_cents
+    }
+    total
+}
+
+/// Builds the initial persisted `BatchRunRecord` anchored to one shared `base_commit`,
+/// assigning each task its scheduled wave index in `"queued"` state and marking the
+/// batch `"planned"`.
+pub fn build_initial_batch_record(
+    manifest: poseidon.types.BatchManifest,
+    git_info: poseidon.types.GitPlanInfo,
+    source_mode: str,
+    waves: Vec<Vec<str>>,
+    eff_concurrency: u64,
+    base_hour_cents: u64,
+) -> poseidon.types.BatchRunRecord needs { std.sys.Clock } {
+    let now = poseidon.util.now_rfc3339()
+    let batch_id = poseidon.util.short_id("bt", "${manifest.name}:${git_info.base_commit}")
+    let resolved_base_ref = if git_info.base_ref.trim().is_empty() {
+        manifest.base_ref.clone()
+    } else {
+        git_info.base_ref.clone()
+    }
+    let resolved_source_mode = if !source_mode.trim().is_empty() {
+        source_mode.trim()
+    } else if !manifest.source_mode.trim().is_empty() {
+        manifest.source_mode.trim()
+    } else {
+        "bundle"
+    }
+    let capped_concurrency = if eff_concurrency < 1 { 1 } else { eff_concurrency }
+
+    let statuses: Vec<poseidon.types.BatchTaskStatus> = []
+    for w_idx in 0..waves.len() {
+        for tid in waves[w_idx] {
+            let task_name = match find_task_spec(manifest, tid) {
+                .Some(spec) => if spec.name.trim().is_empty() {
+                    spec.id.clone()
+                } else {
+                    spec.name.clone()
+                },
+                .None => tid.clone(),
+            }
+            statuses.push(poseidon.types.BatchTaskStatus {
+                task_id: tid.clone(),
+                name: task_name,
+                wave: w_idx,
+                state: "queued",
+                session_id: "",
+                vm_id: "",
+                exported_ref: "",
+                error: "",
+            })
+        }
+    }
+
+    poseidon.types.BatchRunRecord {
+        batch_id,
+        name: manifest.name.clone(),
+        repo_root: git_info.repo_root.clone(),
+        base_ref: resolved_base_ref,
+        base_commit: git_info.base_commit.clone(),
+        source_mode: resolved_source_mode,
+        max_concurrency: capped_concurrency,
+        waves: waves.clone(),
+        tasks: statuses,
+        status: "planned",
+        estimated_max_cents: estimate_batch_max_cents(manifest, base_hour_cents),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+/// Looks up a task specification inside `manifest` by exact `task_id`.
+pub fn find_task_spec(
+    manifest: poseidon.types.BatchManifest,
+    task_id: str,
+) -> Option<poseidon.types.BatchTaskSpec> {
+    if task_id.is_empty() {
+        return .None
+    }
+    for task in manifest.tasks {
+        if task.id == task_id {
+            return .Some(task.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `.Some(dep_id)` if any dependency of `spec` has state `"failed"` or
+/// `"blocked"`, allowing downstream tasks to be marked `"blocked"` before any VM
+/// is provisioned.
+pub fn has_failed_dependency(
+    spec: poseidon.types.BatchTaskSpec,
+    statuses: Vec<poseidon.types.BatchTaskStatus>,
+) -> Option<str> {
+    for dep_id in spec.depends_on {
+        for st in statuses {
+            if st.task_id == dep_id && (st.state == "failed" || st.state == "blocked") {
+                return .Some(dep_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Updates a task's live status fields in `rec` and recomputes `rec.status`.
+/// Non-empty `session_id`, `vm_id`, and `exported_ref` overwrite previous values while
+/// empty strings preserve already-recorded identifiers.
+pub fn update_task_status(
+    mut rec: poseidon.types.BatchRunRecord,
+    task_id: str,
+    state: str,
+    session_id: str,
+    vm_id: str,
+    exported_ref: str,
+    error: str,
+) {
+    let found: bool = false
+    for i in 0..rec.tasks.len() {
+        if rec.tasks[i].task_id == task_id {
+            if !state.is_empty() {
+                rec.tasks[i].state = state.clone()
+            }
+            if !session_id.is_empty() {
+                rec.tasks[i].session_id = session_id.clone()
+            }
+            if !vm_id.is_empty() {
+                rec.tasks[i].vm_id = vm_id.clone()
+            }
+            if !exported_ref.is_empty() {
+                rec.tasks[i].exported_ref = exported_ref.clone()
+            }
+            rec.tasks[i].error = error.clone()
+            found = true
+            break
+        }
+    }
+    if found {
+        rec.status = summarize_batch_status(rec)
+    }
+}
+
+/// Summarizes overall batch run status from individual task states:
+/// - `"completed"` if all tasks completed
+/// - `"failed"` if any task failed/blocked and none are queued/running
+/// - `"running"` if any task is running/queued
+/// - `"planned"` otherwise
+pub fn summarize_batch_status(rec: poseidon.types.BatchRunRecord) -> str {
+    if rec.tasks.is_empty() {
+        return "planned"
+    }
+    let completed: u64 = 0
+    let failed_or_blocked: u64 = 0
+    let active_or_queued: u64 = 0
+    for t in rec.tasks {
+        if t.state == "completed" {
+            completed = completed + 1
+        } else if t.state == "failed" || t.state == "blocked" {
+            failed_or_blocked = failed_or_blocked + 1
+        } else if t.state == "running" || t.state == "queued" {
+            active_or_queued = active_or_queued + 1
+        }
+    }
+    if completed == rec.tasks.len() {
+        return "completed"
+    }
+    if failed_or_blocked > 0 && active_or_queued == 0 {
+        return "failed"
+    }
+    if active_or_queued > 0 {
+        return "running"
+    }
+    "planned"
+}
+
+priv fn contains_u64(items: Vec<u64>, target: u64) -> bool {
+    for x in items {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid path",
+        .Other { code } => "os error $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+    }
+}

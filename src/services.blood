@@ -23,6 +23,9 @@ pub service ProviderService {
     fn vm_usage_cents(vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError }
     fn host_port(vm_id: str, port: u64, is_public: bool, title: str) -> str fails { poseidon.types.PoseidonError }
     fn forward_command(vm_id: str, local_port: u64, remote_port: u64) -> Vec<str>
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError }
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError }
+    fn delete_snapshot(snap_name: str) fails { poseidon.types.PoseidonError }
 }
 
 /// Validates that a provider satisfies all guarantees requested by an operation
@@ -44,6 +47,9 @@ pub fn enforce_capabilities(
     }
     if req.need_labels && !caps.supports_labels {
         missing.push("supportsLabels")
+    }
+    if req.need_snapshots && !caps.supports_snapshots {
+        missing.push("supportsSnapshots")
     }
     if req.need_preview_host && !caps.supports_preview_host {
         missing.push("supportsPreviewHost")

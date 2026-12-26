@@ -1,0 +1,65 @@
+name: Poseidon CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux:
+    name: Blood Check, Test & Release Build (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.23
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Configure git identity for workspace tests
+        run: |
+          git config --global user.email "ci@poseidon.local"
+          git config --global user.name "Poseidon CI"
+      - name: Check, Test, and Build native binary
+        run: |
+          blood --version
+          blood check
+          blood test
+          mkdir -p target
+          blood build poseidon.main -o target/poseidon
+          ./target/poseidon --version --json
+          ./target/poseidon --help --no-color > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poseidon-linux-x86_64
+          path: target/poseidon
+
+  windows:
+    name: Blood Check, Test & Release Build (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          eol: lf
+      - name: Install Blood v0.0.23
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.ps1" -OutFile "$env:TEMP\install-blood.ps1"
+          pwsh -File "$env:TEMP\install-blood.ps1" -Version 0.0.23 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Configure git identity for workspace tests
+        shell: pwsh
+        run: |
+          git config --global user.email "ci@poseidon.local"
+          git config --global user.name "Poseidon CI"
+      - name: Build & Test via scripts/build.ps1
+        shell: pwsh
+        run: |
+          pwsh -File scripts/build.ps1 -SkipLint
+          .\target\poseidon.exe --version --json
+          .\target\poseidon.exe --help --no-color | Out-Null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poseidon-windows-x86_64
+          path: target/poseidon.exe

@@ -57,6 +57,17 @@ priv layer StoppedVmGuardProvider: poseidon.services.ProviderService {
     fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (5400, 6) }
     fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
     fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_stub",
+            name: snap_name.clone(),
+            provider: "mock",
+            source_vm_id: vm_id.clone(),
+            exact,
+        }
+    }
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } { "bsh_stub_$snap_name" }
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } { () }
 }
 
 /// Mock provider simulating a running Linux VM with T3 CLI and live probe output.
@@ -122,6 +133,17 @@ priv layer LiveMockProvider: poseidon.services.ProviderService {
     fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (3600, 8) }
     fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
     fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_stub",
+            name: snap_name.clone(),
+            provider: "mock",
+            source_vm_id: vm_id.clone(),
+            exact,
+        }
+    }
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } { "bsh_stub_$snap_name" }
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } { () }
 }
 
 /// Mock provider simulating transport errors / timeouts during `send_remote_message`.
@@ -153,6 +175,17 @@ priv layer TransportDropProvider: poseidon.services.ProviderService {
     fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } { (0, 0) }
     fn host_port(_vm_id: str, _port: u64, _is_public: bool, _title: str) -> str fails { poseidon.types.PoseidonError } { "" }
     fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_stub",
+            name: snap_name.clone(),
+            provider: "mock",
+            source_vm_id: vm_id.clone(),
+            exact,
+        }
+    }
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } { "bsh_stub_$snap_name" }
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } { () }
 }
 
 test "parse_t3_version extracts semver variants and rejects empty or invalid strings" {

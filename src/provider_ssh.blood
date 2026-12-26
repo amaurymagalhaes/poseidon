@@ -1,0 +1,1036 @@
+/// Portable OpenSSH sandbox provider adapter for Poseidon (Stage 4 portability).
+/// Runs isolated worktree environments on any Linux VPS, bare-metal server, or
+/// Tailscale node over standard OpenSSH (`ssh`, `scp`, and loopback-only `ssh -N -L`).
+/// Explicitly declares its capability matrix (`preserves_disk: true`,
+/// `supports_private_tunnel: true`, `supports_labels: true`, `supports_ttl: false`,
+/// `supports_snapshots: false`, `supports_preview_host: false`).
+namespace poseidon.provider.ssh
+
+/// Default remote SSH login user when `POSEIDON_SSH_USER` is unset.
+pub const DEFAULT_SSH_USER: str = "user"
+
+/// Default remote SSH TCP port when `POSEIDON_SSH_PORT` is unset.
+pub const DEFAULT_SSH_PORT: u64 = 22
+
+/// Default remote workspace root directory when `POSEIDON_SSH_ROOT` is unset.
+pub const DEFAULT_SSH_ROOT: str = "/home/user/.poseidon-vms"
+
+/// Connection and workspace root configuration for the OpenSSH sandbox provider.
+@derive(Eq, Show)
+pub struct SshConfig {
+    pub host: str
+    pub user: str = "user"
+    pub port: u64 = 22
+    pub key_file: str = ""
+    pub root_dir: str = "/home/user/.poseidon-vms"
+}
+
+/// Capability matrix declared by the OpenSSH provider before resource allocation.
+pub fn ssh_capabilities() -> poseidon.types.ProviderCapabilities {
+    poseidon.types.ProviderCapabilities {
+        preserves_disk: true,
+        supports_ttl: false,
+        supports_private_tunnel: true,
+        supports_labels: true,
+        supports_snapshots: false,
+        supports_metrics_exec: true,
+        supports_preview_host: false,
+        supports_no_env: true,
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_safe_ssh_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with("-") { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_ssh_user(user: str) -> bool {
+    if user.is_empty() || user.len() > 64 { return false }
+    if user.starts_with("-") { return false }
+    for i in 0..user.len() {
+        let b = user.byte(i)
+        let ok = is_ascii_alnum(b) || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let n = path.len()
+    loop (end: u64 = n) {
+        if end <= 1 {
+            let sub: view str = path[0..end]
+            break sub.to_owned()
+        }
+        if path.byte(end - 1) == '/' {
+            continue(end - 1)
+        }
+        let sub: view str = path[0..end]
+        break sub.to_owned()
+    }
+}
+
+priv fn is_safe_ssh_root(root_dir: str) -> bool {
+    if root_dir.is_empty() || root_dir.len() > 256 { return false }
+    if root_dir == "/" || root_dir.starts_with("-") || root_dir.contains("..") { return false }
+    for i in 0..root_dir.len() {
+        let b = root_dir.byte(i)
+        let ok = is_ascii_alnum(b) || b == '/' || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_key_file(key_file: str) -> bool {
+    if key_file.is_empty() { return true }
+    if key_file.len() > 512 || key_file.starts_with("-") { return false }
+    for i in 0..key_file.len() {
+        let b = key_file.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        let forbidden = b == ';' || b == '&' || b == '|' || b == '$' || b == '`'
+            || b == '\'' || b == '"' || b == '<' || b == '>' || b == '*'
+            || b == '?' || b == '!' || b == '(' || b == ')' || b == '{' || b == '}'
+        if forbidden { return false }
+    }
+    true
+}
+
+/// Validates and normalizes an `SshConfig`, rejecting option injection (`-...`),
+/// path traversal (`..`), and shell metacharacters across host, user, root, and key.
+pub fn validate_ssh_config(cfg: SshConfig) -> SshConfig fails { poseidon.types.PoseidonError } {
+    let host = cfg.host.trim()
+    if host.is_empty() {
+        fail poseidon.types.err_intervention(
+            "ssh_host_required",
+            "POSEIDON_SSH_HOST is required for the ssh provider",
+            "set POSEIDON_SSH_HOST=<hostname-or-ip> and retry",
+        )
+    }
+    if !is_safe_ssh_host(host) {
+        fail poseidon.types.err_fail(
+            "invalid_ssh_config",
+            "invalid SSH host (must not start with '-' or contain shell metacharacters): $host",
+        )
+    }
+
+    let user = cfg.user.trim()
+    if !is_safe_ssh_user(user) {
+        fail poseidon.types.err_fail(
+            "invalid_ssh_config",
+            "invalid SSH user (must not start with '-' or contain shell metacharacters): $user",
+        )
+    }
+
+    if cfg.port == 0 || cfg.port > 65535 {
+        fail poseidon.types.err_fail(
+            "invalid_ssh_config",
+            "invalid SSH port (expected 1..65535): ${cfg.port}",
+        )
+    }
+
+    let key_file = cfg.key_file.trim()
+    if !is_safe_key_file(key_file) {
+        fail poseidon.types.err_fail(
+            "invalid_ssh_config",
+            "invalid SSH key file path (must not start with '-' or contain shell metacharacters)",
+        )
+    }
+
+    let root_dir = trim_trailing_slashes(cfg.root_dir.trim())
+    if !is_safe_ssh_root(root_dir) {
+        fail poseidon.types.err_fail(
+            "invalid_ssh_config",
+            "invalid SSH root directory (must not start with '-', be '/', contain '..', or contain shell metacharacters): $root_dir",
+        )
+    }
+
+    SshConfig {
+        host,
+        user,
+        port: cfg.port,
+        key_file,
+        root_dir,
+    }
+}
+
+/// Reads and validates `SshConfig` from `POSEIDON_SSH_*` environment variables.
+/// Fails with `EXIT_INTERVENTION` (`ssh_host_required`) when `POSEIDON_SSH_HOST` is unset.
+pub fn ssh_config_from_env() -> SshConfig needs { std.sys.Env } fails { poseidon.types.PoseidonError } {
+    let raw_host = match std.sys.Env.var("POSEIDON_SSH_HOST") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if raw_host.is_empty() {
+        fail poseidon.types.err_intervention(
+            "ssh_host_required",
+            "POSEIDON_SSH_HOST is not set",
+            "set POSEIDON_SSH_HOST=<hostname-or-ip> (and optionally POSEIDON_SSH_USER, POSEIDON_SSH_PORT, POSEIDON_SSH_KEY, POSEIDON_SSH_ROOT)",
+        )
+    }
+
+    let user = match std.sys.Env.var("POSEIDON_SSH_USER") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { DEFAULT_SSH_USER.clone() } else { t }
+        },
+        .None => DEFAULT_SSH_USER.clone(),
+    }
+
+    let port: u64 = match std.sys.Env.var("POSEIDON_SSH_PORT") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() {
+                DEFAULT_SSH_PORT
+            } else {
+                std.num.parse_u64(t) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail poseidon.types.err_fail(
+                        "invalid_ssh_config",
+                        "invalid POSEIDON_SSH_PORT value: $t",
+                    ),
+                }
+            }
+        },
+        .None => DEFAULT_SSH_PORT,
+    }
+
+    let key_file = match std.sys.Env.var("POSEIDON_SSH_KEY") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+
+    let root_dir = match std.sys.Env.var("POSEIDON_SSH_ROOT") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { DEFAULT_SSH_ROOT.clone() } else { t }
+        },
+        .None => DEFAULT_SSH_ROOT.clone(),
+    }
+
+    validate_ssh_config(SshConfig {
+        host: raw_host,
+        user,
+        port,
+        key_file,
+        root_dir,
+    })?
+}
+
+/// Builds the canonical OpenSSH base argument vector (excluding the `ssh` binary name).
+/// Includes `-o BatchMode=yes`, `-o StrictHostKeyChecking=accept-new`,
+/// `-o ConnectTimeout=10`, `-p <port>`, optional `-i <key_file>`, `--`, and `<user>@<host>`.
+pub fn build_ssh_base_args(cfg: SshConfig) -> Vec<str> {
+    let args: Vec<str> = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        "${cfg.port}",
+    ]
+    if !cfg.key_file.is_empty() {
+        args.push("-i")
+        args.push(cfg.key_file.clone())
+    }
+    args.push("--")
+    args.push("${cfg.user}@${cfg.host}")
+    args
+}
+
+/// Builds a loopback-only OpenSSH local port-forwarding command:
+/// `ssh -N -L 127.0.0.1:<local_port>:127.0.0.1:<remote_port> ...`
+pub fn build_ssh_forward_command(cfg: SshConfig, local_port: u64, remote_port: u64) -> Vec<str> {
+    let args: Vec<str> = [
+        "ssh",
+        "-N",
+        "-L",
+        "127.0.0.1:${local_port}:127.0.0.1:${remote_port}",
+        "-o",
+        "ExitOnForwardFailure=yes",
+    ]
+    for a in build_ssh_base_args(cfg) {
+        args.push(a.clone())
+    }
+    args
+}
+
+/// Builds the canonical `scp` base argument vector (excluding the `scp` binary name).
+/// Uses `-P <port>`, optional `-i <key_file>`, non-interactive options, and `--`.
+pub fn build_scp_base_args(cfg: SshConfig) -> Vec<str> {
+    let args: Vec<str> = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=10",
+        "-P",
+        "${cfg.port}",
+    ]
+    if !cfg.key_file.is_empty() {
+        args.push("-i")
+        args.push(cfg.key_file.clone())
+    }
+    args.push("--")
+    args
+}
+
+priv fn format_scp_remote(cfg: SshConfig, remote_path: str) -> str {
+    if cfg.host.contains(":") {
+        "${cfg.user}@[${cfg.host}]:${remote_path}"
+    } else {
+        "${cfg.user}@${cfg.host}:${remote_path}"
+    }
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn str_field(obj: std.json.Value, key: str, fallback: str) -> str {
+    opt_str_field(obj, key) ?? fallback.clone()
+}
+
+priv fn u64_field(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_i64() is .Some(n) {
+        return if n < 0 { 0 } else { n.to_u64() }
+    }
+    fallback
+}
+
+priv fn bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn parse_labels_value(v: std.json.Value) -> Map<str, str> {
+    match v {
+        .Object { keys, values } => {
+            let out: Map<str, str> = Map.new()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                let val = values.get(i)
+                match val {
+                    .Str { value } => out.insert(k.clone(), value.clone()),
+                    .Bool { value } => out.insert(k.clone(), if value { "true" } else { "false" }),
+                    .Number { value } => out.insert(k.clone(), value.text.clone()),
+                    .Null | .List { .. } | .Object { .. } => (),
+                }
+            }
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Map.new(),
+    }
+}
+
+priv fn parse_ssh_vm_value(obj: std.json.Value) -> Option<poseidon.types.RemoteVm> {
+    if !obj.is_object() { return .None }
+    let id = str_field(obj, "id", "").trim()
+    if id.is_empty() { return .None }
+
+    let raw_provider = str_field(obj, "provider", "ssh").trim()
+    let provider = if raw_provider.is_empty() { "ssh" } else { raw_provider }
+    let name = str_field(obj, "name", id)
+    let state = str_field(obj, "state", "running")
+    let health = str_field(obj, "health", "ok")
+    let vm_type = if opt_str_field(obj, "vmType") is .Some(t) {
+        t
+    } else {
+        str_field(obj, "vm_type", "ssh-host")
+    }
+    let vcpu = u64_field(obj, "vcpu", 0)
+    let memory_gb = if obj.get_view("memoryGb") is .Some(_) {
+        u64_field(obj, "memoryGb", 0)
+    } else if obj.get_view("memoryGB") is .Some(_) {
+        u64_field(obj, "memoryGB", 0)
+    } else {
+        u64_field(obj, "memory_gb", 0)
+    }
+    let billing_multiplier = u64_field(obj, "billingMultiplier", 0)
+    let created_at = str_field(obj, "createdAt", "")
+    let updated_at = str_field(obj, "updatedAt", "")
+    let stopped_at = str_field(obj, "stoppedAt", "")
+    let ttl_seconds: Option<u64> = if obj.get_view("ttlSeconds") is .Some(tv) {
+        tv.as_u64()
+    } else {
+        .None
+    }
+    let ssh_endpoint = str_field(obj, "sshEndpoint", "")
+    let url = str_field(obj, "url", "")
+    let environment = str_field(obj, "environment", "")
+    let team_id = str_field(obj, "teamId", "")
+    let team_name = str_field(obj, "teamName", "")
+    let snapshot_available = bool_field(obj, "snapshotAvailable", false)
+    let labels = if obj.get_view("labels") is .Some(lv) {
+        parse_labels_value(lv)
+    } else {
+        Map.new()
+    }
+
+    .Some(poseidon.types.RemoteVm {
+        id,
+        provider,
+        name,
+        state,
+        health,
+        vm_type,
+        vcpu,
+        memory_gb,
+        billing_multiplier,
+        created_at,
+        updated_at,
+        stopped_at,
+        ttl_seconds,
+        ssh_endpoint,
+        url,
+        environment,
+        team_id,
+        team_name,
+        snapshot_available,
+        labels,
+    })
+}
+
+priv fn parse_ssh_vm_line(line: str) -> Option<poseidon.types.RemoteVm> {
+    let lt = line.trim()
+    if lt.is_empty() { return .None }
+    let decoded: Option<poseidon.types.RemoteVm> = try {
+        .Some(std.json.decode<poseidon.types.RemoteVm>(lt)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if decoded is .Some(vm) {
+        if vm.id.trim().is_empty() { return .None }
+        if vm.provider.trim().is_empty() {
+            vm.provider = "ssh"
+        }
+        return .Some(vm)
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(lt)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(val) = parsed else { return .None }
+    parse_ssh_vm_value(val)
+}
+
+/// Parses newline-delimited JSON metadata records stored in `<root_dir>/*/poseidon-vm.json`
+/// on the remote SSH host. Blank or corrupt lines are skipped safely.
+pub fn parse_ssh_vm_list_json(jsonl_text: str) -> Vec<poseidon.types.RemoteVm> {
+    let trimmed = jsonl_text.trim()
+    let out: Vec<poseidon.types.RemoteVm> = []
+    if trimmed.is_empty() { return out }
+
+    if trimmed.starts_with("[") {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(arr) {
+            if arr.is_array() {
+                let n = arr.len()
+                for i in 0..n {
+                    if arr.at_view(i) is .Some(item) {
+                        if parse_ssh_vm_value(item) is .Some(vm) {
+                            out.push(vm)
+                        }
+                    }
+                }
+                return out
+            }
+        }
+    }
+
+    let lines = trimmed.lines()
+    for line in lines {
+        if parse_ssh_vm_line(line) is .Some(vm) {
+            out.push(vm)
+        }
+    }
+    out
+}
+
+/// Strictly selects a remote SSH VM whose `labels` map contains `key == val`.
+/// Never hijacks an unlabeled or mismatched VM.
+pub fn select_vm_by_label(
+    vms: Vec<poseidon.types.RemoteVm>,
+    key: str,
+    val: str,
+) -> Option<poseidon.types.RemoteVm> {
+    for vm in vms {
+        if vm.labels.get_view(key) is .Some(v) {
+            if v == val {
+                return .Some(vm.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn validate_vm_id(vm_id: str) fails { poseidon.types.PoseidonError } {
+    if !poseidon.util.is_safe_session_id(vm_id) {
+        fail poseidon.types.err_fail(
+            "invalid_vm_id",
+            "unsafe SSH VM id rejected: $vm_id",
+        )
+    }
+}
+
+priv fn validate_transfer_path(path: str, label: str) fails { poseidon.types.PoseidonError } {
+    if path.is_empty() {
+        fail poseidon.types.err_fail("invalid_path", "$label path cannot be empty")
+    }
+    if path.starts_with("-") {
+        fail poseidon.types.err_fail("invalid_path", "$label path cannot start with '-': $path")
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail poseidon.types.err_fail("invalid_path", "$label path contains control characters")
+        }
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + ('a' - 'A'))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn ssh_error_from_output(op: str, out: std.sys.Output) -> poseidon.types.PoseidonError {
+    let code = exit_code_of(out.status)
+    let err_t = out.stderr.trim()
+    let raw = if !err_t.is_empty() { err_t } else { out.stdout.trim() }
+    let detail = poseidon.util.truncate_utf8(raw, 400)
+    let lower = to_ascii_lower(detail)
+    if lower.contains("permission denied")
+        || lower.contains("publickey")
+        || lower.contains("host key verification failed")
+    {
+        return poseidon.types.err_intervention(
+            "ssh_auth_failed",
+            "ssh $op failed: $detail",
+            "verify SSH key permissions, authorized_keys, and host key",
+        )
+    }
+    if lower.contains("connection refused")
+        || lower.contains("could not resolve hostname")
+        || lower.contains("no route to host")
+        || lower.contains("operation timed out")
+        || lower.contains("connection timed out")
+    {
+        return poseidon.types.err_retryable(
+            "ssh_unreachable",
+            "ssh $op failed: $detail",
+            "verify POSEIDON_SSH_HOST connectivity and remote sshd status",
+        )
+    }
+    poseidon.types.err_fail("ssh_command_failed", "ssh $op failed (exit $code): $detail")
+}
+
+priv fn run_prog_raw(
+    program: str,
+    args: Vec<str>,
+    timeout_secs: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_secs > 0 {
+        std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail poseidon.types.err_intervention(
+                "ssh_not_found",
+                "$program CLI executable not found on PATH",
+                "install OpenSSH client",
+            ),
+            .TimedOut => fail poseidon.types.err_timeout(
+                "ssh_timeout",
+                "$program command timed out after ${timeout_secs}s",
+                "verify SSH host connectivity and retry",
+            ),
+            _ => fail poseidon.types.err_retryable(
+                "ssh_io_error",
+                "failed to execute $program CLI ($path)",
+                "verify OpenSSH installation and retry",
+            ),
+        },
+    }
+    if out.timed_out {
+        fail poseidon.types.err_timeout(
+            "ssh_timeout",
+            "$program command timed out after ${timeout_secs}s",
+            "verify SSH host connectivity and retry",
+        )
+    }
+    out
+}
+
+priv fn run_ssh_remote(
+    cfg: SshConfig,
+    script: str,
+    timeout_secs: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let args = build_ssh_base_args(cfg)
+    args.push("sh -c ${poseidon.util.sh_quote(script)}")
+    run_prog_raw("ssh", args, timeout_secs)?
+}
+
+priv fn list_ssh_vms(
+    cfg: SshConfig,
+) -> Vec<poseidon.types.RemoteVm> needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    let q_root = poseidon.util.sh_quote(cfg.root_dir)
+    let script = "if [ -d ${q_root} ]; then for f in ${q_root}/*/poseidon-vm.json; do if [ -f \"$$f\" ]; then tr '\\r\\n' '  ' < \"$$f\"; printf '\\n'; fi; done; fi"
+    let out = run_ssh_remote(cfg, script, 30)?
+    if exit_code_of(out.status) != 0 {
+        fail ssh_error_from_output("list", out)
+    }
+    parse_ssh_vm_list_json(out.stdout)
+}
+
+priv fn fetch_ssh_vm(
+    cfg: SshConfig,
+    vm_id: str,
+) -> poseidon.types.RemoteVm needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    validate_vm_id(vm_id)?
+    let meta_path = "${cfg.root_dir}/${vm_id}/poseidon-vm.json"
+    let q_meta = poseidon.util.sh_quote(meta_path)
+    let script = "if [ ! -f ${q_meta} ]; then exit 44; fi; tr '\\r\\n' '  ' < ${q_meta}; printf '\\n'"
+    let out = run_ssh_remote(cfg, script, 20)?
+    let code = exit_code_of(out.status)
+    if code == 44 {
+        fail poseidon.types.err_fail("vm_not_found", "ssh VM not found: $vm_id")
+    }
+    if code != 0 {
+        fail ssh_error_from_output("get_vm", out)
+    }
+    let parsed = parse_ssh_vm_list_json(out.stdout)
+    if parsed.is_empty() {
+        fail poseidon.types.err_fail("ssh_parse_error", "corrupt poseidon-vm.json for ssh VM: $vm_id")
+    }
+    parsed[0].clone()
+}
+
+priv fn write_remote_vm_meta(
+    cfg: SshConfig,
+    vm: poseidon.types.RemoteVm,
+) needs { std.sys.Process } fails { poseidon.types.PoseidonError } {
+    validate_vm_id(vm.id)?
+    let encoded = std.json.encode(vm)
+    let vm_dir = "${cfg.root_dir}/${vm.id}"
+    let ws_dir = "${vm_dir}/workspace"
+    let meta_path = "${vm_dir}/poseidon-vm.json"
+    let tmp_path = "${vm_dir}/poseidon-vm.json.tmp"
+    let script = "mkdir -p ${poseidon.util.sh_quote(ws_dir)} && printf '%s\\n' ${poseidon.util.sh_quote(encoded)} > ${poseidon.util.sh_quote(tmp_path)} && mv ${poseidon.util.sh_quote(tmp_path)} ${poseidon.util.sh_quote(meta_path)}"
+    let out = run_ssh_remote(cfg, script, 30)?
+    if exit_code_of(out.status) != 0 {
+        fail ssh_error_from_output("write_metadata", out)
+    }
+}
+
+/// Live OpenSSH provider implementing all 21 methods of `poseidon.services.ProviderService`.
+pub layer SshProvider: poseidon.services.ProviderService needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn provider_name() -> str {
+        "ssh"
+    }
+
+    fn capabilities() -> poseidon.types.ProviderCapabilities {
+        ssh_capabilities()
+    }
+
+    fn check_ready() -> poseidon.types.DoctorCheck fails { poseidon.types.PoseidonError } {
+        let ver_out = try { run_prog_raw("ssh", ["-V"], 15)? } catch {
+            poseidon.types.PoseidonError { code, message, .. } => {
+                if code == "ssh_not_found" {
+                    return poseidon.types.DoctorCheck {
+                        name: "provider:ssh",
+                        status: "error",
+                        detail: "ssh CLI not found on PATH",
+                        version: "",
+                        hint: "install OpenSSH client",
+                    }
+                }
+                return poseidon.types.DoctorCheck {
+                    name: "provider:ssh",
+                    status: "error",
+                    detail: message,
+                    version: "",
+                    hint: "verify OpenSSH client installation",
+                }
+            }
+        }
+        let ver_raw = if !ver_out.stderr.trim().is_empty() {
+            ver_out.stderr.trim()
+        } else {
+            ver_out.stdout.trim()
+        }
+        let ver_lines = ver_raw.lines()
+        let version = if ver_lines.is_empty() { "unknown" } else { ver_lines[0].trim() }
+
+        let cfg = try { ssh_config_from_env()? } catch {
+            poseidon.types.PoseidonError { message, next_action, .. } => {
+                return poseidon.types.DoctorCheck {
+                    name: "provider:ssh",
+                    status: "warn",
+                    detail: message,
+                    version,
+                    hint: if next_action.is_empty() {
+                        "set POSEIDON_SSH_HOST to target your SSH host"
+                    } else {
+                        next_action
+                    },
+                }
+            }
+        }
+
+        let probe_out = try { run_ssh_remote(cfg, "echo ok", 15)? } catch {
+            poseidon.types.PoseidonError { message, next_action, .. } => {
+                return poseidon.types.DoctorCheck {
+                    name: "provider:ssh",
+                    status: "warn",
+                    detail: "ssh host ${cfg.user}@${cfg.host}:${cfg.port} check failed: $message",
+                    version,
+                    hint: if next_action.is_empty() {
+                        "verify SSH key authentication and host reachability"
+                    } else {
+                        next_action
+                    },
+                }
+            }
+        }
+        if exit_code_of(probe_out.status) != 0 {
+            let err_detail = poseidon.util.truncate_utf8(
+                if !probe_out.stderr.trim().is_empty() { probe_out.stderr.trim() } else { probe_out.stdout.trim() },
+                200,
+            )
+            return poseidon.types.DoctorCheck {
+                name: "provider:ssh",
+                status: "warn",
+                detail: "ssh host ${cfg.user}@${cfg.host}:${cfg.port} unreachable: $err_detail",
+                version,
+                hint: "verify BatchMode SSH key auth and remote sshd",
+            }
+        }
+
+        poseidon.types.DoctorCheck {
+            name: "provider:ssh",
+            status: "ok",
+            detail: "ssh host ${cfg.user}@${cfg.host}:${cfg.port} ready (root ${cfg.root_dir})",
+            version,
+            hint: "",
+        }
+    }
+
+    fn account_limits() -> poseidon.types.AccountLimits fails { poseidon.types.PoseidonError } {
+        let active: u64 = 0
+        let cfg_opt: Option<SshConfig> = try { .Some(ssh_config_from_env()?) } catch {
+            poseidon.types.PoseidonError { .. } => .None,
+        }
+        if cfg_opt is .Some(cfg) {
+            let vms_opt: Option<Vec<poseidon.types.RemoteVm>> = try { .Some(list_ssh_vms(cfg)?) } catch {
+                poseidon.types.PoseidonError { .. } => .None,
+            }
+            if vms_opt is .Some(vms) {
+                for vm in vms {
+                    if vm.state == "running" {
+                        active = active + 1
+                    }
+                }
+            }
+        }
+        poseidon.types.AccountLimits {
+            provider: "ssh",
+            active_sandboxes: active,
+            max_active_sandboxes: 0,
+            can_start: true,
+            blocked_reason: "",
+            credit_balance_cents: 0,
+            credit_balance_hours_tenths: 0,
+            vm_hour_cents: 0,
+            starts_today_used: 0,
+            starts_today_limit: 0,
+            account_plan: "self-hosted",
+        }
+    }
+
+    fn list_vms() -> Vec<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let cfg = ssh_config_from_env()?
+        list_ssh_vms(cfg)?
+    }
+
+    fn find_by_label(key: str, val: str) -> Option<poseidon.types.RemoteVm> fails { poseidon.types.PoseidonError } {
+        let cfg = ssh_config_from_env()?
+        let vms = list_ssh_vms(cfg)?
+        select_vm_by_label(vms, key, val)
+    }
+
+    fn get_vm(vm_id: str) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        let cfg = ssh_config_from_env()?
+        fetch_ssh_vm(cfg, vm_id)?
+    }
+
+    fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        if !req.from_snapshot.is_empty() {
+            fail poseidon.types.err_conflict(
+                "capability_missing",
+                "provider 'ssh' does not support snapshot restores (supportsSnapshots=false)",
+                "use the 'boat' provider or omit --from",
+            )
+        }
+        let cfg = ssh_config_from_env()?
+        let vm_id = poseidon.util.short_id("ssh", "${req.session_id}:${req.name}")
+        let labels: Map<str, str> = Map.new()
+        req.labels.for_each({ k, v =>
+            labels.insert(k.clone(), v.clone())
+        })
+        labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+        if !req.session_id.is_empty() {
+            labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+        }
+        let now = poseidon.util.now_rfc3339()
+        let vm = poseidon.types.RemoteVm {
+            id: vm_id,
+            provider: "ssh",
+            name: req.name.clone(),
+            state: "running",
+            health: "ok",
+            vm_type: if req.vm_type.is_empty() { "ssh-host" } else { req.vm_type.clone() },
+            vcpu: 0,
+            memory_gb: 0,
+            billing_multiplier: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            stopped_at: "",
+            ttl_seconds: .None,
+            ssh_endpoint: "ssh://${cfg.user}@${cfg.host}:${cfg.port}",
+            url: "",
+            environment: req.environment.clone(),
+            team_id: "",
+            team_name: cfg.host.clone(),
+            snapshot_available: false,
+            labels,
+        }
+        write_remote_vm_meta(cfg, vm)?
+        vm
+    }
+
+    fn exec_vm(
+        vm_id: str,
+        command: str,
+        cwd: str,
+        timeout_secs: u64,
+    ) -> poseidon.types.ExecResult fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        let cfg = ssh_config_from_env()?
+        let inner = if !cwd.is_empty() {
+            "cd ${poseidon.util.sh_quote(cwd)} && ${command}"
+        } else {
+            command.clone()
+        }
+        let cmd = std.sys.command("ssh")
+        for a in build_ssh_base_args(cfg) {
+            std.sys.arg(mut cmd, a)
+        }
+        std.sys.arg(mut cmd, "sh -c ${poseidon.util.sh_quote(inner)}")
+        if timeout_secs > 0 {
+            std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000)
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, path } => match kind {
+                .TimedOut => return poseidon.types.ExecResult {
+                    exit_code: 124,
+                    stdout: "",
+                    stderr: "ssh exec timed out after ${timeout_secs}s",
+                    timed_out: true,
+                },
+                .NotFound => fail poseidon.types.err_intervention(
+                    "ssh_not_found",
+                    "ssh CLI executable not found on PATH",
+                    "install OpenSSH client",
+                ),
+                _ => fail poseidon.types.err_retryable(
+                    "ssh_io_error",
+                    "failed to invoke ssh exec ($path)",
+                    "verify OpenSSH connectivity and retry",
+                ),
+            },
+        }
+        if out.timed_out {
+            return poseidon.types.ExecResult {
+                exit_code: 124,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                timed_out: true,
+            }
+        }
+        poseidon.types.ExecResult {
+            exit_code: exit_code_of(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            timed_out: false,
+        }
+    }
+
+    fn upload_file(vm_id: str, local_path: str, remote_path: str) fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        validate_transfer_path(local_path, "local")?
+        validate_transfer_path(remote_path, "remote")?
+        let cfg = ssh_config_from_env()?
+        let args = build_scp_base_args(cfg)
+        args.push(local_path.clone())
+        args.push(format_scp_remote(cfg, remote_path))
+        let out = run_prog_raw("scp", args, 120)?
+        if exit_code_of(out.status) != 0 {
+            fail ssh_error_from_output("scp upload", out)
+        }
+    }
+
+    fn download_file(vm_id: str, remote_path: str, local_path: str) fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        validate_transfer_path(remote_path, "remote")?
+        validate_transfer_path(local_path, "local")?
+        let cfg = ssh_config_from_env()?
+        let args = build_scp_base_args(cfg)
+        args.push(format_scp_remote(cfg, remote_path))
+        args.push(local_path.clone())
+        let out = run_prog_raw("scp", args, 120)?
+        if exit_code_of(out.status) != 0 {
+            fail ssh_error_from_output("scp download", out)
+        }
+    }
+
+    fn stop_vm(vm_id: str, _exact: bool) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        let cfg = ssh_config_from_env()?
+        let vm = fetch_ssh_vm(cfg, vm_id)?
+        let now = poseidon.util.now_rfc3339()
+        vm.state = "stopped"
+        vm.stopped_at = now.clone()
+        vm.updated_at = now
+        write_remote_vm_meta(cfg, vm)?
+        vm
+    }
+
+    fn resume_vm(vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        validate_vm_id(vm_id)?
+        let cfg = ssh_config_from_env()?
+        let vm = fetch_ssh_vm(cfg, vm_id)?
+        vm.state = "running"
+        vm.stopped_at = ""
+        vm.updated_at = poseidon.util.now_rfc3339()
+        write_remote_vm_meta(cfg, vm)?
+        vm
+    }
+
+    fn extend_vm(_vm_id: str, _ttl_seconds: u64) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'ssh' does not support sandbox TTL extension (supportsTtl=false)",
+            "switch to a provider with supportsTtl such as 'boat'",
+        )
+    }
+
+    fn delete_vm(vm_id: str) fails { poseidon.types.PoseidonError } {
+        if !poseidon.util.is_safe_session_id(vm_id) {
+            fail poseidon.types.err_fail(
+                "invalid_vm_id",
+                "refusing to delete unsafe SSH VM id: $vm_id",
+            )
+        }
+        let cfg = ssh_config_from_env()?
+        let vm_dir = "${cfg.root_dir}/${vm_id}"
+        let script = "rm -rf -- ${poseidon.util.sh_quote(vm_dir)}"
+        let out = run_ssh_remote(cfg, script, 60)?
+        if exit_code_of(out.status) != 0 {
+            fail ssh_error_from_output("delete_vm", out)
+        }
+    }
+
+    fn vm_usage_cents(_vm_id: str) -> (u64, u64) fails { poseidon.types.PoseidonError } {
+        (0, 0)
+    }
+
+    fn host_port(
+        _vm_id: str,
+        _port: u64,
+        _is_public: bool,
+        _title: str,
+    ) -> str fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'ssh' does not support hosted preview URLs (supportsPreviewHost=false)",
+            "use the 'boat' provider for hosted previews or forward ports privately via SSH tunnel",
+        )
+    }
+
+    fn forward_command(_vm_id: str, local_port: u64, remote_port: u64) -> Vec<str> {
+        let cfg = try { ssh_config_from_env()? } catch {
+            poseidon.types.PoseidonError { .. } => SshConfig { host: "localhost" },
+        }
+        build_ssh_forward_command(cfg, local_port, remote_port)
+    }
+
+    fn save_snapshot(
+        _vm_id: str,
+        _snap_name: str,
+        _exact: bool,
+    ) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'ssh' does not support VM snapshots (supportsSnapshots=false)",
+            "switch to a provider with supportsSnapshots such as 'boat'",
+        )
+    }
+
+    fn share_snapshot(_snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'ssh' does not support sharing VM snapshots (supportsSnapshots=false)",
+            "switch to a provider with supportsSnapshots such as 'boat'",
+        )
+    }
+
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'ssh' does not support deleting VM snapshots (supportsSnapshots=false)",
+            "switch to a provider with supportsSnapshots such as 'boat'",
+        )
+    }
+}

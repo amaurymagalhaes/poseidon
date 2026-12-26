@@ -186,6 +186,70 @@ pub fn upsert_plan(mut idx: poseidon.types.IndexState, plan: poseidon.types.Plan
     idx.plans.push(plan.clone())
 }
 
+/// Finds a saved snapshot record by `name` or `snapshot_id`.
+pub fn find_snapshot(idx: poseidon.types.IndexState, key: str) -> Option<poseidon.types.SnapshotRecord> {
+    for s in idx.snapshots {
+        if s.name == key || s.snapshot_id == key {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or updates a saved snapshot record (replaces same `name`).
+pub fn upsert_snapshot(mut idx: poseidon.types.IndexState, snap: poseidon.types.SnapshotRecord) {
+    for existing in mut idx.snapshots {
+        if existing.name == snap.name {
+            existing = snap.clone()
+            return
+        }
+    }
+    idx.snapshots.push(snap.clone())
+}
+
+/// Removes a saved snapshot record by name; returns `true` if removed.
+pub fn delete_snapshot_record(mut idx: poseidon.types.IndexState, name: str) -> bool {
+    let kept: Vec<poseidon.types.SnapshotRecord> = []
+    let removed: bool = false
+    for s in idx.snapshots {
+        if s.name == name {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    idx.snapshots = kept
+    removed
+}
+
+/// Finds a batch DAG run by `batch_id` or latest matching `name`.
+pub fn find_batch(idx: poseidon.types.IndexState, key: str) -> Option<poseidon.types.BatchRunRecord> {
+    for b in idx.batches {
+        if b.batch_id == key {
+            return .Some(b.clone())
+        }
+    }
+    let count: u64 = idx.batches.len()
+    loop (i: u64 = count) {
+        if i == 0 { break .None }
+        if idx.batches[i - 1].name == key {
+            break .Some(idx.batches[i - 1].clone())
+        }
+        continue(i - 1)
+    }
+}
+
+/// Inserts or updates a batch DAG run record in `idx.batches`.
+pub fn upsert_batch(mut idx: poseidon.types.IndexState, rec: poseidon.types.BatchRunRecord) {
+    for existing in mut idx.batches {
+        if existing.batch_id == rec.batch_id {
+            existing = rec.clone()
+            return
+        }
+    }
+    idx.batches.push(rec.clone())
+}
+
 /// Allocates a collision-free local port in `DEFAULT_PORT_START..=DEFAULT_PORT_END`
 /// not currently reserved by any non-destroyed session.
 pub fn allocate_port(mut idx: poseidon.types.IndexState) -> u64 {

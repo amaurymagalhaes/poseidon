@@ -752,3 +752,378 @@ test "MockProvider with restricted capabilities rejects extend_vm and host_port"
         assert host_failed
     }
 }
+
+test "parse_boat_snapshot_json handles single JSON, snapshotId alias, wrapped objects, JSONL, and errors" {
+    // Direct single JSON object
+    let single = """
+    {
+      "id": "snap_01abc",
+      "name": "warm-node",
+      "createdAt": "2026-04-02T11:30:00Z",
+      "shareCode": "bsh_initial_01",
+      "exact": true,
+      "note": "node 22 preinstalled"
+    }
+    """
+    let r1 = poseidon.provider.boat.parse_boat_snapshot_json(
+        single,
+        "sbx_100",
+        "fallback-name",
+        false,
+        "2026-04-01T00:00:00Z",
+    )?
+    assert r1.snapshot_id == "snap_01abc"
+    assert r1.name == "warm-node"
+    assert r1.provider == "boat"
+    assert r1.source_vm_id == "sbx_100"
+    assert r1.share_code == "bsh_initial_01"
+    assert r1.created_at == "2026-04-02T11:30:00Z"
+    assert r1.exact == true
+    assert r1.note == "node 22 preinstalled"
+
+    // snapshotId alias with omitted name and createdAt falls back to caller arguments
+    let alias_json = "{\"snapshotId\": \"snap_alias_02\"}"
+    let r2 = poseidon.provider.boat.parse_boat_snapshot_json(
+        alias_json,
+        "sbx_200",
+        "rust-cache",
+        true,
+        "2026-04-02T12:00:00Z",
+    )?
+    assert r2.snapshot_id == "snap_alias_02"
+    assert r2.name == "rust-cache"
+    assert r2.source_vm_id == "sbx_200"
+    assert r2.created_at == "2026-04-02T12:00:00Z"
+    assert r2.exact == true
+    assert r2.share_code == ""
+
+    // Wrapped under "snapshot"
+    let wrapped = "{\"snapshot\":{\"id\":\"snap_wrap_03\",\"name\":\"wrapped-snap\",\"createdAt\":\"2026-04-03T01:00:00Z\"}}"
+    let r3 = poseidon.provider.boat.parse_boat_snapshot_json(
+        wrapped,
+        "sbx_300",
+        "ignored",
+        false,
+        "2026-04-01T00:00:00Z",
+    )?
+    assert r3.snapshot_id == "snap_wrap_03"
+    assert r3.name == "wrapped-snap"
+    assert r3.created_at == "2026-04-03T01:00:00Z"
+
+    // JSONL with progress frames and trailing status frame
+    let jsonl = "{\"event\":\"freezing\",\"percent\":20}\n{\"event\":\"uploading\",\"percent\":80}\n{\"snapshotId\":\"snap_jsonl_04\",\"name\":\"jsonl-snap\",\"shareCode\":\"bsh_jsonl_4\",\"createdAt\":\"2026-04-04T02:00:00Z\"}\n{\"event\":\"done\"}\n"
+    let r4 = poseidon.provider.boat.parse_boat_snapshot_json(
+        jsonl,
+        "sbx_400",
+        "fallback",
+        false,
+        "2026-04-01T00:00:00Z",
+    )?
+    assert r4.snapshot_id == "snap_jsonl_04"
+    assert r4.name == "jsonl-snap"
+    assert r4.share_code == "bsh_jsonl_4"
+    assert r4.created_at == "2026-04-04T02:00:00Z"
+
+    // Invalid/empty inputs fail cleanly with boat_parse_error
+    let empty_failed = try {
+        let _x = poseidon.provider.boat.parse_boat_snapshot_json("   ", "sbx_1", "n", false, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code == "boat_parse_error"
+    }
+    assert empty_failed
+
+    let bad_failed = try {
+        let _x = poseidon.provider.boat.parse_boat_snapshot_json("{\"status\":\"progress\"}", "sbx_1", "n", false, "")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code == "boat_parse_error"
+    }
+    assert bad_failed
+
+    // Verify CLI arg builder for save_snapshot
+    let args_fast = poseidon.provider.boat.build_boat_snapshot_args("sbx_1", "warm-base", false)
+    assert args_fast.len() == 4
+    assert args_fast[0] == "snapshot"
+    assert args_fast[1] == "sbx_1"
+    assert args_fast[2] == "warm-base"
+    assert args_fast[3] == "--json"
+
+    let args_exact = poseidon.provider.boat.build_boat_snapshot_args("sbx_1", "warm-exact", true)
+    assert args_exact.len() == 5
+    assert args_exact[0] == "snapshot"
+    assert args_exact[1] == "--exact"
+    assert args_exact[2] == "sbx_1"
+    assert args_exact[3] == "warm-exact"
+    assert args_exact[4] == "--json"
+}
+
+test "parse_boat_share_json extracts shareCode/code from JSON, JSONL, and plain text lines" {
+    assert poseidon.provider.boat.parse_boat_share_json("{\"code\": \"bsh_alpha_01\"}")? == "bsh_alpha_01"
+    assert poseidon.provider.boat.parse_boat_share_json("{\"shareCode\": \"bsh_beta_02\"}")? == "bsh_beta_02"
+    assert poseidon.provider.boat.parse_boat_share_json("{\"data\": {\"shareCode\": \"bsh_gamma_03\"}}")? == "bsh_gamma_03"
+    assert poseidon.provider.boat.parse_boat_share_json("{\"share\": {\"code\": \"bsh_delta_04\"}}")? == "bsh_delta_04"
+
+    let jsonl = "{\"status\":\"creating\"}\n{\"shareCode\":\"bsh_jsonl_05\"}\n"
+    assert poseidon.provider.boat.parse_boat_share_json(jsonl)? == "bsh_jsonl_05"
+
+    assert poseidon.provider.boat.parse_boat_share_json("bsh_plain_06\n")? == "bsh_plain_06"
+    assert poseidon.provider.boat.parse_boat_share_json("Snapshot shared!\nShare code: bsh_inline_07 (valid 7d)\n")? == "bsh_inline_07"
+
+    let missing_failed = try {
+        let _c = poseidon.provider.boat.parse_boat_share_json("{\"ok\": true}")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code == "boat_parse_error"
+    }
+    assert missing_failed
+
+    let plain_bad_failed = try {
+        let _c = poseidon.provider.boat.parse_boat_share_json("no share token here")?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code == "boat_parse_error"
+    }
+    assert plain_bad_failed
+}
+
+test "MockProvider supports snapshot save, replace, share, delete, and --from warm-start" {
+    let st = poseidon.provider.mock.new_mock_state()
+    defer poseidon.provider.mock.release_mock_state(move st)
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st)) } {
+        let vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_snap_1",
+            name: "builder",
+            ttl_seconds: 3600,
+        })?
+
+        // Save initial snapshot
+        let s1 = poseidon.services.ProviderService.save_snapshot(vm.id, "warm-rust", true)?
+        assert s1.snapshot_id == "snap_1"
+        assert s1.name == "warm-rust"
+        assert s1.provider == "mock"
+        assert s1.source_vm_id == vm.id
+        assert s1.exact == true
+        assert s1.share_code == ""
+
+        // Replacing an existing snapshot name updates in place
+        let s2 = poseidon.services.ProviderService.save_snapshot(vm.id, "warm-rust", false)?
+        assert s2.snapshot_id == "snap_2"
+        assert s2.name == "warm-rust"
+        assert s2.exact == false
+
+        // Share snapshot populates share_code
+        let code = poseidon.services.ProviderService.share_snapshot("warm-rust")?
+        assert code == "bsh_mock_warm-rust"
+
+        let mid = poseidon.provider.mock.snapshot_state(st)
+        assert mid.snapshots.len() == 1
+        assert mid.snapshots[0].snapshot_id == "snap_2"
+        assert mid.snapshots[0].share_code == "bsh_mock_warm-rust"
+        assert mid.call_log.contains("save_snapshot:${vm.id}:warm-rust")
+
+        // Warm-start new VMs via --from snapshot name and via share code
+        let warm1 = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_warm_1",
+            name: "worker-a",
+            from_snapshot: "warm-rust",
+        })?
+        assert warm1.state == "running"
+        assert warm1.labels.get("poseidon.from_snapshot")? == "warm-rust"
+
+        let warm2 = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_warm_2",
+            name: "worker-b",
+            from_snapshot: code,
+        })?
+        assert warm2.state == "running"
+        assert warm2.labels.get("poseidon.from_snapshot")? == "bsh_mock_warm-rust"
+
+        // Delete snapshot removes it
+        poseidon.services.ProviderService.delete_snapshot("warm-rust")?
+        let after_del = poseidon.provider.mock.snapshot_state(st)
+        assert after_del.snapshots.is_empty()
+
+        // Deleting or sharing a missing snapshot fails with snapshot_not_found
+        let del_missing = try {
+            poseidon.services.ProviderService.delete_snapshot("warm-rust")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "snapshot_not_found"
+        }
+        assert del_missing
+
+        let share_missing = try {
+            let _c = poseidon.services.ProviderService.share_snapshot("does-not-exist")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "snapshot_not_found"
+        }
+        assert share_missing
+
+        // Saving snapshot on unknown VM fails with vm_not_found
+        let save_missing_vm = try {
+            let _s = poseidon.services.ProviderService.save_snapshot("vm_ghost", "bad", false)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "vm_not_found"
+        }
+        assert save_missing_vm
+    }
+}
+
+test "MockProvider with restricted capabilities rejects snapshot operations and --from warm-start" {
+    let st = poseidon.provider.mock.new_mock_state_with(
+        "mock-docker",
+        poseidon.provider.mock.mock_restricted_capabilities(),
+    )
+    defer poseidon.provider.mock.release_mock_state(move st)
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st)) } {
+        let vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_nosnap_1",
+            name: "plain-box",
+        })?
+
+        let save_err = try {
+            let _s = poseidon.services.ProviderService.save_snapshot(vm.id, "s1", false)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert save_err
+
+        let share_err = try {
+            let _c = poseidon.services.ProviderService.share_snapshot("s1")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert share_err
+
+        let del_err = try {
+            poseidon.services.ProviderService.delete_snapshot("s1")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert del_err
+
+        let from_err = try {
+            let _v = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+                session_id: "ps_nosnap_2",
+                name: "from-box",
+                from_snapshot: "warm-rust",
+            })?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert from_err
+    }
+}
+
+test "DockerProvider rejects managed snapshots via capability matrix and direct ProviderService calls" {
+    let docker_caps = poseidon.provider.docker.docker_capabilities()
+    let snap_req_rejected = try {
+        poseidon.services.enforce_capabilities(
+            "docker",
+            docker_caps,
+            poseidon.types.ProviderRequirements { need_snapshots: true },
+        )?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains("supportsSnapshots")
+            true
+        }
+    }
+    assert snap_req_rejected
+
+    // Boat satisfies snapshot capability requirement
+    poseidon.services.enforce_capabilities(
+        "boat",
+        poseidon.provider.boat.boat_capabilities(),
+        poseidon.types.ProviderRequirements { need_snapshots: true },
+    )?
+
+    // Direct DockerProvider snapshot methods reject cleanly without invoking docker CLI
+    provide { poseidon.provider.docker.DockerProvider, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let save_rejected = try {
+            let _s = poseidon.services.ProviderService.save_snapshot("ctr_1", "warm", false)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, message, next_action, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert message == "provider 'docker' does not support managed snapshots"
+                assert next_action == "use provider 'boat'"
+                true
+            }
+        }
+        assert save_rejected
+
+        let share_rejected = try {
+            let _c = poseidon.services.ProviderService.share_snapshot("warm")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, message, next_action, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert message == "provider 'docker' does not support managed snapshots"
+                assert next_action == "use provider 'boat'"
+                true
+            }
+        }
+        assert share_rejected
+
+        let delete_rejected = try {
+            poseidon.services.ProviderService.delete_snapshot("warm")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, message, next_action, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                assert message == "provider 'docker' does not support managed snapshots"
+                assert next_action == "use provider 'boat'"
+                true
+            }
+        }
+        assert delete_rejected
+
+        let from_rejected = try {
+            let _vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+                session_id: "ps_doc_snap",
+                name: "from-snap",
+                from_snapshot: "warm",
+            })?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "capability_missing"
+                assert exit_code == poseidon.types.EXIT_CONFLICT
+                true
+            }
+        }
+        assert from_rejected
+    }
+}

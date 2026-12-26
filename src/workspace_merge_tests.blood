@@ -156,6 +156,22 @@ priv layer StubProvider(
     }
 
     fn forward_command(_vm_id: str, _local_port: u64, _remote_port: u64) -> Vec<str> { [] }
+
+    fn save_snapshot(vm_id: str, snap_name: str, exact: bool) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_stub",
+            name: snap_name.clone(),
+            provider: "stub",
+            source_vm_id: vm_id.clone(),
+            exact,
+        }
+    }
+
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        "bsh_stub_$snap_name"
+    }
+
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } { () }
 }
 
 priv fn git_exec_raw_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {

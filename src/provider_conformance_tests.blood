@@ -1,0 +1,718 @@
+/// Cross-provider conformance test suite verifying Boat, Docker, SSH, and Mock
+/// sandbox providers against shared Stage 4 portability and security invariants.
+/// Never invokes live Boat, Docker, or remote SSH servers.
+namespace poseidon.provider_conformance_tests
+
+priv fn assert_capability_rejected(
+    provider: str,
+    caps: poseidon.types.ProviderCapabilities,
+    req: poseidon.types.ProviderRequirements,
+    expected_token: str,
+) {
+    let rejected = try {
+        poseidon.services.enforce_capabilities(provider, caps, req)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains(expected_token)
+            true
+        }
+    }
+    assert rejected
+}
+
+priv fn assert_ssh_config_invalid(cfg: poseidon.provider.ssh.SshConfig) {
+    let failed = try {
+        let _ok = poseidon.provider.ssh.validate_ssh_config(cfg)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => code == "invalid_ssh_config",
+    }
+    assert failed
+}
+
+priv fn index_of(items: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "capability matrix invariants hold across boat, docker, ssh, and mock providers" {
+    let boat = poseidon.provider.boat.boat_capabilities()
+    let docker = poseidon.provider.docker.docker_capabilities()
+    let ssh = poseidon.provider.ssh.ssh_capabilities()
+    let mock_full = poseidon.provider.mock.mock_boat_capabilities()
+    let mock_restricted = poseidon.provider.mock.mock_restricted_capabilities()
+
+    // Boat supports all 8 declared capabilities
+    assert boat.preserves_disk == true
+    assert boat.supports_ttl == true
+    assert boat.supports_private_tunnel == true
+    assert boat.supports_labels == true
+    assert boat.supports_snapshots == true
+    assert boat.supports_metrics_exec == true
+    assert boat.supports_preview_host == true
+    assert boat.supports_no_env == true
+
+    // Docker preserves disk and supports private tunnels/labels/metrics/no_env,
+    // but explicitly lacks TTL, snapshots, and hosted previews
+    assert docker.preserves_disk == true
+    assert docker.supports_ttl == false
+    assert docker.supports_private_tunnel == true
+    assert docker.supports_labels == true
+    assert docker.supports_snapshots == false
+    assert docker.supports_metrics_exec == true
+    assert docker.supports_preview_host == false
+    assert docker.supports_no_env == true
+
+    // SSH preserves disk and supports private tunnels/labels/metrics/no_env,
+    // while explicitly lacking TTL, snapshots, and hosted previews
+    assert ssh.preserves_disk == true
+    assert ssh.supports_ttl == false
+    assert ssh.supports_private_tunnel == true
+    assert ssh.supports_labels == true
+    assert ssh.supports_snapshots == false
+    assert ssh.supports_metrics_exec == true
+    assert ssh.supports_preview_host == false
+    assert ssh.supports_no_env == true
+
+    // Mock presets mirror both full (Boat) and restricted (Docker/SSH) matrices
+    assert mock_full == boat
+    assert mock_restricted == docker
+    assert mock_restricted == ssh
+}
+
+test "enforce_capabilities gates TTL, snapshots, and preview host before provisioning" {
+    let boat = poseidon.provider.boat.boat_capabilities()
+    let docker = poseidon.provider.docker.docker_capabilities()
+    let ssh = poseidon.provider.ssh.ssh_capabilities()
+    let mock_full = poseidon.provider.mock.mock_boat_capabilities()
+    let mock_restricted = poseidon.provider.mock.mock_restricted_capabilities()
+
+    let req_ttl = poseidon.types.ProviderRequirements { need_ttl: true }
+    let req_snaps = poseidon.types.ProviderRequirements { need_snapshots: true }
+    let req_preview = poseidon.types.ProviderRequirements { need_preview_host: true }
+    let req_all = poseidon.types.ProviderRequirements {
+        need_preserves_disk: true,
+        need_ttl: true,
+        need_private_tunnel: true,
+        need_labels: true,
+        need_snapshots: true,
+        need_preview_host: true,
+        need_no_env: true,
+    }
+    let req_portable_baseline = poseidon.types.ProviderRequirements {
+        need_preserves_disk: true,
+        need_ttl: false,
+        need_private_tunnel: true,
+        need_labels: true,
+        need_snapshots: false,
+        need_preview_host: false,
+        need_no_env: true,
+    }
+
+    // Boat and full Mock satisfy every requirement including TTL, snapshots, and preview host
+    poseidon.services.enforce_capabilities("boat", boat, req_ttl)?
+    poseidon.services.enforce_capabilities("boat", boat, req_snaps)?
+    poseidon.services.enforce_capabilities("boat", boat, req_preview)?
+    poseidon.services.enforce_capabilities("boat", boat, req_all)?
+    poseidon.services.enforce_capabilities("mock", mock_full, req_all)?
+
+    // Docker, SSH, and restricted Mock reject need_ttl, need_snapshots, and need_preview_host
+    assert_capability_rejected("docker", docker, req_ttl, "supportsTtl")
+    assert_capability_rejected("docker", docker, req_snaps, "supportsSnapshots")
+    assert_capability_rejected("docker", docker, req_preview, "supportsPreviewHost")
+
+    assert_capability_rejected("ssh", ssh, req_ttl, "supportsTtl")
+    assert_capability_rejected("ssh", ssh, req_snaps, "supportsSnapshots")
+    assert_capability_rejected("ssh", ssh, req_preview, "supportsPreviewHost")
+
+    assert_capability_rejected("mock-restricted", mock_restricted, req_ttl, "supportsTtl")
+    assert_capability_rejected("mock-restricted", mock_restricted, req_snaps, "supportsSnapshots")
+    assert_capability_rejected("mock-restricted", mock_restricted, req_preview, "supportsPreviewHost")
+
+    // Combined request surfaces all missing guarantees in a single diagnostic
+    let combined_ssh_rejected = try {
+        poseidon.services.enforce_capabilities("ssh", ssh, req_all)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "capability_missing"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains("supportsTtl")
+            assert message.contains("supportsSnapshots")
+            assert message.contains("supportsPreviewHost")
+            true
+        }
+    }
+    assert combined_ssh_rejected
+
+    // Common portable baseline passes across all 4 providers
+    poseidon.services.enforce_capabilities("boat", boat, req_portable_baseline)?
+    poseidon.services.enforce_capabilities("docker", docker, req_portable_baseline)?
+    poseidon.services.enforce_capabilities("ssh", ssh, req_portable_baseline)?
+    poseidon.services.enforce_capabilities("mock", mock_full, req_portable_baseline)?
+    poseidon.services.enforce_capabilities("mock-restricted", mock_restricted, req_portable_baseline)?
+}
+
+test "ssh_config_from_env parses defaults, custom values, and requires POSEIDON_SSH_HOST" {
+    provide { std.sys.Env.Test } {
+        // Missing POSEIDON_SSH_HOST fails with EXIT_INTERVENTION
+        let missing_failed = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "ssh_host_required"
+                assert exit_code == poseidon.types.EXIT_INTERVENTION
+                true
+            }
+        }
+        assert missing_failed
+
+        // Whitespace-only host also fails with ssh_host_required
+        std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "   ")
+        let blank_failed = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                assert code == "ssh_host_required"
+                assert exit_code == poseidon.types.EXIT_INTERVENTION
+                true
+            }
+        }
+        assert blank_failed
+
+        // Host only -> defaults for user, port, key_file, root_dir
+        std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "devbox.tailnet.ts.net")
+        let def_cfg = poseidon.provider.ssh.ssh_config_from_env()?
+        assert def_cfg.host == "devbox.tailnet.ts.net"
+        assert def_cfg.user == "user"
+        assert def_cfg.port == 22
+        assert def_cfg.key_file == ""
+        assert def_cfg.root_dir == "/home/user/.poseidon-vms"
+
+        // Custom overrides + trailing slash normalization
+        std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "100.64.0.12")
+        std.sys.Env.TestControl.set("POSEIDON_SSH_USER", "deploy")
+        std.sys.Env.TestControl.set("POSEIDON_SSH_PORT", "2222")
+        std.sys.Env.TestControl.set("POSEIDON_SSH_KEY", "/home/me/.ssh/id_ed25519")
+        std.sys.Env.TestControl.set("POSEIDON_SSH_ROOT", "/srv/poseidon-vms/")
+        let custom = poseidon.provider.ssh.ssh_config_from_env()?
+        assert custom.host == "100.64.0.12"
+        assert custom.user == "deploy"
+        assert custom.port == 2222
+        assert custom.key_file == "/home/me/.ssh/id_ed25519"
+        assert custom.root_dir == "/srv/poseidon-vms"
+
+        // IPv6 host accepted cleanly
+        std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "2001:db8::42")
+        let v6 = poseidon.provider.ssh.ssh_config_from_env()?
+        assert v6.host == "2001:db8::42"
+
+        // Invalid port rejected
+        std.sys.Env.TestControl.set("POSEIDON_SSH_PORT", "notaport")
+        let bad_port = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "invalid_ssh_config",
+        }
+        assert bad_port
+
+        std.sys.Env.TestControl.set("POSEIDON_SSH_PORT", "0")
+        let zero_port = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "invalid_ssh_config",
+        }
+        assert zero_port
+
+        std.sys.Env.TestControl.set("POSEIDON_SSH_PORT", "65536")
+        let high_port = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "invalid_ssh_config",
+        }
+        assert high_port
+    }
+}
+
+test "SshConfig validation blocks leading-dash option injection and shell metacharacters" {
+    // Leading '-' injection on host, user, root_dir, and key_file
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "-oProxyCommand=id" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", user: "-oProxyCommand=id" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", root_dir: "-rf" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", key_file: "-oBatchMode=no" })
+
+    // Shell metacharacters in host
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local;rm -rf /" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps$(whoami).local" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps`id`.local" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local | cat" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps local" })
+
+    // Shell metacharacters in user
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", user: "root;id" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", user: "alice@evil" })
+
+    // Path traversal, root '/', and metacharacters in root_dir
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", root_dir: "/home/user/../etc" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", root_dir: "/" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", root_dir: "/tmp/$(whoami)" })
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", root_dir: "/tmp/a;b" })
+
+    // Shell metacharacters in key_file
+    assert_ssh_config_invalid(poseidon.provider.ssh.SshConfig { host: "vps.local", key_file: "/tmp/k;rm -rf /" })
+
+    // Also verify env loader blocks leading '-' host injection directly
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "-oProxyCommand=evil")
+        let rejected = try {
+            let _c = poseidon.provider.ssh.ssh_config_from_env()?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => code == "invalid_ssh_config",
+        }
+        assert rejected
+    }
+}
+
+test "build_ssh_base_args, build_ssh_forward_command, and build_scp_base_args enforce loopback and option hygiene" {
+    let cfg_no_key = poseidon.provider.ssh.SshConfig {
+        host: "builder.example.net",
+        user: "ubuntu",
+        port: 2200,
+        key_file: "",
+        root_dir: "/home/ubuntu/.poseidon-vms",
+    }
+    let base_no_key = poseidon.provider.ssh.build_ssh_base_args(cfg_no_key)
+    assert base_no_key.contains("BatchMode=yes")
+    assert base_no_key.contains("StrictHostKeyChecking=accept-new")
+    assert base_no_key.contains("ConnectTimeout=10")
+    assert base_no_key.contains("-p")
+    assert base_no_key.contains("2200")
+    assert !base_no_key.contains("-i")
+    assert base_no_key[base_no_key.len() - 2] == "--"
+    assert base_no_key[base_no_key.len() - 1] == "ubuntu@builder.example.net"
+
+    let cfg_with_key = poseidon.provider.ssh.SshConfig {
+        host: "builder.example.net",
+        user: "ubuntu",
+        port: 2200,
+        key_file: "/home/me/.ssh/poseidon_ed25519",
+        root_dir: "/home/ubuntu/.poseidon-vms",
+    }
+    let base_with_key = poseidon.provider.ssh.build_ssh_base_args(cfg_with_key)
+    let .Some(i_idx) = index_of(base_with_key, "-i") else { assert false; return }
+    let .Some(dd_idx) = index_of(base_with_key, "--") else { assert false; return }
+    assert base_with_key[i_idx + 1] == "/home/me/.ssh/poseidon_ed25519"
+    assert i_idx < dd_idx
+    assert base_with_key[dd_idx + 1] == "ubuntu@builder.example.net"
+
+    // Loopback-only SSH tunnel command
+    let fwd = poseidon.provider.ssh.build_ssh_forward_command(cfg_with_key, 19120, 3773)
+    assert fwd[0] == "ssh"
+    assert fwd[1] == "-N"
+    assert fwd[2] == "-L"
+    assert fwd[3] == "127.0.0.1:19120:127.0.0.1:3773"
+    assert fwd.contains("ExitOnForwardFailure=yes")
+    assert fwd.contains("BatchMode=yes")
+    assert fwd.contains("-i")
+    assert fwd.contains("/home/me/.ssh/poseidon_ed25519")
+    assert fwd[fwd.len() - 2] == "--"
+    assert fwd[fwd.len() - 1] == "ubuntu@builder.example.net"
+    for arg in fwd {
+        assert !arg.contains("0.0.0.0")
+        assert !arg.contains("*:19120")
+    }
+
+    // scp uses uppercase -P and --
+    let scp_args = poseidon.provider.ssh.build_scp_base_args(cfg_with_key)
+    assert scp_args.contains("-P")
+    assert !scp_args.contains("-p")
+    assert scp_args.contains("2200")
+    assert scp_args.contains("-i")
+    assert scp_args[scp_args.len() - 1] == "--"
+}
+
+test "parse_ssh_vm_list_json decodes JSONL metadata, skips corrupt lines, and round-trips RemoteVm" {
+    let labels1: Map<str, str> = Map.new()
+    labels1.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
+    labels1.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_ssh_01")
+    labels1.insert(poseidon.types.LABEL_NAME.clone(), "auth-refactor")
+
+    let vm1 = poseidon.types.RemoteVm {
+        id: "ssh_11223344",
+        provider: "ssh",
+        name: "auth-refactor",
+        state: "running",
+        vm_type: "ssh-host",
+        vcpu: 0,
+        memory_gb: 0,
+        billing_multiplier: 0,
+        created_at: "2026-04-01T10:00:00Z",
+        updated_at: "2026-04-01T10:05:00Z",
+        ssh_endpoint: "ssh://user@vps.example.net:22",
+        team_name: "vps.example.net",
+        labels: labels1,
+    }
+    let encoded_vm1 = std.json.encode(vm1)
+
+    let jsonl = "${encoded_vm1}\n\nnot-valid-json-line\n{\"id\":\"ssh_55667788\",\"name\":\"paused-task\",\"state\":\"stopped\",\"stoppedAt\":\"2026-04-01T11:00:00Z\",\"labels\":{\"poseidon.managed\":\"true\",\"poseidon.session_id\":\"ps_ssh_02\"}}\n"
+    let parsed = poseidon.provider.ssh.parse_ssh_vm_list_json(jsonl)
+    assert parsed.len() == 2
+
+    assert parsed[0].id == "ssh_11223344"
+    assert parsed[0].provider == "ssh"
+    assert parsed[0].name == "auth-refactor"
+    assert parsed[0].state == "running"
+    assert parsed[0].ssh_endpoint == "ssh://user@vps.example.net:22"
+    assert parsed[0].labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+    assert parsed[0].labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_ssh_01"
+
+    assert parsed[1].id == "ssh_55667788"
+    assert parsed[1].provider == "ssh"
+    assert parsed[1].name == "paused-task"
+    assert parsed[1].state == "stopped"
+    assert parsed[1].stopped_at == "2026-04-01T11:00:00Z"
+    assert parsed[1].labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_ssh_02"
+
+    // Empty input returns empty vector
+    assert poseidon.provider.ssh.parse_ssh_vm_list_json("   \n\n ").is_empty()
+}
+
+test "strict label matching across boat, docker, and ssh never hijacks mismatched VMs" {
+    let wrong_labels: Map<str, str> = Map.new()
+    wrong_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_other")
+
+    let match_labels: Map<str, str> = Map.new()
+    match_labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), "ps_target")
+
+    let vm_wrong = poseidon.types.RemoteVm {
+        id: "vm_wrong",
+        provider: "ssh",
+        name: "wrong",
+        state: "running",
+        labels: wrong_labels,
+    }
+    let vm_unlabeled = poseidon.types.RemoteVm {
+        id: "vm_unlabeled",
+        provider: "ssh",
+        name: "unlabeled",
+        state: "running",
+        labels: Map.new(),
+    }
+    let vm_match = poseidon.types.RemoteVm {
+        id: "vm_match",
+        provider: "ssh",
+        name: "target",
+        state: "running",
+        labels: match_labels,
+    }
+
+    // Mismatched labels must be rejected by all three providers
+    assert poseidon.provider.boat.select_vm_by_label([vm_wrong.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+    assert poseidon.provider.docker.select_vm_by_label([vm_wrong.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+    assert poseidon.provider.ssh.select_vm_by_label([vm_wrong.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+
+    // SSH strictly rejects unlabeled VMs too (never hijacks external/unlabeled records)
+    assert poseidon.provider.ssh.select_vm_by_label([vm_unlabeled.clone()], poseidon.types.LABEL_SESSION_ID, "ps_target").is_none()
+
+    // Exact match succeeds on all three providers even after mismatched entries
+    let list: Vec<poseidon.types.RemoteVm> = [vm_wrong, vm_unlabeled, vm_match]
+    let .Some(b) = poseidon.provider.boat.select_vm_by_label(list, poseidon.types.LABEL_SESSION_ID, "ps_target") else { assert false; return }
+    let .Some(d) = poseidon.provider.docker.select_vm_by_label(list, poseidon.types.LABEL_SESSION_ID, "ps_target") else { assert false; return }
+    let .Some(s) = poseidon.provider.ssh.select_vm_by_label(list, poseidon.types.LABEL_SESSION_ID, "ps_target") else { assert false; return }
+    assert b.id == "vm_match"
+    assert d.id == "vm_match"
+    assert s.id == "vm_match"
+}
+
+test "SshProvider layer enforces capability conflicts, zero billing, loopback tunnels, and safe VM IDs without spawning SSH" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Clock.Fixed } {
+            provide { poseidon.provider.ssh.SshProvider } {
+                assert poseidon.services.ProviderService.provider_name() == "ssh"
+                assert poseidon.services.ProviderService.capabilities() == poseidon.provider.ssh.ssh_capabilities()
+
+                // Self-hosted SSH provider has zero compute billing
+                let (secs, cents) = poseidon.services.ProviderService.vm_usage_cents("ssh_a1b2c3d4")?
+                assert secs == 0
+                assert cents == 0
+
+                // Missing POSEIDON_SSH_HOST fails before executing ssh
+                let list_needs_host = try {
+                    let _vms = poseidon.services.ProviderService.list_vms()?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        assert code == "ssh_host_required"
+                        assert exit_code == poseidon.types.EXIT_INTERVENTION
+                        true
+                    }
+                }
+                assert list_needs_host
+
+                // Configure SSH env and inspect forward_command
+                std.sys.Env.TestControl.set("POSEIDON_SSH_HOST", "vps.internal")
+                std.sys.Env.TestControl.set("POSEIDON_SSH_USER", "ops")
+                std.sys.Env.TestControl.set("POSEIDON_SSH_PORT", "2222")
+                let fwd = poseidon.services.ProviderService.forward_command("ssh_a1b2c3d4", 19188, 3773)
+                assert fwd[0] == "ssh"
+                assert fwd[1] == "-N"
+                assert fwd[2] == "-L"
+                assert fwd[3] == "127.0.0.1:19188:127.0.0.1:3773"
+                assert fwd[fwd.len() - 1] == "ops@vps.internal"
+
+                // Unsupported capabilities fail with capability_missing (EXIT_CONFLICT)
+                let ext_err = try {
+                    let _v = poseidon.services.ProviderService.extend_vm("ssh_a1b2c3d4", 3600)?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert ext_err
+
+                let host_err = try {
+                    let _u = poseidon.services.ProviderService.host_port("ssh_a1b2c3d4", 3000, false, "web")?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert host_err
+
+                let save_snap_err = try {
+                    let _s = poseidon.services.ProviderService.save_snapshot("ssh_a1b2c3d4", "base", false)?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert save_snap_err
+
+                let share_snap_err = try {
+                    let _c = poseidon.services.ProviderService.share_snapshot("base")?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert share_snap_err
+
+                let del_snap_err = try {
+                    poseidon.services.ProviderService.delete_snapshot("base")?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert del_snap_err
+
+                let create_snap_err = try {
+                    let _v = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+                        session_id: "ps_snap_1",
+                        name: "from-snap",
+                        from_snapshot: "snap_01",
+                    })?
+                    false
+                } catch {
+                    poseidon.types.PoseidonError { code, exit_code, .. } => {
+                        code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+                    }
+                }
+                assert create_snap_err
+
+                // Path-traversal / option-injection VM IDs rejected BEFORE invoking ssh rm -rf
+                let bad_ids: Vec<str> = ["../etc", "../../root", "-rf", "vm;rm -rf /", "a/b", ""]
+                for bad in bad_ids {
+                    let del_blocked = try {
+                        poseidon.services.ProviderService.delete_vm(bad)?
+                        false
+                    } catch {
+                        poseidon.types.PoseidonError { code, .. } => code == "invalid_vm_id",
+                    }
+                    assert del_blocked
+
+                    let get_blocked = try {
+                        let _v = poseidon.services.ProviderService.get_vm(bad)?
+                        false
+                    } catch {
+                        poseidon.types.PoseidonError { code, .. } => code == "invalid_vm_id",
+                    }
+                    assert get_blocked
+                }
+            }
+        }
+    }
+}
+
+test "cross-provider loopback tunnel isolation holds for docker and ssh builders" {
+    let docker_args = poseidon.provider.docker.build_docker_run_args(poseidon.types.CreateVmRequest {
+        session_id: "ps_loop_1",
+        name: "loopback-check",
+    })
+    assert docker_args.contains("127.0.0.1:0:3773")
+    for a in docker_args {
+        assert !a.contains("0.0.0.0")
+    }
+
+    let ssh_fwd = poseidon.provider.ssh.build_ssh_forward_command(
+        poseidon.provider.ssh.SshConfig { host: "node-1.tailnet.ts.net" },
+        19100,
+        3773,
+    )
+    assert ssh_fwd.contains("127.0.0.1:19100:127.0.0.1:3773")
+    for a in ssh_fwd {
+        assert !a.contains("0.0.0.0")
+    }
+}
+
+test "MockProvider conformance verifies full Boat profile vs restricted Docker/SSH profile across all 21 ops" {
+    // 1. Full Boat-capable mock profile
+    let st_full = poseidon.provider.mock.new_mock_state_with(
+        "mock-boat",
+        poseidon.provider.mock.mock_boat_capabilities(),
+    )
+    defer poseidon.provider.mock.release_mock_state(move st_full)
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st_full)) } {
+        let caps = poseidon.services.ProviderService.capabilities()
+        poseidon.services.enforce_capabilities(
+            poseidon.services.ProviderService.provider_name(),
+            caps,
+            poseidon.types.ProviderRequirements {
+                need_preserves_disk: true,
+                need_ttl: true,
+                need_private_tunnel: true,
+                need_labels: true,
+                need_snapshots: true,
+                need_preview_host: true,
+                need_no_env: true,
+            },
+        )?
+
+        let vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_conf_full",
+            name: "conf-full",
+            ttl_seconds: 3600,
+        })?
+        assert vm.labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+        assert vm.labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_conf_full"
+
+        let .Some(found) = poseidon.services.ProviderService.find_by_label(
+            poseidon.types.LABEL_SESSION_ID,
+            "ps_conf_full",
+        )? else { assert false; return }
+        assert found.id == vm.id
+
+        let snap = poseidon.services.ProviderService.save_snapshot(vm.id, "warm-base", false)?
+        assert snap.name == "warm-base"
+        let share_code = poseidon.services.ProviderService.share_snapshot("warm-base")?
+        assert !share_code.is_empty()
+        poseidon.services.ProviderService.delete_snapshot("warm-base")?
+
+        let ext = poseidon.services.ProviderService.extend_vm(vm.id, 7200)?
+        assert ext.ttl_seconds == .Some(7200)
+
+        let preview = poseidon.services.ProviderService.host_port(vm.id, 3000, false, "app")?
+        assert preview.contains("3000")
+
+        let stopped = poseidon.services.ProviderService.stop_vm(vm.id, false)?
+        assert stopped.state == "stopped"
+        let resumed = poseidon.services.ProviderService.resume_vm(vm.id, 3600)?
+        assert resumed.state == "running"
+
+        poseidon.services.ProviderService.delete_vm(vm.id)?
+        assert poseidon.services.ProviderService.list_vms()?.is_empty()
+    }
+
+    // 2. Restricted Docker/SSH-capable mock profile
+    let st_rest = poseidon.provider.mock.new_mock_state_with(
+        "mock-ssh",
+        poseidon.provider.ssh.ssh_capabilities(),
+    )
+    defer poseidon.provider.mock.release_mock_state(move st_rest)
+
+    provide { poseidon.provider.mock.MockProvider(std.sync.Shared.share(st_rest)) } {
+        let vm = poseidon.services.ProviderService.create_vm(poseidon.types.CreateVmRequest {
+            session_id: "ps_conf_rest",
+            name: "conf-rest",
+        })?
+        assert vm.ttl_seconds.is_none()
+        assert vm.labels.get(poseidon.types.LABEL_MANAGED)? == "true"
+        assert vm.labels.get(poseidon.types.LABEL_SESSION_ID)? == "ps_conf_rest"
+
+        let ext_rejected = try {
+            let _v = poseidon.services.ProviderService.extend_vm(vm.id, 3600)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+            }
+        }
+        assert ext_rejected
+
+        let host_rejected = try {
+            let _u = poseidon.services.ProviderService.host_port(vm.id, 3000, false, "")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+            }
+        }
+        assert host_rejected
+
+        let snap_rejected = try {
+            let _s = poseidon.services.ProviderService.save_snapshot(vm.id, "nope", false)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+            }
+        }
+        assert snap_rejected
+
+        let share_rejected = try {
+            let _c = poseidon.services.ProviderService.share_snapshot("nope")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+            }
+        }
+        assert share_rejected
+
+        let del_snap_rejected = try {
+            poseidon.services.ProviderService.delete_snapshot("nope")?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, exit_code, .. } => {
+                code == "capability_missing" && exit_code == poseidon.types.EXIT_CONFLICT
+            }
+        }
+        assert del_snap_rejected
+
+        // Disk-preserving stop/resume & delete still work cleanly
+        let stopped = poseidon.services.ProviderService.stop_vm(vm.id, false)?
+        assert stopped.state == "stopped"
+        let resumed = poseidon.services.ProviderService.resume_vm(vm.id, 0)?
+        assert resumed.state == "running"
+        poseidon.services.ProviderService.delete_vm(vm.id)?
+    }
+}

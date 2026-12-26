@@ -715,4 +715,32 @@ pub layer DockerProvider: poseidon.services.ProviderService needs { std.sys.Proc
     fn forward_command(vm_id: str, _local_port: u64, remote_port: u64) -> Vec<str> {
         ["docker", "port", vm_id.clone(), "${remote_port}/tcp"]
     }
+
+    fn save_snapshot(
+        _vm_id: str,
+        _snap_name: str,
+        _exact: bool,
+    ) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'docker' does not support managed snapshots",
+            "use provider 'boat'",
+        )
+    }
+
+    fn share_snapshot(_snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'docker' does not support managed snapshots",
+            "use provider 'boat'",
+        )
+    }
+
+    fn delete_snapshot(_snap_name: str) fails { poseidon.types.PoseidonError } {
+        fail poseidon.types.err_conflict(
+            "capability_missing",
+            "provider 'docker' does not support managed snapshots",
+            "use provider 'boat'",
+        )
+    }
 }

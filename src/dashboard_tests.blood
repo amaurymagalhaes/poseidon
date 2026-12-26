@@ -247,3 +247,128 @@ test "write_dashboard_file writes atomically into TempDir and reads back identic
         assert disk_html == expected
     }
 }
+
+test "render_dashboard_html renders Waves & Snapshots tab with batches, snapshots, and XSS-safe JSON" {
+    let snap = sample_snapshot()
+    snap.snapshots = [
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_01olymp",
+            name: "warm-toolchain",
+            provider: "boat",
+            source_vm_id: "vm_boat_01",
+            source_session_id: "ps_01login",
+            share_code: "bsh_olympus42",
+            created_at: "2026-12-25T23:02:00Z",
+            exact: true,
+            note: "Ready </script><!--snap--> base",
+        },
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_02node",
+            name: "node-clean",
+            provider: "boat",
+            source_vm_id: "vm_boat_02",
+            exact: false,
+        },
+    ]
+    snap.batches = [
+        poseidon.types.BatchRunRecord {
+            batch_id: "bat_olympus01",
+            name: "parallel-sprint",
+            repo_root: "C:/repos/poseidon",
+            base_ref: "main",
+            base_commit: "1122334455667788",
+            source_mode: "bundle",
+            max_concurrency: 2,
+            waves: [
+                ["auth", "db"],
+                ["api", "e2e"],
+            ],
+            tasks: [
+                poseidon.types.BatchTaskStatus {
+                    task_id: "auth",
+                    name: "OAuth Fix",
+                    wave: 0,
+                    state: "done",
+                    session_id: "ps_01login",
+                    vm_id: "vm_boat_01",
+                    exported_ref: "refs/poseidon/auth",
+                },
+                poseidon.types.BatchTaskStatus {
+                    task_id: "db",
+                    name: "DB Migration",
+                    wave: 0,
+                    state: "running",
+                    session_id: "ps_02db",
+                    vm_id: "vm_boat_02",
+                },
+                poseidon.types.BatchTaskStatus {
+                    task_id: "api",
+                    name: "API Layer",
+                    wave: 1,
+                    state: "failed",
+                    error: "boom </script><!--batch-->",
+                },
+                poseidon.types.BatchTaskStatus {
+                    task_id: "e2e",
+                    name: "E2E Tests",
+                    wave: 1,
+                    state: "blocked",
+                },
+            ],
+            status: "running",
+            estimated_max_cents: 24,
+            created_at: "2026-12-25T23:00:00Z",
+            updated_at: "2026-12-25T23:05:00Z",
+        },
+    ]
+
+    let html = poseidon.dashboard.render_dashboard_html(snap)
+
+    // 5th interactive tab: Waves & Snapshots
+    assert html.contains("id=\"tab-btn-waves\"")
+    assert html.contains("Waves &amp; Snapshots")
+    assert html.contains("id=\"count-waves\"")
+    assert html.contains("id=\"panel-waves\"")
+    assert html.contains("renderWavesPanel")
+    assert html.contains("buildBatchWaveColumns")
+    assert html.contains("batchTaskMeta")
+    assert html.contains("poseidon plan <task> --from ")
+
+    // Extract and decode inline JSON payload safely
+    let marker = "<script id=\"poseidon-data\" type=\"application/json\">"
+    let start_idx = html.find(marker)?
+    let payload_start = start_idx + marker.len()
+    let end_idx = html.find_from("</script>", payload_start)?
+    let json_view: view str = html[payload_start..end_idx]
+    let json_block = json_view.to_owned()
+
+    assert !json_block.contains("<")
+    assert !json_block.contains(">")
+    assert !json_block.contains("&")
+    assert !json_block.contains("</script>")
+    assert !json_block.contains("<!--")
+    assert json_block.contains("\\u003c/script\\u003e\\u003c!--snap--\\u003e")
+    assert json_block.contains("\\u003c/script\\u003e\\u003c!--batch--\\u003e")
+
+    // Verify valid RFC 8259 JSON round-trip of snapshots and batches
+    let parsed = std.json.decode<std.json.Value>(json_block)?
+    let .Some(snaps_v) = parsed.get_view("snapshots") else { assert false; return }
+    assert snaps_v.is_array()
+    assert snaps_v.len() == 2
+    let .Some(s0) = snaps_v.at_view(0) else { assert false; return }
+    let .Some(sc) = s0.get_view("shareCode") else { assert false; return }
+    assert sc.as_str() == .Some("bsh_olympus42")
+    let .Some(ex) = s0.get_view("exact") else { assert false; return }
+    assert ex.as_bool() == .Some(true)
+
+    let .Some(batches_v) = parsed.get_view("batches") else { assert false; return }
+    assert batches_v.is_array()
+    assert batches_v.len() == 1
+    let .Some(b0) = batches_v.at_view(0) else { assert false; return }
+    let .Some(bid) = b0.get_view("batchId") else { assert false; return }
+    assert bid.as_str() == .Some("bat_olympus01")
+    let .Some(waves_v) = b0.get_view("waves") else { assert false; return }
+    assert waves_v.is_array()
+    assert waves_v.len() == 2
+    assert json_block.contains("\"exportedRef\":\"refs/poseidon/auth\"")
+}

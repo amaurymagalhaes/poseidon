@@ -14,6 +14,7 @@ pub struct PlanOptions {
     pub ttl_explicit: bool = false
     pub provider: str = ""
     pub profile: str = ""
+    pub from_snapshot: str = ""
     pub branch: str = ""
     pub auto_destroy_on_merge: bool = false
     pub auto_destroy_explicit: bool = false
@@ -31,6 +32,7 @@ pub struct StartOptions {
     pub ttl_seconds: u64 = 0
     pub ttl_explicit: bool = false
     pub profile: str = ""
+    pub from_snapshot: str = ""
     pub branch: str = ""
     pub message: str = ""
     pub request_id: str = ""
@@ -170,6 +172,64 @@ pub struct DashboardPayload {
     pub sessions_count: u64
     pub external_vms_count: u64
     pub metrics_count: u64
+    pub snapshots_count: u64 = 0
+    pub batches_count: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapshotPayload {
+    pub action: str
+    pub snapshots: Vec<poseidon.types.SnapshotRecord>
+    pub selected: Option<poseidon.types.SnapshotRecord> = .None
+    pub share_code: str = ""
+}
+
+/// Options for `poseidon batch run`.
+@derive(Eq, Show)
+pub struct BatchRunOptions {
+    pub cwd: str = "."
+    pub concurrency_override: u64 = 0
+    pub auto_export: bool = false
+    pub auto_stop: bool = false
+    pub dry_run: bool = false
+    pub wait_timeout_secs: u64 = 300
+    pub wait_poll_secs: u64 = 2
+    pub no_notify: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchInitPayload {
+    pub output_path: str
+    pub manifest: poseidon.types.BatchManifest
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchListPayload {
+    pub batches: Vec<poseidon.types.BatchRunRecord>
+}
+
+/// Options for `poseidon watch`.
+@derive(Eq, Show)
+pub struct WatchOptions {
+    pub interval_secs: u64 = 30
+    pub max_ticks: u64 = 0
+    pub auto_destroy: bool = false
+    pub collect_metrics: bool = true
+    pub target_branch: str = ""
+    pub check_pr: bool = true
+    pub no_notify: bool = false
+    pub json_mode: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WatchPayload {
+    pub ticks_completed: u64
+    pub interval_seconds: u64
+    pub ticks: Vec<poseidon.types.WatchTickSummary>
 }
 
 /// Unified command outcome returned by every orchestrator handler so the CLI can
@@ -491,14 +551,22 @@ pub fn cmd_plan(
         false
     }
 
+    let from_snap = opts.from_snapshot.trim()
+    if from_snap.starts_with("-") {
+        fail poseidon.types.err_fail("invalid_snapshot", "snapshot reference cannot start with '-'")
+    }
+
     // Unconditionally enforce declared capabilities BEFORE allocating anything!
     let provider_name = poseidon.services.ProviderService.provider_name()
     let caps = poseidon.services.ProviderService.capabilities()
+    let need_ttl = opts.ttl_explicit || opts.ttl_seconds > 0
+    let effective_ttl = if !caps.supports_ttl && !need_ttl { 0u64 } else { ttl_seconds }
     let req = poseidon.types.ProviderRequirements {
         need_preserves_disk: false,
-        need_ttl: opts.ttl_explicit || ttl_seconds > 0,
+        need_ttl,
         need_private_tunnel: true,
         need_labels: true,
+        need_snapshots: !from_snap.is_empty(),
         need_preview_host: false,
         need_no_env: true,
     }
@@ -534,11 +602,14 @@ pub fn cmd_plan(
     defer poseidon.store.release_session_lock(move idx_lk)
     let idx = poseidon.store.load_index(home)?
 
-    let budget_warnings = poseidon.budget.check_start_allowed(idx, cfg.budget, limits_opt.clone(), vm_size, ttl_seconds, "")?
+    let budget_warnings = poseidon.budget.check_start_allowed(idx, cfg.budget, limits_opt.clone(), vm_size, effective_ttl, "")?
 
     let warnings = poseidon.workspace.build_plan_warnings(git_info, source_mode)
     for i in 0..budget_warnings.len() {
         warnings.push(budget_warnings[i].clone())
+    }
+    if !caps.supports_ttl && effective_ttl == 0 {
+        warnings.push("provider '$provider_name' does not enforce auto-stop TTL; stop or destroy the sandbox explicitly when finished.")
     }
     if auto_destroy {
         warnings.push("auto-destroy-on-merge is ARMED: VM will be destroyed automatically once branch merges into '$pinned_base_ref'.")
@@ -549,7 +620,7 @@ pub fn cmd_plan(
         .None => 4,
     }
     let hourly_cents = poseidon.util.estimated_vm_hourly_cents(vm_size, base_hour)
-    let max_cents = poseidon.util.estimated_ttl_cost_cents(ttl_seconds, hourly_cents)
+    let max_cents = poseidon.util.estimated_ttl_cost_cents(effective_ttl, hourly_cents)
     let target_branch = if !opts.branch.is_empty() {
         if opts.branch.starts_with("-") {
             fail poseidon.types.err_fail("invalid_branch", "branch name cannot start with '-'")
@@ -576,8 +647,9 @@ pub fn cmd_plan(
         target_branch,
         remote_url: clean_remote_url,
         vm_size,
-        ttl_seconds,
+        ttl_seconds: effective_ttl,
         profile: opts.profile.clone(),
+        from_snapshot: from_snap,
         auto_destroy_on_merge: auto_destroy,
         dirty_excluded: git_info.dirty_files,
         untracked_excluded: git_info.untracked_files,
@@ -620,9 +692,9 @@ pub fn cmd_start(
 
     // Compute stable idempotency fingerprint BEFORE synthesizing any new plan_id!
     let fp_key = if !opts.plan_id.is_empty() {
-        "plan:${opts.plan_id}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
+        "plan:${opts.plan_id}:${opts.from_snapshot}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
     } else {
-        "direct:${opts.name}:${opts.base_ref}:${opts.source_mode}:${opts.vm_size}:${opts.ttl_seconds}:${opts.profile}:${opts.branch}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
+        "direct:${opts.name}:${opts.base_ref}:${opts.source_mode}:${opts.vm_size}:${opts.ttl_seconds}:${opts.profile}:${opts.from_snapshot}:${opts.branch}:${opts.message}:${opts.auto_destroy_explicit}:${opts.auto_destroy_on_merge}"
     }
     let fp = poseidon.util.fingerprint(fp_key)
 
@@ -653,6 +725,7 @@ pub fn cmd_start(
                     ttl_explicit: opts.ttl_explicit,
                     provider: "",
                     profile: opts.profile.clone(),
+                    from_snapshot: opts.from_snapshot.clone(),
                     branch: opts.branch.clone(),
                     auto_destroy_on_merge: opts.auto_destroy_on_merge,
                     auto_destroy_explicit: opts.auto_destroy_explicit,
@@ -723,7 +796,7 @@ pub fn cmd_start(
                 no_env: opts.no_env,
                 no_auto_stop: false,
                 environment: profile_env,
-                from_snapshot: "",
+                from_snapshot: session.from_snapshot.clone(),
                 labels,
             }
             poseidon.services.ProviderService.create_vm(req)?
@@ -955,15 +1028,27 @@ priv fn reserve_session_for_start(
 
     // 3. Enforce capabilities unconditionally
     let caps = poseidon.services.ProviderService.capabilities()
-    let eff_ttl = if plan_opt is .Some(p) { p.ttl_seconds } else if opts.ttl_seconds > 0 { opts.ttl_seconds } else { cfg.budget.default_ttl_seconds }
+    let plan_ttl = if plan_opt is .Some(p) { p.ttl_seconds } else { 0u64 }
+    let need_ttl = opts.ttl_explicit || opts.ttl_seconds > 0 || plan_ttl > 0
+    let eff_from_snap = if !opts.from_snapshot.trim().is_empty() {
+        opts.from_snapshot.trim()
+    } else if plan_opt is .Some(p) {
+        p.from_snapshot.clone()
+    } else {
+        ""
+    }
+    if eff_from_snap.starts_with("-") {
+        fail poseidon.types.err_fail("invalid_snapshot", "snapshot reference cannot start with '-'")
+    }
     poseidon.services.enforce_capabilities(
         provider_name,
         caps,
         poseidon.types.ProviderRequirements {
             need_preserves_disk: false,
-            need_ttl: opts.ttl_explicit || eff_ttl > 0,
+            need_ttl,
             need_private_tunnel: true,
             need_labels: true,
+            need_snapshots: !eff_from_snap.is_empty(),
             need_preview_host: false,
             need_no_env: opts.no_env,
         },
@@ -984,7 +1069,11 @@ priv fn reserve_session_for_start(
         } else {
             plan.auto_destroy_on_merge
         }
-        new_planned_session(mut idx, plan, provider_name, effective_auto_destroy, now)
+        let s_new = new_planned_session(mut idx, plan, provider_name, effective_auto_destroy, now)
+        if !eff_from_snap.is_empty() {
+            s_new.from_snapshot = eff_from_snap.clone()
+        }
+        s_new
     }
 
     // 4. Re-check budget & concurrency cap atomically under index lock!
@@ -1113,6 +1202,7 @@ priv fn new_planned_session(
         created_at: now.clone(),
         updated_at: now.clone(),
         profile: plan.profile.clone(),
+        from_snapshot: plan.from_snapshot.clone(),
         auto_destroy_on_merge: auto_destroy,
         origin: .Managed,
     }
@@ -2686,7 +2776,807 @@ pub fn cmd_budget(
     CommandOutcome { envelope: env, human_text: human }
 }
 
-/// Builds a live `DashboardSnapshot` combining local index, remote discovery, metrics, and notifications.
+/// 21. `poseidon snapshot` — save, list, share, or delete reusable VM snapshots for warm-start (`--from`).
+pub fn cmd_snapshot(
+    home: str,
+    action: str,
+    target_key: str,
+    snap_name: str,
+    exact: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let act = if action.trim().is_empty() { "list" } else { action.trim() }
+
+    if act == "list" || act == "ls" {
+        let idx = poseidon.store.load_index(home)?
+        let payload = SnapshotPayload {
+            action: "list",
+            snapshots: idx.snapshots.clone(),
+        }
+        let env = ok_envelope(
+            "snapshot",
+            "${idx.snapshots.len()} saved snapshot(s)",
+            std.json.encode(payload),
+            .None,
+            .None,
+        )
+        return CommandOutcome {
+            envelope: env,
+            human_text: poseidon.theme.render_snapshots(palette, idx.snapshots),
+        }
+    }
+
+    // Mutating/remote snapshot operations strictly require `supports_snapshots`!
+    let provider_name = poseidon.services.ProviderService.provider_name()
+    let caps = poseidon.services.ProviderService.capabilities()
+    poseidon.services.enforce_capabilities(
+        provider_name,
+        caps,
+        poseidon.types.ProviderRequirements {
+            need_snapshots: true,
+            need_private_tunnel: false,
+        },
+    )?
+
+    if act == "save" {
+        let pre_idx = poseidon.store.load_index(home)?
+        let session = require_session(pre_idx, target_key)?
+        let vm_id = require_vm_id(session)?
+        let raw_name = if snap_name.trim().is_empty() {
+            "${session.name}-snap"
+        } else {
+            snap_name.trim()
+        }
+        let clean_name = poseidon.util.validate_name(raw_name)?
+
+        let lk = poseidon.store.acquire_session_lock(home, session.session_id)?
+        defer poseidon.store.release_session_lock(move lk)
+
+        let snap = poseidon.services.ProviderService.save_snapshot(vm_id, clean_name, exact)?
+        if snap.source_session_id.is_empty() {
+            snap.source_session_id = session.session_id.clone()
+        }
+        if snap.created_at.is_empty() {
+            snap.created_at = poseidon.util.now_rfc3339()
+        }
+
+        let idx_lk = poseidon.store.acquire_index_lock(home)?
+        defer poseidon.store.release_session_lock(move idx_lk)
+        let idx_w = poseidon.store.load_index(home)?
+        poseidon.store.upsert_snapshot(mut idx_w, snap.clone())
+        poseidon.store.save_index(home, idx_w)?
+
+        let payload = SnapshotPayload {
+            action: "save",
+            snapshots: idx_w.snapshots.clone(),
+            selected: .Some(snap.clone()),
+            share_code: snap.share_code.clone(),
+        }
+        let env = ok_envelope(
+            "snapshot",
+            "saved snapshot '${snap.name}' from VM $vm_id",
+            std.json.encode(payload),
+            .Some(session.clone()),
+            .Some("plan --from ${snap.name}"),
+        )
+        return CommandOutcome {
+            envelope: env,
+            human_text: poseidon.theme.render_snapshots(palette, idx_w.snapshots),
+        }
+    }
+
+    if act == "share" {
+        let raw_name = if !snap_name.trim().is_empty() { snap_name.trim() } else { target_key.trim() }
+        let clean_name = poseidon.util.validate_name(raw_name)?
+        let share_code = poseidon.services.ProviderService.share_snapshot(clean_name)?
+
+        let idx_lk = poseidon.store.acquire_index_lock(home)?
+        defer poseidon.store.release_session_lock(move idx_lk)
+        let idx_w = poseidon.store.load_index(home)?
+        let updated_snap = match poseidon.store.find_snapshot(idx_w, clean_name) {
+            .Some(existing) => poseidon.types.SnapshotRecord {
+                share_code: share_code.clone(),
+                ..existing
+            },
+            .None => poseidon.types.SnapshotRecord {
+                snapshot_id: poseidon.util.short_id("sn", clean_name),
+                name: clean_name.clone(),
+                provider: provider_name,
+                share_code: share_code.clone(),
+                created_at: poseidon.util.now_rfc3339(),
+            },
+        }
+        poseidon.store.upsert_snapshot(mut idx_w, updated_snap.clone())
+        poseidon.store.save_index(home, idx_w)?
+
+        let payload = SnapshotPayload {
+            action: "share",
+            snapshots: idx_w.snapshots.clone(),
+            selected: .Some(updated_snap),
+            share_code: share_code.clone(),
+        }
+        let env = ok_envelope(
+            "snapshot",
+            "shared snapshot '$clean_name' -> $share_code",
+            std.json.encode(payload),
+            .None,
+            .Some("plan --from $share_code"),
+        )
+        return CommandOutcome {
+            envelope: env,
+            human_text: poseidon.theme.render_snapshots(palette, idx_w.snapshots),
+        }
+    }
+
+    if act == "rm" || act == "delete" {
+        let raw_name = if !snap_name.trim().is_empty() { snap_name.trim() } else { target_key.trim() }
+        let clean_name = poseidon.util.validate_name(raw_name)?
+        poseidon.services.ProviderService.delete_snapshot(clean_name)?
+
+        let idx_lk = poseidon.store.acquire_index_lock(home)?
+        defer poseidon.store.release_session_lock(move idx_lk)
+        let idx_w = poseidon.store.load_index(home)?
+        let _removed = poseidon.store.delete_snapshot_record(mut idx_w, clean_name)
+        poseidon.store.save_index(home, idx_w)?
+
+        let payload = SnapshotPayload {
+            action: "rm",
+            snapshots: idx_w.snapshots.clone(),
+        }
+        let env = ok_envelope(
+            "snapshot",
+            "deleted snapshot '$clean_name'",
+            std.json.encode(payload),
+            .None,
+            .None,
+        )
+        return CommandOutcome {
+            envelope: env,
+            human_text: poseidon.theme.render_snapshots(palette, idx_w.snapshots),
+        }
+    }
+
+    fail poseidon.types.err_fail(
+        "invalid_snapshot_action",
+        "unknown snapshot action '$act'; expected save, list, share, or rm",
+    )
+}
+
+/// 22. `poseidon batch init` — writes a starter multi-task DAG manifest JSON file.
+pub fn cmd_batch_init(
+    out_path: str,
+    name: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    let manifest = poseidon.batch.starter_batch_manifest(name)
+    let target = if out_path.trim().is_empty() { "poseidon-batch.json" } else { out_path.trim() }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(target)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try {
+                std.sys.Fs.make_dir_all(parent)?
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<poseidon.types.BatchManifest>(manifest.clone(), std.json.PrettyOptions {}, mut buf)
+    buf.push_byte('\n')
+    std.sys.Fs.write_atomic(target, buf.view_of()) catch {
+        std.sys.IoError { path, .. } => fail poseidon.types.err_fail("batch_write_error", "failed to write batch manifest: $path")
+    }
+
+    let payload = BatchInitPayload {
+        output_path: target.clone(),
+        manifest: manifest.clone(),
+    }
+    let env = ok_envelope(
+        "batch",
+        "initialized starter DAG manifest '${manifest.name}' at $target",
+        std.json.encode(payload),
+        .None,
+        .Some("batch plan $target"),
+    )
+    let human: str = poseidon.theme.render_banner(palette, "Batch DAG Manifest Initialized")
+    human.push("  File       : ${palette.cyan(target)}\n")
+    human.push("  Batch Name : ${palette.gold(manifest.name)} (${manifest.tasks.len()} starter tasks)\n")
+    human.push("  Next       : ${palette.cyan("poseidon batch plan $target")}\n")
+    CommandOutcome { envelope: env, human_text: human }
+}
+
+priv fn plan_batch_internal(
+    home: str,
+    manifest_path: str,
+    cwd: str,
+    concurrency_override: u64,
+) -> (poseidon.types.BatchManifest, poseidon.types.BatchRunRecord) needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let cfg = poseidon.store.load_config(home)?
+    let manifest = poseidon.batch.load_batch_manifest(manifest_path)?
+
+    let policy_cap = if cfg.budget.max_concurrent_vms < 1 { 1 } else { cfg.budget.max_concurrent_vms }
+    let req_cap = if concurrency_override > 0 && concurrency_override < policy_cap {
+        concurrency_override
+    } else {
+        policy_cap
+    }
+    let waves = poseidon.batch.validate_and_schedule_waves(manifest, req_cap)?
+
+    let git_info = poseidon.services.GitService.inspect_repo(cwd, manifest.base_ref)?
+    let source_mode = if !manifest.source_mode.trim().is_empty() {
+        manifest.source_mode.trim()
+    } else if git_info.has_remote {
+        "remote"
+    } else {
+        "bundle"
+    }
+    poseidon.workspace.validate_source_mode(git_info, source_mode)?
+
+    let limits_opt: Option<poseidon.types.AccountLimits> = try {
+        Option<poseidon.types.AccountLimits>.Some(poseidon.services.ProviderService.account_limits()?)
+    } catch {
+        poseidon.types.PoseidonError { .. } => Option<poseidon.types.AccountLimits>.None
+    }
+    let base_hour_cents = match limits_opt {
+        .Some(l) => l.vm_hour_cents,
+        .None => 4u64,
+    }
+    let min_cap = if manifest.max_concurrency < req_cap { manifest.max_concurrency } else { req_cap }
+    let eff_conc = if min_cap < 1 { 1 } else { min_cap }
+
+    let rec = poseidon.batch.build_initial_batch_record(
+        manifest,
+        git_info,
+        source_mode,
+        waves,
+        eff_conc,
+        base_hour_cents,
+    )
+
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+    poseidon.store.upsert_batch(mut idx, rec.clone())
+    poseidon.store.save_index(home, idx)?
+
+    (manifest, rec)
+}
+
+priv fn persist_batch_atomic(
+    home: str,
+    rec: poseidon.types.BatchRunRecord,
+) needs { std.sys.Fs, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    let idx_lk = poseidon.store.acquire_index_lock(home)?
+    defer poseidon.store.release_session_lock(move idx_lk)
+    let idx = poseidon.store.load_index(home)?
+    poseidon.store.upsert_batch(mut idx, rec.clone())
+    poseidon.store.save_index(home, idx)?
+}
+
+/// 23. `poseidon batch plan` — validates DAG, resolves waves, anchors single base commit, and estimates max compute cost.
+pub fn cmd_batch_plan(
+    home: str,
+    manifest_path: str,
+    cwd: str,
+    concurrency_override: u64,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    let (_manifest, rec) = plan_batch_internal(home, manifest_path, cwd, concurrency_override)?
+    let env = ok_envelope(
+        "batch",
+        "planned batch '${rec.name}' (${rec.tasks.len()} task(s) across ${rec.waves.len()} wave(s))",
+        std.json.encode(rec),
+        .None,
+        .Some("batch run $manifest_path"),
+    )
+    CommandOutcome {
+        envelope: env,
+        human_text: poseidon.theme.render_batch_run(palette, rec),
+    }
+}
+
+/// 24. `poseidon batch run` — executes topological dependency waves honoring concurrency caps and upstream failure blocking.
+pub fn cmd_batch_run(
+    home: str,
+    manifest_path: str,
+    opts: BatchRunOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    let cfg = poseidon.store.load_config(home)?
+    let (manifest, rec) = plan_batch_internal(home, manifest_path, opts.cwd, opts.concurrency_override)?
+    if opts.dry_run {
+        let env = ok_envelope(
+            "batch",
+            "dry-run planned batch '${rec.name}' (${rec.tasks.len()} task(s) across ${rec.waves.len()} wave(s))",
+            std.json.encode(rec),
+            .None,
+            .Some("batch run $manifest_path"),
+        )
+        return CommandOutcome {
+            envelope: env,
+            human_text: poseidon.theme.render_batch_run(palette, rec),
+        }
+    }
+
+    let caps = poseidon.services.ProviderService.capabilities()
+    rec.status = "running"
+    rec.updated_at = poseidon.util.now_rfc3339()
+    persist_batch_atomic(home, rec)?
+
+    for w_idx in 0..rec.waves.len() {
+        let wave_ids = rec.waves[w_idx].clone()
+        let started_in_wave: Vec<(str, str)> = []
+
+        // Phase 1: Start all eligible tasks in this wave (blocking any with failed upstream deps!)
+        for t_idx in 0..wave_ids.len() {
+            let tid = wave_ids[t_idx].clone()
+            let .Some(spec) = poseidon.batch.find_task_spec(manifest, tid) else {
+                continue
+            }
+
+            if poseidon.batch.has_failed_dependency(spec, rec.tasks) is .Some(bad_dep) {
+                poseidon.batch.update_task_status(
+                    mut rec,
+                    tid,
+                    "blocked",
+                    "",
+                    "",
+                    "",
+                    "blocked by failed upstream dependency '$bad_dep'",
+                )
+                rec.updated_at = poseidon.util.now_rfc3339()
+                persist_batch_atomic(home, rec)?
+                continue
+            }
+
+            poseidon.batch.update_task_status(mut rec, tid, "running", "", "", "", "")
+            rec.updated_at = poseidon.util.now_rfc3339()
+            persist_batch_atomic(home, rec)?
+
+            let raw_tname = if spec.name.trim().is_empty() { spec.id.clone() } else { spec.name.trim() }
+            let sess_name = poseidon.util.slugify("${rec.name}-$raw_tname")
+            let req_id = "${rec.batch_id}:${spec.id}"
+            let task_ttl = if caps.supports_ttl { spec.ttl_seconds } else { 0u64 }
+
+            let start_res = try {
+                Result<CommandOutcome, poseidon.types.PoseidonError>.Ok(
+                    cmd_start(
+                        home,
+                        StartOptions {
+                            name: sess_name,
+                            cwd: opts.cwd.clone(),
+                            source_mode: rec.source_mode.clone(),
+                            base_ref: rec.base_commit.clone(),
+                            vm_size: spec.vm_size.clone(),
+                            ttl_seconds: task_ttl,
+                            ttl_explicit: false,
+                            profile: spec.profile.clone(),
+                            from_snapshot: spec.from_snapshot.clone(),
+                            message: spec.prompt.clone(),
+                            request_id: req_id,
+                            auto_destroy_on_merge: spec.auto_destroy_on_merge,
+                            auto_destroy_explicit: spec.auto_destroy_on_merge,
+                            no_notify: opts.no_notify,
+                            no_env: true,
+                        },
+                        palette,
+                    )?
+                )
+            } catch {
+                e => Result<CommandOutcome, poseidon.types.PoseidonError>.Err(e)
+            }
+
+            match start_res {
+                .Err(err) => {
+                    poseidon.batch.update_task_status(mut rec, tid, "failed", "", "", "", err.message)
+                    rec.updated_at = poseidon.util.now_rfc3339()
+                    persist_batch_atomic(home, rec)?
+                },
+                .Ok(out) => {
+                    let dec_sid = out.envelope.session_id.clone() ?? ""
+                    let dec_vid: str = if !out.envelope.data.is_empty() {
+                        let s_res: Option<poseidon.types.SessionRecord> = try {
+                            .Some(std.json.decode<poseidon.types.SessionRecord>(out.envelope.data)?)
+                        } catch {
+                            std.json.Bad { .. } => .None
+                        }
+                        match s_res {
+                            .Some(sr) => sr.vm_id ?? "",
+                            .None => "",
+                        }
+                    } else {
+                        ""
+                    }
+                    if !out.envelope.ok {
+                        poseidon.batch.update_task_status(
+                            mut rec,
+                            tid,
+                            "failed",
+                            dec_sid,
+                            dec_vid,
+                            "",
+                            out.envelope.message,
+                        )
+                        rec.updated_at = poseidon.util.now_rfc3339()
+                        persist_batch_atomic(home, rec)?
+                    } else {
+                        poseidon.batch.update_task_status(mut rec, tid, "running", dec_sid.clone(), dec_vid, "", "")
+                        rec.updated_at = poseidon.util.now_rfc3339()
+                        persist_batch_atomic(home, rec)?
+                        started_in_wave.push((tid, dec_sid))
+                    }
+                },
+            }
+        }
+
+        // Phase 2: Wait for started wave tasks, optionally export verified refs and stop VMs to release slots!
+        for s_idx in 0..started_in_wave.len() {
+            let (tid, sid) = started_in_wave[s_idx].clone()
+            let wait_res = try {
+                Result<CommandOutcome, poseidon.types.PoseidonError>.Ok(
+                    cmd_wait(home, sid, opts.wait_timeout_secs, opts.wait_poll_secs, opts.no_notify, palette)?
+                )
+            } catch {
+                e => Result<CommandOutcome, poseidon.types.PoseidonError>.Err(e)
+            }
+
+            match wait_res {
+                .Err(err) => {
+                    poseidon.batch.update_task_status(mut rec, tid, "failed", sid, "", "", err.message)
+                    rec.updated_at = poseidon.util.now_rfc3339()
+                    persist_batch_atomic(home, rec)?
+                    continue
+                },
+                .Ok(w_out) => {
+                    if !w_out.envelope.ok {
+                        poseidon.batch.update_task_status(mut rec, tid, "failed", sid, "", "", w_out.envelope.message)
+                        rec.updated_at = poseidon.util.now_rfc3339()
+                        persist_batch_atomic(home, rec)?
+                        continue
+                    }
+                },
+            }
+
+            let exported_ref: str = ""
+            if opts.auto_export {
+                let exp_res = try {
+                    Result<CommandOutcome, poseidon.types.PoseidonError>.Ok(
+                        cmd_export(home, sid, "", true, opts.no_notify, palette)?
+                    )
+                } catch {
+                    e => Result<CommandOutcome, poseidon.types.PoseidonError>.Err(e)
+                }
+                match exp_res {
+                    .Err(err) => {
+                        poseidon.batch.update_task_status(mut rec, tid, "failed", sid, "", "", err.message)
+                        rec.updated_at = poseidon.util.now_rfc3339()
+                        persist_batch_atomic(home, rec)?
+                        continue
+                    },
+                    .Ok(e_out) => {
+                        let r_opt: Option<poseidon.types.ExportReceipt> = try {
+                            .Some(std.json.decode<poseidon.types.ExportReceipt>(e_out.envelope.data)?)
+                        } catch {
+                            std.json.Bad { .. } => .None
+                        }
+                        if r_opt is .Some(rc) {
+                            exported_ref = rc.local_ref
+                        }
+                    },
+                }
+            }
+
+            if opts.auto_stop && caps.preserves_disk {
+                let _ = try {
+                    let _s = cmd_stop(home, sid, false, palette)?
+                    0u64
+                } catch {
+                    poseidon.types.PoseidonError { .. } => 0u64
+                }
+            }
+
+            poseidon.batch.update_task_status(mut rec, tid, "completed", sid, "", exported_ref, "")
+            rec.updated_at = poseidon.util.now_rfc3339()
+            persist_batch_atomic(home, rec)?
+        }
+    }
+
+    rec.status = poseidon.batch.summarize_batch_status(rec)
+    rec.updated_at = poseidon.util.now_rfc3339()
+    persist_batch_atomic(home, rec)?
+
+    let all_ok = rec.status == "completed"
+    emit_event(
+        home,
+        cfg,
+        EventSpec {
+            event_type: if all_ok { "batch_completed" } else { "batch_failed" },
+            severity: if all_ok { "info" } else { "error" },
+            title: if all_ok { "Poseidon · Batch Completed (${rec.name})" } else { "Poseidon · Batch Failed (${rec.name})" },
+            body: "Batch ${rec.batch_id} finished with status '${rec.status}' across ${rec.waves.len()} wave(s).",
+            session_id: rec.batch_id.clone(),
+            session_name: rec.name.clone(),
+            vm_id: "",
+        },
+        opts.no_notify,
+    )
+
+    let env = if all_ok {
+        ok_envelope(
+            "batch",
+            "batch '${rec.name}' (${rec.batch_id}) completed all ${rec.tasks.len()} task(s)",
+            std.json.encode(rec),
+            .None,
+            .None,
+        )
+    } else {
+        poseidon.types.CliEnvelope {
+            ok: false,
+            command: "batch",
+            exit_code: poseidon.types.EXIT_ERROR,
+            error_code: .Some("batch_failed"),
+            message: "batch '${rec.name}' (${rec.batch_id}) ended with status '${rec.status}'",
+            data: std.json.encode(rec),
+        }
+    }
+    CommandOutcome {
+        envelope: env,
+        human_text: poseidon.theme.render_batch_run(palette, rec),
+    }
+}
+
+/// 25. `poseidon batch status` — displays wave timeline & live task state for a persisted batch DAG run.
+pub fn cmd_batch_status(
+    home: str,
+    key: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    if key.trim().is_empty() {
+        fail poseidon.types.err_fail("missing_batch", "provide a batch id or batch name")
+    }
+    let idx = poseidon.store.load_index(home)?
+    let rec = match poseidon.store.find_batch(idx, key) {
+        .Some(b) => b,
+        .None => fail poseidon.types.err_fail("batch_not_found", "batch '$key' not found"),
+    }
+    let env = ok_envelope(
+        "batch",
+        "batch '${rec.name}' (${rec.batch_id}): ${rec.status}",
+        std.json.encode(rec),
+        .None,
+        .None,
+    )
+    CommandOutcome {
+        envelope: env,
+        human_text: poseidon.theme.render_batch_run(palette, rec),
+    }
+}
+
+/// 26. `poseidon batch list` — lists all recorded batch DAG runs.
+pub fn cmd_batch_list(
+    home: str,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { std.sys.Fs } fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    let idx = poseidon.store.load_index(home)?
+    let payload = BatchListPayload { batches: idx.batches.clone() }
+    let env = ok_envelope(
+        "batch",
+        "${idx.batches.len()} batch run(s)",
+        std.json.encode(payload),
+        .None,
+        .None,
+    )
+    CommandOutcome {
+        envelope: env,
+        human_text: poseidon.theme.render_batches_list(palette, idx.batches),
+    }
+}
+
+/// 27. `poseidon watch` — continuous Fleet Watch Daemon reconciling external VMs, metrics, TTLs, and merged VM auto-destroy.
+pub fn cmd_watch(
+    home: str,
+    opts: WatchOptions,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs {
+    poseidon.services.ProviderService,
+    poseidon.services.GitService,
+    poseidon.services.NotifyService,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+} fails { poseidon.types.PoseidonError } {
+    poseidon.store.ensure_store_dirs(home)?
+    if opts.json_mode && opts.max_ticks == 0 {
+        fail poseidon.types.err_conflict(
+            "watch_requires_max_ticks_for_json",
+            "`poseidon watch --json` requires `--max-ticks <N>` to preserve the single-object JSON contract",
+            "watch --max-ticks 1 --json",
+        )
+    }
+
+    let step = if opts.interval_secs == 0 { 30u64 } else { opts.interval_secs }
+    let ticks: Vec<poseidon.types.WatchTickSummary> = []
+    let human_buf: str = if opts.max_ticks > 0 {
+        poseidon.theme.render_banner(palette, "Olympus Fleet Guardian · Watch")
+    } else {
+        ""
+    }
+
+    if opts.max_ticks == 0 && !opts.json_mode {
+        let hdr = poseidon.theme.render_banner(palette, "Olympus Fleet Guardian · Watch (every ${step}s)")
+        let _ = try {
+            std.sys.Stdio.write_out(hdr)?
+            0u64
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+    }
+
+    loop (tick_num: u64 = 1) {
+        let before_known: u64 = try {
+            let pre = poseidon.store.load_index(home)?
+            pre.known_external_vm_ids.len()
+        } catch {
+            poseidon.types.PoseidonError { .. } => 0u64
+        }
+
+        let rec_opt: Option<ReconcilePayload> = try {
+            let r_out = cmd_reconcile(
+                home,
+                ReconcileOptions {
+                    target_branch: opts.target_branch.clone(),
+                    auto_destroy: opts.auto_destroy,
+                    check_pr: opts.check_pr,
+                    no_notify: opts.no_notify,
+                },
+                palette,
+            )?
+            .Some(std.json.decode<ReconcilePayload>(r_out.envelope.data)?)
+        } catch {
+            poseidon.types.PoseidonError { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+
+        let after_known: u64 = try {
+            let post = poseidon.store.load_index(home)?
+            post.known_external_vm_ids.len()
+        } catch {
+            poseidon.types.PoseidonError { .. } => before_known
+        }
+        let newly_det = if after_known > before_known { after_known - before_known } else { 0u64 }
+
+        let met_sampled: u64 = 0
+        let res_alerts: u64 = 0
+        if opts.collect_metrics {
+            let m_opt: Option<MetricsPayload> = try {
+                let m_out = cmd_metrics(home, "", false, opts.no_notify, palette)?
+                .Some(std.json.decode<MetricsPayload>(m_out.envelope.data)?)
+            } catch {
+                poseidon.types.PoseidonError { .. } => .None,
+                std.json.Bad { .. } => .None,
+            }
+            if m_opt is .Some(mp) {
+                met_sampled = mp.items.len()
+                res_alerts = mp.alert_count
+            }
+        }
+
+        let (disc_ext, exp_ttls, merged_n, dest_n) = match rec_opt {
+            .Some(rp) => (rp.external_vms_detected, rp.expiring_warnings, rp.merged_count, rp.destroyed_count),
+            .None => (0u64, 0u64, 0u64, 0u64),
+        }
+
+        let summary = poseidon.types.WatchTickSummary {
+            tick: tick_num,
+            timestamp: poseidon.util.now_rfc3339(),
+            discovered_external: disc_ext,
+            newly_detected_external: newly_det,
+            metrics_sampled: met_sampled,
+            resource_alerts: res_alerts,
+            expiring_ttls: exp_ttls,
+            merged_found: merged_n,
+            auto_destroyed: dest_n,
+        }
+
+        let line = poseidon.theme.render_watch_tick(palette, summary)
+        if opts.max_ticks == 0 {
+            let _ = try {
+                std.sys.Stdio.write_out(line)?
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            std.sys.Clock.sleep(std.time.seconds(step.to_i64()))
+            continue(tick_num + 1)
+        }
+
+        human_buf.push(line)
+        ticks.push(summary)
+        if tick_num >= opts.max_ticks {
+            break
+        }
+        std.sys.Clock.sleep(std.time.seconds(step.to_i64()))
+        continue(tick_num + 1)
+    }
+
+    let payload = WatchPayload {
+        ticks_completed: ticks.len(),
+        interval_seconds: step,
+        ticks,
+    }
+    let env = ok_envelope(
+        "watch",
+        "completed ${payload.ticks_completed} fleet watch tick(s)",
+        std.json.encode(payload),
+        .None,
+        .None,
+    )
+    CommandOutcome { envelope: env, human_text: human_buf }
+}
+
+/// 28. `poseidon metrics --watch` — repeated telemetry sampling loop building live sparkline trends.
+pub fn cmd_metrics_watch(
+    home: str,
+    key: str,
+    all_remote: bool,
+    no_notify: bool,
+    interval_secs: u64,
+    max_ticks: u64,
+    json_mode: bool,
+    palette: poseidon.theme.Palette,
+) -> CommandOutcome needs { poseidon.services.ProviderService, poseidon.services.NotifyService, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { poseidon.types.PoseidonError } {
+    if json_mode && max_ticks == 0 {
+        fail poseidon.types.err_conflict(
+            "watch_requires_max_ticks_for_json",
+            "`poseidon metrics --watch --json` requires `--max-ticks <N>` to preserve the single-object JSON contract",
+            "metrics --watch --max-ticks 3 --json",
+        )
+    }
+    let step = if interval_secs == 0 { 10u64 } else { interval_secs }
+    loop (tick: u64 = 1) {
+        let out = cmd_metrics(home, key, all_remote, no_notify, palette)?
+        if max_ticks > 0 && tick >= max_ticks {
+            break out
+        }
+        if !json_mode {
+            let _ = try {
+                std.sys.Stdio.write_out(out.human_text)?
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+        }
+        std.sys.Clock.sleep(std.time.seconds(step.to_i64()))
+        continue(tick + 1)
+    }
+}
+
+/// Builds a live `DashboardSnapshot` combining local index, remote discovery, metrics, notifications, snapshots, and batches.
 pub fn build_dashboard_snapshot(
     home: str,
     probe_metrics: bool,
@@ -2788,6 +3678,8 @@ pub fn build_dashboard_snapshot(
         notifications: notifs,
         budget_policy: cfg.budget,
         account_limits: limits_opt,
+        snapshots: idx.snapshots,
+        batches: idx.batches,
     }
 }
 
@@ -2883,6 +3775,8 @@ pub fn cmd_dashboard(
         sessions_count: snap.sessions.len(),
         external_vms_count: ext_count,
         metrics_count: snap.metrics.len(),
+        snapshots_count: snap.snapshots.len(),
+        batches_count: snap.batches.len(),
     }
     let env = ok_envelope(
         "dashboard",
@@ -2893,7 +3787,7 @@ pub fn cmd_dashboard(
     )
     let human: str = poseidon.theme.render_banner(palette, "Olympus Control Sanctuary Generated")
     human.push("  HTML File  : ${palette.cyan(target_path)}\n")
-    human.push("  Fleet      : ${snap.sessions.len()} managed · $ext_count external · ${snap.metrics.len()} metric snapshots\n")
+    human.push("  Fleet      : ${snap.sessions.len()} managed · $ext_count external · ${snap.metrics.len()} metrics · ${snap.snapshots.len()} snapshots · ${snap.batches.len()} batches\n")
     if opened {
         let opened_s = palette.emerald("opened")
         human.push("  Browser    : $opened_s\n")

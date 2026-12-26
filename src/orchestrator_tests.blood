@@ -656,3 +656,384 @@ test "cli --json contract emits single valid json object with zero ANSI escapes"
         }
     }
 }
+
+test "v0.2.0 snapshot lifecycle: save, list, share, warm-start --from, delete, and capability gate" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_snap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        let ms_check = ms.share()
+        defer poseidon.provider.mock.release_mock_state(move ms_check)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let s1 = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    name: "base-env",
+                    source_mode: "bundle",
+                    ttl_seconds: 3600,
+                    message: "Install deps",
+                },
+                pal,
+            )?
+            assert s1.envelope.ok
+
+            let save_out = poseidon.orchestrator.cmd_snapshot(home, "save", "base-env", "warm-deps-v1", true, pal)?
+            assert save_out.envelope.ok
+            let save_p = std.json.decode<poseidon.orchestrator.SnapshotPayload>(save_out.envelope.data)?
+            assert save_p.action == "save"
+            assert save_p.snapshots.len() == 1
+            assert save_p.selected is .Some(_)
+            if save_p.selected is .Some(sn) {
+                assert sn.name == "warm-deps-v1"
+                assert sn.exact
+            }
+
+            let list_out = poseidon.orchestrator.cmd_snapshot(home, "list", "", "", false, pal)?
+            assert list_out.envelope.ok
+            let list_p = std.json.decode<poseidon.orchestrator.SnapshotPayload>(list_out.envelope.data)?
+            assert list_p.snapshots.len() == 1
+
+            let share_out = poseidon.orchestrator.cmd_snapshot(home, "share", "warm-deps-v1", "", false, pal)?
+            assert share_out.envelope.ok
+            let share_p = std.json.decode<poseidon.orchestrator.SnapshotPayload>(share_out.envelope.data)?
+            assert share_p.share_code.starts_with("bsh_")
+
+            let warm_plan_out = poseidon.orchestrator.cmd_plan(
+                home,
+                poseidon.orchestrator.PlanOptions {
+                    name: "warm-worker",
+                    source_mode: "bundle",
+                    from_snapshot: "warm-deps-v1",
+                    ttl_seconds: 3600,
+                },
+                pal,
+            )?
+            assert warm_plan_out.envelope.ok
+            let warm_plan = std.json.decode<poseidon.types.PlanRecord>(warm_plan_out.envelope.data)?
+            assert warm_plan.from_snapshot == "warm-deps-v1"
+
+            let warm_start_out = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    plan_id: warm_plan.plan_id.clone(),
+                    message: "Warm-started task",
+                },
+                pal,
+            )?
+            assert warm_start_out.envelope.ok
+            let warm_sess = std.json.decode<poseidon.types.SessionRecord>(warm_start_out.envelope.data)?
+            assert warm_sess.from_snapshot == "warm-deps-v1"
+
+            let rm_out = poseidon.orchestrator.cmd_snapshot(home, "rm", "warm-deps-v1", "", false, pal)?
+            assert rm_out.envelope.ok
+            let rm_p = std.json.decode<poseidon.orchestrator.SnapshotPayload>(rm_out.envelope.data)?
+            assert rm_p.snapshots.is_empty()
+        }
+
+        let snap = poseidon.provider.mock.snapshot_state(ms_check)
+        assert snap.vms.len() == 2
+        assert snap.snapshots.is_empty()
+
+        // Restricted provider (Docker/SSH) lacking supports_snapshots must reject --from and snapshot save
+        let ms_res = poseidon.provider.mock.new_mock_state_with("ssh", poseidon.provider.mock.mock_restricted_capabilities())
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms_res),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let plan_rejected = try {
+                let _ = poseidon.orchestrator.cmd_plan(
+                    home,
+                    poseidon.orchestrator.PlanOptions {
+                        name: "ssh-snap-fail",
+                        source_mode: "bundle",
+                        from_snapshot: "warm-deps-v1",
+                    },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "capability_missing"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert plan_rejected
+
+            let save_rejected = try {
+                let _ = poseidon.orchestrator.cmd_snapshot(home, "save", "base-env", "nope", false, pal)?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "capability_missing"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert save_rejected
+
+            // SSH/Docker plan WITHOUT explicit --ttl or --from succeeds with ttl_seconds = 0 and a clear warning!
+            let ssh_home = std.path.join(home, "ssh-home")
+            let ssh_ok = poseidon.orchestrator.cmd_plan(
+                ssh_home,
+                poseidon.orchestrator.PlanOptions {
+                    name: "ssh-portable",
+                    source_mode: "bundle",
+                },
+                pal,
+            )?
+            assert ssh_ok.envelope.ok
+            let ssh_plan = std.json.decode<poseidon.types.PlanRecord>(ssh_ok.envelope.data)?
+            assert ssh_plan.provider == "ssh"
+            assert ssh_plan.ttl_seconds == 0
+        }
+    }
+}
+
+test "v0.2.0 batch DAG lifecycle: init, plan, multi-wave run with auto-export & auto-stop, cycle guard, and failure blocking" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_batch_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let manifest_path = std.path.join(home, "wave.json")
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        let ms_check = ms.share()
+        defer poseidon.provider.mock.release_mock_state(move ms_check)
+        let gs = new_git_mock(false)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            let init_out = poseidon.orchestrator.cmd_batch_init(manifest_path, "olympus-wave", pal)?
+            assert init_out.envelope.ok
+
+            let plan_out = poseidon.orchestrator.cmd_batch_plan(home, manifest_path, ".", 2, pal)?
+            assert plan_out.envelope.ok
+            let planned = std.json.decode<poseidon.types.BatchRunRecord>(plan_out.envelope.data)?
+            assert planned.status == "planned"
+            assert planned.waves.len() == 2
+            assert planned.waves[0].len() == 2
+            assert planned.waves[1].len() == 1
+
+            let run_out = poseidon.orchestrator.cmd_batch_run(
+                home,
+                manifest_path,
+                poseidon.orchestrator.BatchRunOptions {
+                    cwd: ".",
+                    concurrency_override: 2,
+                    auto_export: true,
+                    auto_stop: true,
+                    dry_run: false,
+                    wait_timeout_secs: 10,
+                    wait_poll_secs: 1,
+                    no_notify: true,
+                },
+                pal,
+            )?
+            assert run_out.envelope.ok
+            let ran = std.json.decode<poseidon.types.BatchRunRecord>(run_out.envelope.data)?
+            assert ran.status == "completed"
+            assert ran.tasks.len() == 3
+            for i in 0..ran.tasks.len() {
+                assert ran.tasks[i].state == "completed"
+                assert !ran.tasks[i].session_id.is_empty()
+                assert !ran.tasks[i].vm_id.is_empty()
+                assert ran.tasks[i].exported_ref.starts_with("refs/poseidon/")
+            }
+
+            let st_out = poseidon.orchestrator.cmd_batch_status(home, ran.batch_id, pal)?
+            assert st_out.envelope.ok
+            let ls_out = poseidon.orchestrator.cmd_batch_list(home, pal)?
+            assert ls_out.envelope.ok
+            let ls_p = std.json.decode<poseidon.orchestrator.BatchListPayload>(ls_out.envelope.data)?
+            assert ls_p.batches.len() >= 1
+            assert ls_p.batches[ls_p.batches.len() - 1].status == "completed"
+
+            // Cycle rejection
+            let cycle_path = std.path.join(home, "cycle.json")
+            let cycle_json = "{\"name\":\"bad-cycle\",\"tasks\":[{\"id\":\"a\",\"prompt\":\"x\",\"dependsOn\":[\"b\"]},{\"id\":\"b\",\"prompt\":\"y\",\"dependsOn\":[\"a\"]}]}\n"
+            std.sys.write_text(cycle_path, cycle_json)?
+            let cycle_hit = try {
+                let _ = poseidon.orchestrator.cmd_batch_plan(home, cycle_path, ".", 2, pal)?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "dag_cycle"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert cycle_hit
+
+            // Upstream failure blocks downstream task without allocating a doomed VM
+            setup_mock_execs(ms_check, true)
+            let block_path = std.path.join(home, "block.json")
+            let block_json = "{\"name\":\"fail-chain\",\"tasks\":[{\"id\":\"step1\",\"prompt\":\"first\",\"dependsOn\":[]},{\"id\":\"step2\",\"prompt\":\"second\",\"dependsOn\":[\"step1\"]}]}\n"
+            std.sys.write_text(block_path, block_json)?
+            let fail_run = poseidon.orchestrator.cmd_batch_run(
+                home,
+                block_path,
+                poseidon.orchestrator.BatchRunOptions {
+                    cwd: ".",
+                    concurrency_override: 2,
+                    auto_export: false,
+                    auto_stop: true,
+                    wait_timeout_secs: 5,
+                    wait_poll_secs: 1,
+                    no_notify: true,
+                },
+                pal,
+            )?
+            assert !fail_run.envelope.ok
+            assert fail_run.envelope.exit_code == poseidon.types.EXIT_ERROR
+            let fail_rec = std.json.decode<poseidon.types.BatchRunRecord>(fail_run.envelope.data)?
+            assert fail_rec.status == "failed"
+            assert fail_rec.tasks[0].state == "failed"
+            assert fail_rec.tasks[1].state == "blocked"
+            assert fail_rec.tasks[1].vm_id.is_empty()
+        }
+    }
+}
+
+test "v0.2.0 fleet watch daemon runs bounded ticks and dashboard embeds snapshots & batches" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon_watch_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+
+        let ms = poseidon.provider.mock.new_mock_state()
+        setup_mock_execs(ms, false)
+        poseidon.provider.mock.set_exec_response(
+            ms,
+            "POSEIDON_HEAD=",
+            poseidon.types.ExecResult {
+                exit_code: 0,
+                stdout: "POSEIDON_HEAD=deadbeef1234567890abcdef1234567890abcdef\nPOSEIDON_DIGEST=1122334455667788\nPOSEIDON_UNTRACKED_BEGIN\nPOSEIDON_UNTRACKED_END\n",
+                stderr: "",
+            },
+        )
+        poseidon.provider.mock.seed_external_vm(
+            ms,
+            poseidon.types.RemoteVm {
+                id: "bx_ext_watch_1",
+                provider: "boat",
+                name: "dashboard-vm",
+                state: "running",
+                vm_type: "default",
+                vcpu: 4,
+                memory_gb: 8,
+            },
+        )
+        let gs = new_git_mock(true)
+        defer std.sync.Shared.release_mutex(move gs)
+        let pal = poseidon.theme.Palette { color: false }
+
+        provide {
+            std.sys.Clock.Fixed,
+            std.sys.Stdio.Capture,
+            poseidon.provider.mock.MockProvider(move ms),
+            poseidon.merge.GitMock(gs),
+            poseidon.notify.NotifierMemory,
+        } {
+            // Seed a session, snapshot, and batch plan for watch + dashboard verification
+            let _st = poseidon.orchestrator.cmd_start(
+                home,
+                poseidon.orchestrator.StartOptions {
+                    name: "auth",
+                    source_mode: "bundle",
+                    ttl_seconds: 3600,
+                    message: "ship auth",
+                    auto_destroy_on_merge: true,
+                    auto_destroy_explicit: true,
+                    no_notify: true,
+                },
+                pal,
+            )?
+            let _sn = poseidon.orchestrator.cmd_snapshot(home, "save", "auth", "snap-watch", false, pal)?
+            let _w = poseidon.orchestrator.cmd_wait(home, "auth", 10, 1, true, pal)?
+            let _ex = poseidon.orchestrator.cmd_export(home, "auth", "", true, true, pal)?
+
+            let bpath = std.path.join(home, "b.json")
+            let _bi = poseidon.orchestrator.cmd_batch_init(bpath, "dash-wave", pal)?
+            let _bp = poseidon.orchestrator.cmd_batch_plan(home, bpath, ".", 2, pal)?
+
+            // Watch requires --max-ticks under --json
+            let inf_blocked = try {
+                let _ = poseidon.orchestrator.cmd_watch(
+                    home,
+                    poseidon.orchestrator.WatchOptions { max_ticks: 0, json_mode: true },
+                    pal,
+                )?
+                false
+            } catch {
+                poseidon.types.PoseidonError { code, exit_code, .. } => {
+                    assert code == "watch_requires_max_ticks_for_json"
+                    assert exit_code == poseidon.types.EXIT_CONFLICT
+                    true
+                }
+            }
+            assert inf_blocked
+
+            // Bounded watch runs 2 ticks: tick 1 discovers external VM & auto-destroys merged VM; tick 2 sees 0 newly detected
+            let w_out = poseidon.orchestrator.cmd_watch(
+                home,
+                poseidon.orchestrator.WatchOptions {
+                    interval_secs: 1,
+                    max_ticks: 2,
+                    auto_destroy: true,
+                    collect_metrics: true,
+                    target_branch: "main",
+                    check_pr: false,
+                    no_notify: true,
+                    json_mode: true,
+                },
+                pal,
+            )?
+            assert w_out.envelope.ok
+            let wp = std.json.decode<poseidon.orchestrator.WatchPayload>(w_out.envelope.data)?
+            assert wp.ticks_completed == 2
+            assert wp.ticks[0].discovered_external == 1
+            assert wp.ticks[0].newly_detected_external == 1
+            assert wp.ticks[0].merged_found == 1
+            assert wp.ticks[0].auto_destroyed == 1
+            assert wp.ticks[1].newly_detected_external == 0
+
+            // Dashboard embeds both saved snapshots and planned batches into HTML
+            let dash_path = std.path.join(home, "olympus-v2.html")
+            let d_out = poseidon.orchestrator.cmd_dashboard(
+                home,
+                poseidon.orchestrator.DashboardOptions { out_path: dash_path.clone(), json_mode: true },
+                pal,
+            )?
+            assert d_out.envelope.ok
+            let dp = std.json.decode<poseidon.orchestrator.DashboardPayload>(d_out.envelope.data)?
+            assert dp.snapshots_count == 1
+            assert dp.batches_count == 1
+            let html = std.sys.Fs.read_text(dash_path)?
+            assert html.contains("Waves &amp; Snapshots") || html.contains("Waves & Snapshots")
+            assert html.contains("snap-watch")
+            assert html.contains("dash-wave")
+        }
+    }
+}

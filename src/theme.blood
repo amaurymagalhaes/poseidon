@@ -119,9 +119,12 @@ pub fn status_sigil(p: Palette, state: str) -> str {
         "waiting_input" | "waiting_for_input" => p.amber("[⚡ INPUT]"),
         "delivery_unknown" => p.amber("[⚠ DELIVERY]"),
         "completed" | "done" | "ok" | "pass" | "healthy" => p.emerald("[✓ DONE]"),
+        "exported" => p.gold("[✦ EXPORTED]"),
         "merged" => p.gold("[✦ MERGED]"),
         "merged_and_destroyed" => p.gold("[✦ MERGED·DEL]"),
         "failed" | "error" | "critical" | "unhealthy" => p.crimson("[✕ FAILED]"),
+        "blocked" | "skipped" | "cancelled" | "canceled" => p.amber("[⊘ BLOCKED]"),
+        "partial" => p.amber("[▲ PARTIAL]"),
         "warn" | "warning" | "degraded" => p.amber("[▲ WARN]"),
         "external" => p.amber("[👁 EXTERNAL]"),
         "orphan" | "orphan_managed" => p.amber("[⚠ ORPHAN]"),
@@ -210,8 +213,8 @@ pub fn render_help(p: Palette) -> str {
     push_cmd_row(mut out, p, "destroy <target>", "Explicitly delete VM (requires confirm + fresh export receipt)")
     out.push_byte('\n')
 
-    // Fleet, Telemetry & Sanctuary Operations (10 commands -> 22 total)
-    out.push_str(section_title(p, "FLEET, TELEMETRY & SANCTUARY COMMANDS (10)"))
+    // Fleet, Orchestration & Sanctuary Operations (13 commands -> 25 total)
+    out.push_str(section_title(p, "FLEET, ORCHESTRATION & SANCTUARY COMMANDS (13)"))
     push_cmd_row(mut out, p, "list", "Fleet ledger of managed sessions + orphan/external VMs")
     push_cmd_row(mut out, p, "discover", "Scan provider for managed, orphan & external dashboard VMs")
     push_cmd_row(mut out, p, "adopt <vm-id>", "Adopt an orphan or dashboard-created external VM")
@@ -222,13 +225,17 @@ pub fn render_help(p: Palette) -> str {
     push_cmd_row(mut out, p, "budget (limits)", "Inspect or update VM concurrency, TTL & spend guardrails")
     push_cmd_row(mut out, p, "notify", "Inspect notification channels, history, or fire test alert")
     push_cmd_row(mut out, p, "dashboard", "Generate or serve the Aquatic-Olympian visual Fleet Console")
+    push_cmd_row(mut out, p, "snapshot (save|list|share|rm)", "Save, list, share (bsh_...), or remove warm-start snapshots")
+    push_cmd_row(mut out, p, "batch / queue (init|plan|run|status|list)", "Orchestrate dependency-ordered parallel VM DAG waves")
+    push_cmd_row(mut out, p, "watch", "Guardian loop for external VMs, metrics, TTLs & merges")
     out.push_byte('\n')
 
     // Global & Orchestration Flags
     out.push_str(section_title(p, "KEY FLAGS"))
     push_flag_row(mut out, p, "--json", "Emit single JSON envelope (schemaVersion: 1) on stdout; logs on stderr")
     push_flag_row(mut out, p, "--no-color", "Disable ANSI escape colors (also honors NO_COLOR env var)")
-    push_flag_row(mut out, p, "--provider <name>", "Select sandbox provider (default: boat | docker)")
+    push_flag_row(mut out, p, "--provider boat|docker|ssh", "Select sandbox provider (default: boat | docker | ssh)")
+    push_flag_row(mut out, p, "--from <snapshot|code>", "Warm-start VM from a saved snapshot name or share code")
     push_flag_row(mut out, p, "--source <mode>", "Source transfer mode for plan: bundle | remote")
     push_flag_row(mut out, p, "--size <tier>", "VM size tier: small | default | large | xlarge")
     push_flag_row(mut out, p, "--ttl <duration>", "Provider auto-stop deadline (e.g. 2h, 45m, 1h30m)")
@@ -368,6 +375,9 @@ pub fn render_plan(p: Palette, plan: poseidon.types.PlanRecord) -> str {
     if !plan.profile.is_empty() {
         push_kv(mut out, p, "Profile", p.gold(plan.profile))
     }
+    if !plan.from_snapshot.is_empty() {
+        push_kv(mut out, p, "From Snapshot", p.cyan(plan.from_snapshot))
+    }
 
     let ttl_text = poseidon.util.format_duration(plan.ttl_seconds)
     let hourly = poseidon.util.format_usd_cents(plan.estimated_hourly_cents)
@@ -501,6 +511,9 @@ pub fn render_session_card(
     push_kv(mut out, p, "Age / TTL", "${p.marble(poseidon.util.format_duration(age_secs))} · $ttl_str")
     if !s.profile.is_empty() {
         push_kv(mut out, p, "Profile", p.gold(s.profile))
+    }
+    if !s.from_snapshot.is_empty() {
+        push_kv(mut out, p, "From Snapshot", p.cyan(s.from_snapshot))
     }
 
     let auto_text = if !s.merged_detected_at.is_empty() {
@@ -915,6 +928,364 @@ pub fn render_profiles(p: Palette, profiles: Vec<poseidon.types.ProfileSpec>) ->
     out.to_str() ?? ""
 }
 
+/// Renders the Olympian VM snapshot archive showing snapshot metadata,
+/// share codes (`bsh_...`), exact mode, and warm-start `poseidon plan --from` hints.
+pub fn render_snapshots(p: Palette, snapshots: Vec<poseidon.types.SnapshotRecord>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str(header_strip(p, "Ψ OLYMPIAN SNAPSHOT ARCHIVE", "${snapshots.len()} snapshot(s) saved"))
+    out.push_byte('\n')
+
+    if snapshots.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No saved VM snapshots in the Olympian archive yet.\n"))
+        out.push_str("  ")
+        out.push_str(p.teal("↳ Save one: "))
+        out.push_str(p.cyan("poseidon snapshot save <session> --name <snap>\n"))
+        return out.to_str() ?? ""
+    }
+
+    out.push_str("  ")
+    out.push_str(p.mist(pad_right("NAME", 18)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("SNAPSHOT ID", 14)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("PROVIDER", 10)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("SOURCE VM", 16)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("EXACT", 12)))
+    out.push_str(" ")
+    out.push_str(p.mist("SHARE CODE\n"))
+    out.push_str("  ")
+    out.push_str(p.teal("──────────────────────────────────────────────────────────────────────────────────────\n"))
+
+    let shared_count: u64 = 0
+    let exact_count: u64 = 0
+
+    for snap in snapshots {
+        if !snap.share_code.is_empty() { shared_count += 1 }
+        if snap.exact { exact_count += 1 }
+
+        let disp_name = if snap.name.is_empty() { snap.snapshot_id.clone() } else { snap.name.clone() }
+        let src_vm = if snap.source_vm_id.is_empty() { "-" } else { snap.source_vm_id.clone() }
+        let mode_badge = if snap.exact {
+            p.cyan("[◈ EXACT]   ")
+        } else {
+            p.mist("[○ STANDARD]")
+        }
+        let share_cell = if !snap.share_code.is_empty() {
+            p.gold("[✦ ${snap.share_code}]")
+        } else {
+            p.dim("private")
+        }
+
+        out.push_str("  ")
+        out.push_str(p.bold(p.marble(pad_right(poseidon.util.truncate_utf8(disp_name, 18), 18))))
+        out.push_str(" ")
+        out.push_str(p.gold(pad_right(poseidon.util.truncate_utf8(snap.snapshot_id, 14), 14)))
+        out.push_str(" ")
+        out.push_str(p.teal(pad_right(poseidon.util.truncate_utf8(snap.provider, 10), 10)))
+        out.push_str(" ")
+        out.push_str(p.cyan(pad_right(poseidon.util.truncate_utf8(src_vm, 16), 16)))
+        out.push_str(" ")
+        out.push_str(mode_badge)
+        out.push_str(" ")
+        out.push_str(share_cell)
+        out.push_byte('\n')
+
+        if !snap.source_session_id.is_empty() || !snap.created_at.is_empty() || !snap.note.is_empty() {
+            out.push_str("      ")
+            if !snap.source_session_id.is_empty() {
+                out.push_str(p.mist("Session: ${snap.source_session_id}  "))
+            }
+            if !snap.created_at.is_empty() {
+                out.push_str(p.dim("Created: ${snap.created_at}  "))
+            }
+            if !snap.note.is_empty() {
+                out.push_str(p.mist("Note: ${snap.note}"))
+            }
+            out.push_byte('\n')
+        }
+
+        let from_ref = if !snap.name.is_empty() { snap.name.clone() } else { snap.snapshot_id.clone() }
+        out.push_str("      ")
+        out.push_str(p.teal("↳ Warm-start: "))
+        out.push_str(p.cyan("poseidon plan <name> --from $from_ref"))
+        if !snap.share_code.is_empty() {
+            out.push_str(p.mist("  (share: --from ${snap.share_code})"))
+        }
+        out.push_byte('\n')
+    }
+
+    out.push_str("\n  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.gold("Snapshots: ${snapshots.len()}"))
+    out.push_str(p.mist(" · "))
+    out.push_str(p.cyan("Exact: $exact_count"))
+    out.push_str(p.mist(" · "))
+    out.push_str(if shared_count > 0 { p.emerald("Shared: $shared_count") } else { p.mist("Shared: 0") })
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders an Aquatic-Olympian DAG Wave Timeline for a single batch run,
+/// showing shared base commit, concurrency cap, estimated max cost, and
+/// dependency-ordered waves with task sigils, session IDs, and exported refs.
+pub fn render_batch_run(p: Palette, batch: poseidon.types.BatchRunRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str(header_strip(p, "Ψ BATCH DAG TIMELINE · ${batch.name}", batch.batch_id))
+    out.push_byte('\n')
+
+    push_kv(mut out, p, "Batch ID", "${p.gold(batch.batch_id)}  ${status_sigil(p, batch.status)}")
+    push_kv(
+        mut out,
+        p,
+        "Shared Base",
+        "${p.marble(batch.base_ref)} @ ${p.cyan(poseidon.util.truncate_utf8(batch.base_commit, 12))} ${p.mist("(${batch.source_mode})")}",
+    )
+    if !batch.repo_root.is_empty() {
+        push_kv(mut out, p, "Repository", p.mist(batch.repo_root))
+    }
+    push_kv(mut out, p, "Concurrency Cap", p.cyan("${batch.max_concurrency} concurrent VM(s)"))
+    push_kv(mut out, p, "Est. Max Cost", p.gold(poseidon.util.format_usd_cents(batch.estimated_max_cents)))
+    if !batch.updated_at.is_empty() {
+        push_kv(mut out, p, "Updated", p.dim(batch.updated_at))
+    }
+    out.push_byte('\n')
+
+    out.push_str(section_title(p, "DAG WAVE TIMELINE"))
+
+    let done_cnt: u64 = 0
+    let run_cnt: u64 = 0
+    let fail_cnt: u64 = 0
+    let block_cnt: u64 = 0
+    let queue_cnt: u64 = 0
+    for t in batch.tasks {
+        let low = ascii_lower(t.state.trim())
+        match low {
+            "running" | "active" | "working" | "in_progress" | "starting" => run_cnt += 1,
+            "done" | "completed" | "exported" | "ok" | "merged" => done_cnt += 1,
+            "failed" | "error" => fail_cnt += 1,
+            "blocked" | "skipped" | "cancelled" | "canceled" => block_cnt += 1,
+            _ => queue_cnt += 1,
+        }
+    }
+
+    if !batch.waves.is_empty() {
+        let total_waves = batch.waves.len()
+        for w_idx in 0..total_waves {
+            let wave_ids = batch.waves[w_idx].clone()
+            let wave_num = w_idx + 1
+            out.push_str("  ")
+            out.push_str(p.gold("┌─ "))
+            out.push_str(p.bold(p.gold("WAVE $wave_num")))
+            out.push_str("  ")
+            out.push_str(p.mist("(${wave_ids.len()} task(s))"))
+            out.push_byte('\n')
+
+            for tid in wave_ids {
+                if find_batch_task(batch.tasks, tid) is .Some(t) {
+                    push_batch_task_row(mut out, p, t)
+                } else {
+                    let placeholder = poseidon.types.BatchTaskStatus {
+                        task_id: tid.clone(),
+                        name: tid.clone(),
+                        wave: w_idx,
+                        state: "queued",
+                    }
+                    push_batch_task_row(mut out, p, placeholder)
+                }
+            }
+
+            out.push_str("  ")
+            out.push_str(p.teal("└──────────────────────────────────────────────────────────────────────────"))
+            out.push_byte('\n')
+            if w_idx + 1 < total_waves {
+                out.push_str("        ")
+                out.push_str(p.teal("│\n"))
+                out.push_str("        ")
+                out.push_str(p.gold("▼\n"))
+            }
+        }
+    } else if !batch.tasks.is_empty() {
+        let wave_nums = collect_sorted_task_waves(batch.tasks)
+        let zero_based = !wave_nums.is_empty() && wave_nums[0] == 0
+        for idx in 0..wave_nums.len() {
+            let wv = wave_nums[idx]
+            let display_num = if zero_based { wv + 1 } else { wv }
+            let wave_tasks: Vec<poseidon.types.BatchTaskStatus> = []
+            for t in batch.tasks {
+                if t.wave == wv {
+                    wave_tasks.push(t.clone())
+                }
+            }
+            out.push_str("  ")
+            out.push_str(p.gold("┌─ "))
+            out.push_str(p.bold(p.gold("WAVE $display_num")))
+            out.push_str("  ")
+            out.push_str(p.mist("(${wave_tasks.len()} task(s))"))
+            out.push_byte('\n')
+            for t in wave_tasks {
+                push_batch_task_row(mut out, p, t)
+            }
+            out.push_str("  ")
+            out.push_str(p.teal("└──────────────────────────────────────────────────────────────────────────"))
+            out.push_byte('\n')
+            if idx + 1 < wave_nums.len() {
+                out.push_str("        ")
+                out.push_str(p.teal("│\n"))
+                out.push_str("        ")
+                out.push_str(p.gold("▼\n"))
+            }
+        }
+    } else {
+        out.push_str("  ")
+        out.push_str(p.mist("No tasks scheduled in this batch DAG.\n"))
+    }
+
+    out.push_str("\n  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.gold("Done: $done_cnt"))
+    out.push_str(p.mist(" · "))
+    out.push_str(if run_cnt > 0 { p.emerald("Running: $run_cnt") } else { p.mist("Running: 0") })
+    out.push_str(p.mist(" · "))
+    out.push_str(p.cyan("Queued: $queue_cnt"))
+    out.push_str(p.mist(" · "))
+    out.push_str(if block_cnt > 0 { p.amber("Blocked: $block_cnt") } else { p.mist("Blocked: 0") })
+    out.push_str(p.mist(" · "))
+    out.push_str(if fail_cnt > 0 { p.crimson("Failed: $fail_cnt") } else { p.mist("Failed: 0") })
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+/// Renders a summary ledger table of all persisted batch DAG runs.
+pub fn render_batches_list(p: Palette, batches: Vec<poseidon.types.BatchRunRecord>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str(header_strip(p, "Ψ OLYMPIAN BATCH DAG LEDGER", "${batches.len()} batch run(s)"))
+    out.push_byte('\n')
+
+    if batches.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.mist("No batch DAG runs recorded yet.\n"))
+        out.push_str("  ")
+        out.push_str(p.teal("↳ Initialize manifest: "))
+        out.push_str(p.cyan("poseidon batch init --out batch.json\n"))
+        return out.to_str() ?? ""
+    }
+
+    out.push_str("  ")
+    out.push_str(p.mist(pad_right("BATCH ID", 14)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("NAME", 18)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("STATUS", 14)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("PROGRESS", 14)))
+    out.push_str(" ")
+    out.push_str(p.mist(pad_right("BASE", 12)))
+    out.push_str(" ")
+    out.push_str(p.mist("CAP / MAX COST\n"))
+    out.push_str("  ")
+    out.push_str(p.teal("──────────────────────────────────────────────────────────────────────────────────────\n"))
+
+    for b in batches {
+        let done_cnt: u64 = 0
+        for t in b.tasks {
+            let low = ascii_lower(t.state.trim())
+            if low == "done" || low == "completed" || low == "exported" || low == "ok" || low == "merged" {
+                done_cnt += 1
+            }
+        }
+        let wave_cnt = if !b.waves.is_empty() {
+            b.waves.len()
+        } else {
+            collect_sorted_task_waves(b.tasks).len()
+        }
+        let prog = "${done_cnt}/${b.tasks.len()} (${wave_cnt}w)"
+        let commit_short = poseidon.util.truncate_utf8(b.base_commit, 10)
+        let cost_txt = poseidon.util.format_usd_cents(b.estimated_max_cents)
+
+        out.push_str("  ")
+        out.push_str(p.gold(pad_right(poseidon.util.truncate_utf8(b.batch_id, 14), 14)))
+        out.push_str(" ")
+        out.push_str(p.bold(p.marble(pad_right(poseidon.util.truncate_utf8(b.name, 18), 18))))
+        out.push_str(" ")
+        out.push_str(status_sigil(p, b.status))
+        out.push_str("  ")
+        out.push_str(p.cyan(pad_right(prog, 14)))
+        out.push_str(" ")
+        out.push_str(p.mist(pad_right(commit_short, 12)))
+        out.push_str(" ")
+        out.push_str(p.mist("cap=${b.max_concurrency} · "))
+        out.push_str(p.gold(cost_txt))
+        out.push_byte('\n')
+    }
+
+    out.push_str("\n  ")
+    out.push_str(wave_divider(p))
+    out.push_str("\n  ")
+    out.push_str(p.teal("Inspect DAG: "))
+    out.push_str(p.cyan("poseidon batch status <batch-id>\n"))
+    out.to_str() ?? ""
+}
+
+/// Renders a crisp single-line guardian heartbeat frame for `poseidon watch`.
+pub fn render_watch_tick(p: Palette, tick: poseidon.types.WatchTickSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let has_alert = tick.resource_alerts > 0 || tick.expiring_ttls > 0 || tick.newly_detected_external > 0
+    out.push_str(if has_alert { p.amber("Ψ WATCH") } else { p.teal("Ψ WATCH") })
+    out.push_str(" ")
+    out.push_str(p.gold("#${tick.tick}"))
+    if !tick.timestamp.is_empty() {
+        out.push_str(" ")
+        out.push_str(p.dim("[${tick.timestamp}]"))
+    }
+    out.push_str(p.mist(" · "))
+
+    if tick.newly_detected_external > 0 {
+        out.push_str(p.amber("ext=${tick.discovered_external} (+${tick.newly_detected_external} new)"))
+    } else if tick.discovered_external > 0 {
+        out.push_str(p.cyan("ext=${tick.discovered_external}"))
+    } else {
+        out.push_str(p.mist("ext=0"))
+    }
+    out.push_str(p.mist(" · "))
+
+    out.push_str(p.cyan("metrics=${tick.metrics_sampled}"))
+    out.push_str(p.mist(" · "))
+
+    if tick.resource_alerts > 0 {
+        out.push_str(p.crimson("alerts=${tick.resource_alerts}"))
+    } else {
+        out.push_str(p.emerald("alerts=0"))
+    }
+    out.push_str(p.mist(" · "))
+
+    if tick.expiring_ttls > 0 {
+        out.push_str(p.amber("ttl_expiring=${tick.expiring_ttls}"))
+    } else {
+        out.push_str(p.mist("ttl_expiring=0"))
+    }
+    out.push_str(p.mist(" · "))
+
+    if tick.merged_found > 0 {
+        out.push_str(p.gold("merged=${tick.merged_found}"))
+    } else {
+        out.push_str(p.mist("merged=0"))
+    }
+    out.push_str(p.mist(" · "))
+
+    if tick.auto_destroyed > 0 {
+        out.push_str(p.gold("auto_destroyed=${tick.auto_destroyed}"))
+    } else {
+        out.push_str(p.mist("auto_destroyed=0"))
+    }
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
 /// Renders a clean Kraken alert box displaying error code, exit code, retryability,
 /// message, and actionable `nextAction` hint.
 pub fn render_error(p: Palette, err: poseidon.types.PoseidonError) -> str {
@@ -1023,10 +1394,94 @@ priv fn push_kv(mut out: std.bytes.Bytes, p: Palette, label: str, value: str) {
 
 priv fn push_cmd_row(mut out: std.bytes.Bytes, p: Palette, cmd: str, desc: str) {
     out.push_str("  ")
-    out.push_str(p.cyan(pad_right(cmd, 25)))
-    out.push_str(" ")
+    out.push_str(p.cyan(pad_right(cmd, 30)))
+    out.push_str("  ")
     out.push_str(p.marble(desc))
     out.push_byte('\n')
+}
+
+priv fn batch_task_sigil(p: Palette, state: str) -> str {
+    let key = ascii_lower(state.trim())
+    match key {
+        "running" | "active" | "working" | "in_progress" | "starting" => p.emerald("[🌊 RUNNING]"),
+        "done" | "completed" | "exported" | "ok" | "merged" => p.gold("[✦ DONE]"),
+        "failed" | "error" => p.crimson("[✖ FAILED]"),
+        "blocked" | "skipped" | "cancelled" | "canceled" => p.amber("[⊘ BLOCKED]"),
+        "queued" | "pending" | "planned" => p.cyan("[◈ QUEUED]"),
+        _ => p.mist("[$state]"),
+    }
+}
+
+priv fn find_batch_task(
+    tasks: Vec<poseidon.types.BatchTaskStatus>,
+    tid: str,
+) -> Option<poseidon.types.BatchTaskStatus> {
+    for t in tasks {
+        if t.task_id == tid {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn collect_sorted_task_waves(tasks: Vec<poseidon.types.BatchTaskStatus>) -> Vec<u64> {
+    let waves: Vec<u64> = []
+    for t in tasks {
+        let exists: bool = false
+        for w in waves {
+            if w == t.wave {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            waves.push(t.wave)
+        }
+    }
+    // Insertion sort ascending
+    let n = waves.len()
+    let i: u64 = 1
+    while i < n {
+        let key = waves[i]
+        let j = i
+        while j > 0 && waves[j - 1] > key {
+            waves[j] = waves[j - 1]
+            j -= 1
+        }
+        waves[j] = key
+        i += 1
+    }
+    waves
+}
+
+priv fn push_batch_task_row(mut out: std.bytes.Bytes, p: Palette, t: poseidon.types.BatchTaskStatus) {
+    out.push_str("  ")
+    out.push_str(p.teal("│  "))
+    out.push_str(batch_task_sigil(p, t.state))
+    out.push_str("  ")
+    out.push_str(p.bold(p.marble(t.task_id)))
+    if !t.name.is_empty() && t.name != t.task_id {
+        out.push_str(p.mist(" (${t.name})"))
+    }
+    if !t.session_id.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.gold("session:${t.session_id}"))
+    }
+    if !t.vm_id.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.cyan("vm:${t.vm_id}"))
+    }
+    if !t.exported_ref.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.emerald("-> ${t.exported_ref}"))
+    }
+    out.push_byte('\n')
+    if !t.error.is_empty() {
+        out.push_str("  ")
+        out.push_str(p.teal("│      "))
+        out.push_str(p.crimson("↳ Error: ${t.error}"))
+        out.push_byte('\n')
+    }
 }
 
 priv fn push_flag_row(mut out: std.bytes.Bytes, p: Palette, flag: str, desc: str) {

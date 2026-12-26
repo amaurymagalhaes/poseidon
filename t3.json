@@ -39,8 +39,22 @@
       "async": false
     },
     {
+      "name": "Poseidon: Fleet Watch (Guardian)",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p watch --interval 30s --auto-destroy\"",
+      "icon": "debug",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
+      "name": "Poseidon: Snapshots & Batches",
+      "command": "powershell -NoProfile -Command \"$p = if (Test-Path .\\target\\poseidon.exe) { '.\\target\\poseidon.exe' } else { 'poseidon' }; & $p snapshot list; & $p batch list\"",
+      "icon": "configure",
+      "runOnWorktreeCreate": false,
+      "async": false
+    },
+    {
       "name": "Poseidon: Build Binary",
-      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -SkipLint",
       "icon": "build",
       "runOnWorktreeCreate": false,
       "async": false

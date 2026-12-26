@@ -84,6 +84,7 @@ pub struct ProviderRequirements {
     pub need_ttl: bool = false
     pub need_private_tunnel: bool = true
     pub need_labels: bool = false
+    pub need_snapshots: bool = false
     pub need_preview_host: bool = false
     pub need_no_env: bool = false
 }
@@ -240,6 +241,7 @@ pub struct PlanRecord {
     pub vm_size: str = "default"
     pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
     pub profile: str = ""
+    pub from_snapshot: str = ""
     pub auto_destroy_on_merge: bool = false
     pub dirty_excluded: Vec<str> = []
     pub untracked_excluded: Vec<str> = []
@@ -325,6 +327,7 @@ pub struct SessionRecord {
     pub last_t3_observed_at: str = ""
     pub last_request_id: str = ""
     pub profile: str = ""
+    pub from_snapshot: str = ""
     pub auto_destroy_on_merge: bool = false
     pub merged_detected_at: str = ""
     pub origin: VmOrigin = .Managed
@@ -464,13 +467,104 @@ pub struct PoseidonConfig {
     pub custom_profiles: Vec<ProfileSpec> = []
 }
 
-/// Top-level persisted session & plan index (`~/.poseidon/index.json`).
+/// Saved VM snapshot record for accelerated warm-start provisioning (`--from`).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapshotRecord {
+    pub snapshot_id: str
+    pub name: str
+    pub provider: str
+    pub source_vm_id: str = ""
+    pub source_session_id: str = ""
+    pub share_code: str = ""
+    pub created_at: str = ""
+    pub exact: bool = false
+    pub note: str = ""
+}
+
+/// One task node inside a multi-task DAG batch manifest.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchTaskSpec {
+    pub id: str
+    pub name: str = ""
+    pub prompt: str
+    pub depends_on: Vec<str> = []
+    pub profile: str = ""
+    pub vm_size: str = "default"
+    pub ttl_seconds: u64 = DEFAULT_TTL_SECONDS
+    pub from_snapshot: str = ""
+    pub auto_destroy_on_merge: bool = false
+}
+
+/// User/agent manifest describing a dependency-ordered set of parallel VM tasks.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchManifest {
+    pub name: str
+    pub base_ref: str = "HEAD"
+    pub source_mode: str = ""
+    pub max_concurrency: u64 = DEFAULT_MAX_CONCURRENT_VMS
+    pub tasks: Vec<BatchTaskSpec> = []
+}
+
+/// Live execution state of one task node inside a batch run.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchTaskStatus {
+    pub task_id: str
+    pub name: str
+    pub wave: u64 = 0
+    pub state: str = "queued"
+    pub session_id: str = ""
+    pub vm_id: str = ""
+    pub exported_ref: str = ""
+    pub error: str = ""
+}
+
+/// Persisted batch DAG run state anchored to a single resolved base commit.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BatchRunRecord {
+    pub batch_id: str
+    pub name: str
+    pub repo_root: str
+    pub base_ref: str
+    pub base_commit: str
+    pub source_mode: str
+    pub max_concurrency: u64
+    pub waves: Vec<Vec<str>> = []
+    pub tasks: Vec<BatchTaskStatus> = []
+    pub status: str = "planned"
+    pub estimated_max_cents: u64 = 0
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Summary frame emitted by each tick of `poseidon watch`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WatchTickSummary {
+    pub tick: u64
+    pub timestamp: str
+    pub discovered_external: u64 = 0
+    pub newly_detected_external: u64 = 0
+    pub metrics_sampled: u64 = 0
+    pub resource_alerts: u64 = 0
+    pub expiring_ttls: u64 = 0
+    pub merged_found: u64 = 0
+    pub auto_destroyed: u64 = 0
+}
+
+/// Top-level persisted session, plan, snapshot, and batch index (`~/.poseidon/index.json`).
 @derive(Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct IndexState {
     pub schema_version: u64 = SCHEMA_VERSION
     pub sessions: Vec<SessionRecord> = []
     pub plans: Vec<PlanRecord> = []
+    pub snapshots: Vec<SnapshotRecord> = []
+    pub batches: Vec<BatchRunRecord> = []
     pub idempotency: Vec<IdempotencyEntry> = []
     pub metrics_history: Map<str, Vec<MetricSample>> = Map.new()
     pub known_external_vm_ids: Vec<str> = []

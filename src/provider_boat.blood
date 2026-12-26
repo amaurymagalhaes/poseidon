@@ -116,6 +116,12 @@ priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
     fv.as_str()
 }
 
+priv fn opt_non_empty_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = opt_str_field(obj, key) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
 priv fn str_field(obj: std.json.Value, key: str, fallback: str) -> str {
     opt_str_field(obj, key) ?? fallback.clone()
 }
@@ -565,6 +571,263 @@ pub fn parse_boat_host_json(json_text: str) -> str fails { poseidon.types.Poseid
     fail poseidon.types.err_fail("boat_parse_error", "unable to extract preview URL from Boat host output")
 }
 
+priv fn parse_snapshot_object(
+    obj: std.json.Value,
+    vm_id: str,
+    snap_name: str,
+    exact: bool,
+    created_at: str,
+) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+    if !obj.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object for Boat snapshot")
+    }
+    let raw_id = if opt_non_empty_str(obj, "id") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "snapshotId") is .Some(s) {
+        s
+    } else {
+        opt_non_empty_str(obj, "snapshot_id") ?? ""
+    }
+    let raw_name = if opt_non_empty_str(obj, "name") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "snapshotName") is .Some(s) {
+        s
+    } else {
+        opt_non_empty_str(obj, "snapshot_name") ?? ""
+    }
+    let share_code = if opt_non_empty_str(obj, "shareCode") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "share_code") is .Some(s) {
+        s
+    } else {
+        opt_non_empty_str(obj, "code") ?? ""
+    }
+    if raw_id.is_empty() && raw_name.is_empty() && share_code.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "Boat snapshot JSON object missing snapshot identifier fields")
+    }
+    let name = if !raw_name.is_empty() {
+        raw_name
+    } else if !snap_name.is_empty() {
+        snap_name.clone()
+    } else {
+        raw_id.clone()
+    }
+    let snapshot_id = if !raw_id.is_empty() {
+        raw_id
+    } else {
+        name.clone()
+    }
+    let ts = if opt_non_empty_str(obj, "createdAt") is .Some(s) {
+        s
+    } else {
+        opt_non_empty_str(obj, "created_at") ?? ""
+    }
+    let effective_created = if !ts.is_empty() { ts } else { created_at.clone() }
+    let raw_vm = if opt_non_empty_str(obj, "sourceVmId") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "source_vm_id") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "sandboxId") is .Some(s) {
+        s
+    } else if opt_non_empty_str(obj, "vmId") is .Some(s) {
+        s
+    } else {
+        opt_non_empty_str(obj, "vm_id") ?? ""
+    }
+    let source_vm_id = if !raw_vm.is_empty() { raw_vm } else { vm_id.clone() }
+    let eff_exact = bool_field(obj, "exact", exact)
+    let note = str_field_any(obj, "note", "description", "")
+
+    poseidon.types.SnapshotRecord {
+        snapshot_id,
+        name,
+        provider: "boat",
+        source_vm_id,
+        source_session_id: "",
+        share_code,
+        created_at: effective_created,
+        exact: eff_exact,
+        note,
+    }
+}
+
+priv fn parse_boat_snapshot_value(
+    v: std.json.Value,
+    vm_id: str,
+    snap_name: str,
+    exact: bool,
+    created_at: str,
+) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+    if !v.is_object() {
+        fail poseidon.types.err_fail("boat_parse_error", "expected JSON object for Boat snapshot")
+    }
+    if opt_non_empty_str(v, "id").is_some()
+        || opt_non_empty_str(v, "snapshotId").is_some()
+        || opt_non_empty_str(v, "snapshot_id").is_some()
+    {
+        return parse_snapshot_object(v, vm_id, snap_name, exact, created_at)?
+    }
+    if v.get_view("snapshot") is .Some(sv) {
+        if sv.is_object() {
+            return parse_snapshot_object(sv, vm_id, snap_name, exact, created_at)?
+        }
+    }
+    if v.get_view("data") is .Some(dv) {
+        if dv.is_object() {
+            return parse_snapshot_object(dv, vm_id, snap_name, exact, created_at)?
+        }
+    }
+    parse_snapshot_object(v, vm_id, snap_name, exact, created_at)?
+}
+
+/// Parses single JSON object or newline-delimited JSONL output from `boat snapshot --json`.
+pub fn parse_boat_snapshot_json(
+    json_text: str,
+    vm_id: str,
+    snap_name: str,
+    exact: bool,
+    created_at: str,
+) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "empty response from Boat snapshot command")
+    }
+    let single_res: Option<poseidon.types.SnapshotRecord> = try {
+        let val = std.json.Value.parse(trimmed)?
+        Option<poseidon.types.SnapshotRecord>.Some(parse_boat_snapshot_value(val, vm_id, snap_name, exact, created_at)?)
+    } catch {
+        std.json.Bad { .. } | poseidon.types.PoseidonError { .. } => Option<poseidon.types.SnapshotRecord>.None
+    }
+    if single_res is .Some(rec) {
+        return rec
+    }
+    let lines = trimmed.lines()
+    loop (idx: u64 = lines.len()) {
+        if idx == 0 {
+            fail poseidon.types.err_fail("boat_parse_error", "invalid JSON/JSONL from Boat snapshot response")
+        }
+        let line = lines[idx - 1].trim()
+        if !line.is_empty() && line.starts_with("{") {
+            let line_res: Option<poseidon.types.SnapshotRecord> = try {
+                let val = std.json.Value.parse(line)?
+                Option<poseidon.types.SnapshotRecord>.Some(parse_boat_snapshot_value(val, vm_id, snap_name, exact, created_at)?)
+            } catch {
+                std.json.Bad { .. } | poseidon.types.PoseidonError { .. } => Option<poseidon.types.SnapshotRecord>.None
+            }
+            if line_res is .Some(rec) {
+                break rec
+            }
+        }
+        continue(idx - 1)
+    }
+}
+
+priv fn extract_share_code_object(obj: std.json.Value) -> Option<str> {
+    if !obj.is_object() { return .None }
+    if opt_non_empty_str(obj, "shareCode") is .Some(c) { return .Some(c) }
+    if opt_non_empty_str(obj, "share_code") is .Some(c) { return .Some(c) }
+    if opt_non_empty_str(obj, "code") is .Some(c) { return .Some(c) }
+    .None
+}
+
+priv fn extract_share_code_value(v: std.json.Value) -> Option<str> {
+    if extract_share_code_object(v) is .Some(c) { return .Some(c) }
+    if v.get_view("share") is .Some(sv) {
+        if extract_share_code_object(sv) is .Some(c) { return .Some(c) }
+    }
+    if v.get_view("snapshot") is .Some(sv) {
+        if extract_share_code_object(sv) is .Some(c) { return .Some(c) }
+    }
+    if v.get_view("data") is .Some(dv) {
+        if extract_share_code_object(dv) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn extract_bsh_token(text: str) -> Option<str> {
+    let pos: Option<u64> = try {
+        Option<u64>.Some(text.find("bsh_")?)
+    } catch {
+        NotFound { .. } => Option<u64>.None
+    }
+    let .Some(start) = pos else { return .None }
+    let end = loop (i: u64 = start) {
+        if i >= text.len() { break i }
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-'
+        if !ok { break i }
+        continue(i + 1)
+    }
+    if end <= start + 4 {
+        return .None
+    }
+    let sub: view str = text[start..end]
+    .Some(sub.to_owned())
+}
+
+/// Parses `boat snapshot share <name> --json` output (JSON, JSONL, or plain text `bsh_...` line)
+/// to extract the share code.
+pub fn parse_boat_share_json(json_text: str) -> str fails { poseidon.types.PoseidonError } {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        fail poseidon.types.err_fail("boat_parse_error", "empty response from Boat snapshot share command")
+    }
+    if trimmed.starts_with("{") {
+        let parsed: Option<str> = try {
+            let val = std.json.Value.parse(trimmed)?
+            extract_share_code_value(val)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(code) {
+            return code
+        }
+    }
+    let lines = trimmed.lines()
+    let jsonl_code: Option<str> = loop (idx: u64 = lines.len()) {
+        if idx == 0 { break .None }
+        let line = lines[idx - 1].trim()
+        if !line.is_empty() && line.starts_with("{") {
+            let line_code: Option<str> = try {
+                let val = std.json.Value.parse(line)?
+                extract_share_code_value(val)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if line_code is .Some(c) {
+                break .Some(c)
+            }
+        }
+        continue(idx - 1)
+    }
+    if jsonl_code is .Some(code) {
+        return code
+    }
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if extract_bsh_token(t) is .Some(tok) {
+            return tok
+        }
+    }
+    fail poseidon.types.err_fail("boat_parse_error", "unable to extract share code from Boat snapshot share output")
+}
+
+/// Builds the exact Boat CLI argument list (after `--no-update`) for `save_snapshot`.
+pub fn build_boat_snapshot_args(vm_id: str, snap_name: str, exact: bool) -> Vec<str> {
+    let args: Vec<str> = ["snapshot"]
+    if exact {
+        args.push("--exact")
+    }
+    args.push(vm_id.clone())
+    args.push(snap_name.clone())
+    args.push("--json")
+    args
+}
+
 /// Builds the exact Boat CLI argument list (after `--no-update`) for `create_vm`.
 /// Always stamps `poseidon.managed=true` and `poseidon.session_id=<req.session_id>`.
 pub fn build_boat_create_args(req: poseidon.types.CreateVmRequest) -> Vec<str> {
@@ -754,6 +1017,11 @@ priv fn boat_error_from_output(op: str, out: std.sys.Output) -> poseidon.types.P
             "boat $op failed: $detail",
             "run `boat login` to authenticate with Boat",
         )
+    }
+    if lower.contains("no such snapshot")
+        || ((op == "snapshot share" || op == "snapshot rm") && (lower.contains("not found") || lower.contains("404")))
+    {
+        return poseidon.types.err_fail("snapshot_not_found", "boat $op: $detail")
     }
     if lower.contains("not found") || lower.contains("404") || lower.contains("no such sandbox") {
         return poseidon.types.err_fail("vm_not_found", "boat $op: $detail")
@@ -1189,5 +1457,34 @@ pub layer BoatProvider: poseidon.services.ProviderService needs { std.sys.Proces
             "--remote",
             "$remote_port",
         ]
+    }
+
+    fn save_snapshot(
+        vm_id: str,
+        snap_name: str,
+        exact: bool,
+    ) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        let args = build_boat_snapshot_args(vm_id, snap_name, exact)
+        let out = run_boat_raw(args, 180)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("snapshot", out)
+        }
+        let now = poseidon.util.now_rfc3339()
+        parse_boat_snapshot_json(out.stdout, vm_id, snap_name, exact, now)?
+    }
+
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["snapshot", "share", snap_name.clone(), "--json"], 30)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("snapshot share", out)
+        }
+        parse_boat_share_json(out.stdout)?
+    }
+
+    fn delete_snapshot(snap_name: str) fails { poseidon.types.PoseidonError } {
+        let out = run_boat_raw(["snapshot", "rm", snap_name.clone(), "--json"], 60)?
+        if exit_code_of(out.status) != 0 {
+            fail boat_error_from_output("snapshot rm", out)
+        }
     }
 }

@@ -475,6 +475,11 @@ test "Palette with color false emits zero ANSI escape bytes across all renderers
     assert help.contains("limits")
     assert help.contains("notify")
     assert help.contains("dashboard")
+    assert help.contains("snapshot (save|list|share|rm)")
+    assert help.contains("batch / queue (init|plan|run|status|list)")
+    assert help.contains("watch")
+    assert help.contains("--from <snapshot|code>")
+    assert help.contains("--provider boat|docker|ssh")
     assert help.contains("--json")
     assert help.contains("INTERVENTION")
 
@@ -675,4 +680,228 @@ test "Palette with color true emits Olympian Gold, Aegean Teal, Kraken Crimson, 
     assert p.amber("warn").contains("38;2;245;158;11m")
     assert p.crimson("err").contains("38;2;239;68;68m")
     assert has_byte(p.reset(), 27u8)
+}
+
+test "render_snapshots renders archive table, share codes, exact flag, and warm-start hints" {
+    let p_plain = poseidon.theme.Palette { color: false }
+    let p_color = poseidon.theme.Palette { color: true }
+
+    let empty_txt = poseidon.theme.render_snapshots(p_plain, [])
+    assert_no_ansi(empty_txt)
+    assert empty_txt.contains("poseidon snapshot save")
+
+    let snaps: Vec<poseidon.types.SnapshotRecord> = [
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_01aabbcc",
+            name: "warm-rust-deps",
+            provider: "boat",
+            source_vm_id: "vm_olympus01",
+            source_session_id: "ps_a1b2c3d4",
+            share_code: "bsh_olympus42",
+            created_at: "2026-12-26T00:10:00Z",
+            exact: true,
+            note: "Pre-compiled toolchain",
+        },
+        poseidon.types.SnapshotRecord {
+            snapshot_id: "snap_02ddeeff",
+            name: "node-clean",
+            provider: "boat",
+            source_vm_id: "vm_olympus02",
+            exact: false,
+        },
+    ]
+
+    let plain_out = poseidon.theme.render_snapshots(p_plain, snaps)
+    assert_no_ansi(plain_out)
+    assert plain_out.contains("warm-rust-deps")
+    assert plain_out.contains("snap_01aabbcc")
+    assert plain_out.contains("boat")
+    assert plain_out.contains("vm_olympus01")
+    assert plain_out.contains("bsh_olympus42")
+    assert plain_out.contains("EXACT")
+    assert plain_out.contains("STANDARD")
+    assert plain_out.contains("poseidon plan <name> --from warm-rust-deps")
+    assert plain_out.contains("poseidon plan <name> --from node-clean")
+    assert plain_out.contains("Pre-compiled toolchain")
+
+    let color_out = poseidon.theme.render_snapshots(p_color, snaps)
+    assert has_byte(color_out, 27u8)
+    assert color_out.contains("38;2;212;175;55m")
+    assert color_out.contains("38;2;14;165;164m")
+    assert color_out.contains("bsh_olympus42")
+}
+
+test "render_batch_run and render_batches_list render DAG wave timeline and task sigils" {
+    let p_plain = poseidon.theme.Palette { color: false }
+    let p_color = poseidon.theme.Palette { color: true }
+
+    let batch = poseidon.types.BatchRunRecord {
+        batch_id: "bat_olympus01",
+        name: "release-sprint",
+        repo_root: "C:\\work\\poseidon",
+        base_ref: "main",
+        base_commit: "9f4ed51b267819cd622c810e",
+        source_mode: "bundle",
+        max_concurrency: 2,
+        waves: [
+            ["auth", "db"],
+            ["api", "ui"],
+            ["e2e"],
+        ],
+        tasks: [
+            poseidon.types.BatchTaskStatus {
+                task_id: "auth",
+                name: "OAuth Refresh",
+                wave: 0,
+                state: "done",
+                session_id: "ps_auth01",
+                vm_id: "vm_01",
+                exported_ref: "refs/poseidon/auth",
+            },
+            poseidon.types.BatchTaskStatus {
+                task_id: "db",
+                name: "Schema Migration",
+                wave: 0,
+                state: "running",
+                session_id: "ps_db01",
+                vm_id: "vm_02",
+            },
+            poseidon.types.BatchTaskStatus {
+                task_id: "api",
+                name: "API Handlers",
+                wave: 1,
+                state: "failed",
+                session_id: "ps_api01",
+                error: "integration test failed",
+            },
+            poseidon.types.BatchTaskStatus {
+                task_id: "ui",
+                name: "UI Integration",
+                wave: 1,
+                state: "blocked",
+            },
+            poseidon.types.BatchTaskStatus {
+                task_id: "e2e",
+                name: "End-to-End Suite",
+                wave: 2,
+                state: "queued",
+            },
+        ],
+        status: "running",
+        estimated_max_cents: 32,
+        created_at: "2026-12-26T00:00:00Z",
+        updated_at: "2026-12-26T00:12:00Z",
+    }
+
+    let dag_plain = poseidon.theme.render_batch_run(p_plain, batch)
+    assert_no_ansi(dag_plain)
+    assert dag_plain.contains("bat_olympus01")
+    assert dag_plain.contains("release-sprint")
+    assert dag_plain.contains("9f4ed51b2...")
+    assert dag_plain.contains("2 concurrent VM(s)")
+    assert dag_plain.contains("$$0.32")
+    assert dag_plain.contains("WAVE 1")
+    assert dag_plain.contains("WAVE 2")
+    assert dag_plain.contains("WAVE 3")
+    assert dag_plain.contains("[✦ DONE]")
+    assert dag_plain.contains("[🌊 RUNNING]")
+    assert dag_plain.contains("[✖ FAILED]")
+    assert dag_plain.contains("[⊘ BLOCKED]")
+    assert dag_plain.contains("[◈ QUEUED]")
+    assert dag_plain.contains("session:ps_auth01")
+    assert dag_plain.contains("refs/poseidon/auth")
+    assert dag_plain.contains("integration test failed")
+
+    let dag_color = poseidon.theme.render_batch_run(p_color, batch)
+    assert has_byte(dag_color, 27u8)
+    assert dag_color.contains("38;2;212;175;55m")
+    assert dag_color.contains("38;2;239;68;68m")
+    assert dag_color.contains("WAVE 1")
+
+    // Fallback when waves array is empty -> derives waves from task.wave field
+    let fallback_batch = poseidon.types.BatchRunRecord {
+        batch_id: "bat_fallback02",
+        name: "derived-waves",
+        repo_root: "C:\\work\\poseidon",
+        base_ref: "HEAD",
+        base_commit: "abcdef123456",
+        source_mode: "remote",
+        max_concurrency: 3,
+        waves: [],
+        tasks: [
+            poseidon.types.BatchTaskStatus { task_id: "t1", name: "t1", wave: 0, state: "done" },
+            poseidon.types.BatchTaskStatus { task_id: "t2", name: "t2", wave: 1, state: "queued" },
+        ],
+        status: "running",
+        estimated_max_cents: 16,
+        created_at: "2026-12-26T00:00:00Z",
+        updated_at: "2026-12-26T00:01:00Z",
+    }
+    let fb_out = poseidon.theme.render_batch_run(p_plain, fallback_batch)
+    assert_no_ansi(fb_out)
+    assert fb_out.contains("WAVE 1")
+    assert fb_out.contains("WAVE 2")
+
+    // Batches summary table (empty + populated + color)
+    let empty_list = poseidon.theme.render_batches_list(p_plain, [])
+    assert_no_ansi(empty_list)
+    assert empty_list.contains("poseidon batch init")
+
+    let list_plain = poseidon.theme.render_batches_list(p_plain, [batch.clone(), fallback_batch])
+    assert_no_ansi(list_plain)
+    assert list_plain.contains("bat_olympus01")
+    assert list_plain.contains("release-sprint")
+    assert list_plain.contains("1/5 (3w)")
+    assert list_plain.contains("$$0.32")
+    assert list_plain.contains("bat_fallback02")
+
+    let list_color = poseidon.theme.render_batches_list(p_color, [batch])
+    assert has_byte(list_color, 27u8)
+    assert list_color.contains("38;2;212;175;55m")
+}
+
+test "render_watch_tick emits crisp guardian heartbeat with and without ANSI" {
+    let p_plain = poseidon.theme.Palette { color: false }
+    let p_color = poseidon.theme.Palette { color: true }
+
+    let active_tick = poseidon.types.WatchTickSummary {
+        tick: 7,
+        timestamp: "2026-12-26T00:15:00Z",
+        discovered_external: 2,
+        newly_detected_external: 1,
+        metrics_sampled: 4,
+        resource_alerts: 1,
+        expiring_ttls: 2,
+        merged_found: 3,
+        auto_destroyed: 2,
+    }
+
+    let plain_line = poseidon.theme.render_watch_tick(p_plain, active_tick)
+    assert_no_ansi(plain_line)
+    assert plain_line.ends_with("\n")
+    assert plain_line.lines().len() == 1
+    assert plain_line.contains("Ψ WATCH #7")
+    assert plain_line.contains("[2026-12-26T00:15:00Z]")
+    assert plain_line.contains("ext=2 (+1 new)")
+    assert plain_line.contains("metrics=4")
+    assert plain_line.contains("alerts=1")
+    assert plain_line.contains("ttl_expiring=2")
+    assert plain_line.contains("merged=3")
+    assert plain_line.contains("auto_destroyed=2")
+
+    let quiet_tick = poseidon.types.WatchTickSummary {
+        tick: 1,
+        timestamp: "2026-12-26T00:10:00Z",
+    }
+    let quiet_line = poseidon.theme.render_watch_tick(p_plain, quiet_tick)
+    assert_no_ansi(quiet_line)
+    assert quiet_line.contains("Ψ WATCH #1")
+    assert quiet_line.contains("ext=0")
+    assert quiet_line.contains("alerts=0")
+
+    let color_line = poseidon.theme.render_watch_tick(p_color, active_tick)
+    assert has_byte(color_line, 27u8)
+    assert color_line.contains("38;2;212;175;55m")
+    assert color_line.contains("38;2;239;68;68m")
+    assert color_line.contains("alerts=1")
 }

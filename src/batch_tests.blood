@@ -1,0 +1,461 @@
+/// Comprehensive unit tests for `poseidon.batch` (Phase 6 Multi-Task Queue & DAG Scheduler).
+namespace poseidon.batch_tests
+
+priv fn make_task(id: str, deps: Vec<str>) -> poseidon.types.BatchTaskSpec {
+    poseidon.types.BatchTaskSpec {
+        id: id.clone(),
+        name: id.clone(),
+        prompt: "Implement task $id with thorough verification.",
+        depends_on: deps.clone(),
+        vm_size: "default",
+        ttl_seconds: poseidon.types.DEFAULT_TTL_SECONDS,
+        auto_destroy_on_merge: true,
+    }
+}
+
+priv fn make_git_info() -> poseidon.types.GitPlanInfo {
+    poseidon.types.GitPlanInfo {
+        repo_root: "/workspace/poseidon",
+        repo_name: "poseidon",
+        base_ref: "main",
+        base_commit: "0123456789abcdef0123456789abcdef01234567",
+        current_branch: "main",
+        remote_url: "https://github.com/example/poseidon.git",
+        has_remote: true,
+    }
+}
+
+test "diamond DAG schedules independent roots in wave 1 and join task in wave 2" {
+    let manifest = poseidon.types.BatchManifest {
+        name: "diamond-feature",
+        max_concurrency: 4,
+        tasks: [
+            make_task("auth", []),
+            make_task("schema", []),
+            make_task("e2e", ["auth", "schema"]),
+        ],
+    }
+
+    let waves = poseidon.batch.validate_and_schedule_waves(manifest, 4)?
+    assert waves.len() == 2
+    assert waves[0] == ["auth", "schema"]
+    assert waves[1] == ["e2e"]
+
+    // Out-of-order declaration and duplicate dependency references still schedule cleanly
+    let reordered = poseidon.types.BatchManifest {
+        name: "reordered-diamond",
+        max_concurrency: 4,
+        tasks: [
+            make_task("e2e", ["schema", "auth", "auth"]),
+            make_task("auth", []),
+            make_task("schema", []),
+            make_task("deploy", ["e2e"]),
+        ],
+    }
+    let waves2 = poseidon.batch.validate_and_schedule_waves(reordered, 4)?
+    assert waves2.len() == 3
+    assert waves2[0] == ["auth", "schema"]
+    assert waves2[1] == ["e2e"]
+    assert waves2[2] == ["deploy"]
+}
+
+test "concurrency chunking splits wide waves without exceeding effective cap" {
+    let manifest = poseidon.types.BatchManifest {
+        name: "wide-parallel",
+        max_concurrency: 4,
+        tasks: [
+            make_task("t1", []),
+            make_task("t2", []),
+            make_task("t3", []),
+            make_task("t4", []),
+        ],
+    }
+
+    // 4 independent tasks with concurrency_cap = 2 -> 2 waves of 2 tasks each
+    let waves = poseidon.batch.validate_and_schedule_waves(manifest, 2)?
+    assert waves.len() == 2
+    assert waves[0] == ["t1", "t2"]
+    assert waves[1] == ["t3", "t4"]
+
+    // Manifest max_concurrency lower than global concurrency_cap wins
+    let capped_manifest = poseidon.types.BatchManifest {
+        name: "manifest-capped",
+        max_concurrency: 2,
+        tasks: [
+            make_task("a", []),
+            make_task("b", []),
+            make_task("c", []),
+            make_task("d", []),
+            make_task("e", []),
+            make_task("final", ["a", "b", "c", "d", "e"]),
+        ],
+    }
+    let waves_odd = poseidon.batch.validate_and_schedule_waves(capped_manifest, 8)?
+    assert waves_odd.len() == 4
+    assert waves_odd[0] == ["a", "b"]
+    assert waves_odd[1] == ["c", "d"]
+    assert waves_odd[2] == ["e"]
+    assert waves_odd[3] == ["final"]
+
+    // Zero concurrency cap clamps safely to 1 (never stalls or divides by zero)
+    let serial_waves = poseidon.batch.validate_and_schedule_waves(manifest, 0)?
+    assert serial_waves.len() == 4
+    assert serial_waves[0] == ["t1"]
+    assert serial_waves[1] == ["t2"]
+    assert serial_waves[2] == ["t3"]
+    assert serial_waves[3] == ["t4"]
+}
+
+test "cycle detection rejects 3-cycle, partial cycle, and self-cycle with dag_cycle" {
+    // 3-node cycle: a -> b -> c -> a
+    let cycle3 = poseidon.types.BatchManifest {
+        name: "three-cycle",
+        max_concurrency: 2,
+        tasks: [
+            make_task("a", ["c"]),
+            make_task("b", ["a"]),
+            make_task("c", ["b"]),
+        ],
+    }
+    let caught3 = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(cycle3, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, message, .. } => {
+            assert code == "dag_cycle"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            assert message.contains("three-cycle")
+            true
+        }
+    }
+    assert caught3
+
+    // Self-cycle: a -> a
+    let self_cycle = poseidon.types.BatchManifest {
+        name: "self-cycle",
+        max_concurrency: 2,
+        tasks: [
+            make_task("a", ["a"]),
+        ],
+    }
+    let caught_self = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(self_cycle, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "dag_cycle"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert caught_self
+
+    // Partial cycle reachable from a valid root task
+    let partial_cycle = poseidon.types.BatchManifest {
+        name: "partial-cycle",
+        max_concurrency: 2,
+        tasks: [
+            make_task("root", []),
+            make_task("x", ["root", "y"]),
+            make_task("y", ["x"]),
+        ],
+    }
+    let caught_partial = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(partial_cycle, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "dag_cycle"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert caught_partial
+}
+
+test "validation rejects unknown dependencies, duplicate IDs, empty batch, empty prompt, and bad names" {
+    // Unknown dependency -> unknown_dependency (EXIT_CONFLICT)
+    let unknown_dep = poseidon.types.BatchManifest {
+        name: "missing-dep",
+        tasks: [
+            make_task("auth", []),
+            make_task("api", ["nonexistent"]),
+        ],
+    }
+    let caught_unknown = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(unknown_dep, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "unknown_dependency"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert caught_unknown
+
+    // Duplicate task ID -> duplicate_task_id (EXIT_CONFLICT)
+    let dup_ids = poseidon.types.BatchManifest {
+        name: "dup-ids",
+        tasks: [
+            make_task("auth", []),
+            make_task("auth", []),
+        ],
+    }
+    let caught_dup = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(dup_ids, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, exit_code, .. } => {
+            assert code == "duplicate_task_id"
+            assert exit_code == poseidon.types.EXIT_CONFLICT
+            true
+        }
+    }
+    assert caught_dup
+
+    // Empty batch -> empty_batch
+    let empty_batch = poseidon.types.BatchManifest {
+        name: "empty",
+        tasks: [],
+    }
+    let caught_empty = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(empty_batch, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => {
+            assert code == "empty_batch"
+            true
+        }
+    }
+    assert caught_empty
+
+    // Empty task prompt -> empty_task_prompt
+    let empty_prompt = poseidon.types.BatchManifest {
+        name: "no-prompt",
+        tasks: [
+            poseidon.types.BatchTaskSpec {
+                id: "auth",
+                prompt: "   ",
+            },
+        ],
+    }
+    let caught_prompt = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(empty_prompt, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => {
+            assert code == "empty_task_prompt"
+            true
+        }
+    }
+    assert caught_prompt
+
+    // Invalid task ID (leading dash / path traversal) -> invalid_name
+    let bad_name = poseidon.types.BatchManifest {
+        name: "bad-name",
+        tasks: [
+            make_task("../escape", []),
+        ],
+    }
+    let caught_name = try {
+        let _w = poseidon.batch.validate_and_schedule_waves(bad_name, 2)?
+        false
+    } catch {
+        poseidon.types.PoseidonError { code, .. } => {
+            assert code == "invalid_name"
+            true
+        }
+    }
+    assert caught_name
+}
+
+test "has_failed_dependency detects failed and transitively blocked upstream tasks" {
+    let e2e = make_task("e2e", ["auth", "db-schema"])
+    let release = make_task("release", ["e2e"])
+    let independent = make_task("docs", [])
+
+    let ok_statuses: Vec<poseidon.types.BatchTaskStatus> = [
+        poseidon.types.BatchTaskStatus { task_id: "auth", name: "auth", wave: 0, state: "completed" },
+        poseidon.types.BatchTaskStatus { task_id: "db-schema", name: "db-schema", wave: 0, state: "completed" },
+        poseidon.types.BatchTaskStatus { task_id: "e2e", name: "e2e", wave: 1, state: "queued" },
+    ]
+    assert poseidon.batch.has_failed_dependency(e2e, ok_statuses).is_none()
+    assert poseidon.batch.has_failed_dependency(independent, ok_statuses).is_none()
+
+    // Direct upstream failure blocks e2e
+    let failed_statuses: Vec<poseidon.types.BatchTaskStatus> = [
+        poseidon.types.BatchTaskStatus { task_id: "auth", name: "auth", wave: 0, state: "completed" },
+        poseidon.types.BatchTaskStatus { task_id: "db-schema", name: "db-schema", wave: 0, state: "failed", error: "migration failed" },
+        poseidon.types.BatchTaskStatus { task_id: "e2e", name: "e2e", wave: 1, state: "blocked", error: "upstream db-schema failed" },
+        poseidon.types.BatchTaskStatus { task_id: "release", name: "release", wave: 2, state: "queued" },
+    ]
+    let direct = poseidon.batch.has_failed_dependency(e2e, failed_statuses)
+    assert direct == .Some("db-schema")
+
+    // Transitive upstream blocked state blocks wave-2 release task as well
+    let transitive = poseidon.batch.has_failed_dependency(release, failed_statuses)
+    assert transitive == .Some("e2e")
+}
+
+test "starter manifest JSON round-trip, disk loading, and estimate_batch_max_cents" {
+    let starter = poseidon.batch.starter_batch_manifest("olympus-sprint")
+    assert starter.name == "olympus-sprint"
+    assert starter.tasks.len() == 3
+    assert starter.tasks[0].id == "auth"
+    assert starter.tasks[1].id == "db-schema"
+    assert starter.tasks[2].id == "integration-tests"
+    assert starter.tasks[2].depends_on == ["auth", "db-schema"]
+    assert starter.tasks[0].auto_destroy_on_merge
+    assert starter.tasks[1].auto_destroy_on_merge
+    assert starter.tasks[2].auto_destroy_on_merge
+
+    // Starter schedules cleanly into 2 waves: [auth, db-schema] -> [integration-tests]
+    let starter_waves = poseidon.batch.validate_and_schedule_waves(starter, 2)?
+    assert starter_waves.len() == 2
+    assert starter_waves[0] == ["auth", "db-schema"]
+    assert starter_waves[1] == ["integration-tests"]
+
+    // JSON encode -> decode round-trip preserves every field identically
+    let encoded = std.json.encode<poseidon.types.BatchManifest>(starter)
+    let decoded = std.json.decode<poseidon.types.BatchManifest>(encoded)?
+    assert decoded == starter
+
+    // Starter cost estimate: 3 default VMs @ 4c/hr for 7200s (2h) = 3 * 8 = 24c
+    assert poseidon.batch.estimate_batch_max_cents(starter, 4) == 24
+
+    // Mixed VM size & TTL estimate:
+    // small (2c/hr) * 1h = 2c
+    // default (4c/hr) * 2h = 8c
+    // large (8c/hr) * 1.5h (5400s) = 12c
+    // xlarge (20c/hr) * 30m (1800s) = 10c
+    // Total = 32c
+    let mixed = poseidon.types.BatchManifest {
+        name: "mixed-cost",
+        tasks: [
+            poseidon.types.BatchTaskSpec { id: "s", prompt: "p", vm_size: "small", ttl_seconds: 3600 },
+            poseidon.types.BatchTaskSpec { id: "d", prompt: "p", vm_size: "default", ttl_seconds: 7200 },
+            poseidon.types.BatchTaskSpec { id: "l", prompt: "p", vm_size: "large", ttl_seconds: 5400 },
+            poseidon.types.BatchTaskSpec { id: "x", prompt: "p", vm_size: "xlarge", ttl_seconds: 1800 },
+        ],
+    }
+    assert poseidon.batch.estimate_batch_max_cents(mixed, 4) == 32
+
+    // load_batch_manifest reads valid JSON from disk and rejects missing/malformed files
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("poseidon-batch-")?
+        let dir = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let manifest_path = std.path.join(dir, "batch.json")
+        std.sys.write_text(manifest_path, encoded)?
+        let loaded = poseidon.batch.load_batch_manifest(manifest_path)?
+        assert loaded == starter
+
+        let missing_ok = try {
+            let _m = poseidon.batch.load_batch_manifest(std.path.join(dir, "nope.json"))?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => {
+                assert code == "manifest_not_found"
+                true
+            }
+        }
+        assert missing_ok
+
+        let bad_path = std.path.join(dir, "corrupt.json")
+        std.sys.write_text(bad_path, "{ not valid json")?
+        let bad_ok = try {
+            let _m = poseidon.batch.load_batch_manifest(bad_path)?
+            false
+        } catch {
+            poseidon.types.PoseidonError { code, .. } => {
+                assert code == "manifest_invalid"
+                true
+            }
+        }
+        assert bad_ok
+    }
+}
+
+test "build_initial_batch_record, find_task_spec, update_task_status, and summarize_batch_status" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_700_000_000))
+
+        let starter = poseidon.batch.starter_batch_manifest("release-wave")
+        let waves = poseidon.batch.validate_and_schedule_waves(starter, 2)?
+        let git_info = make_git_info()
+
+        let rec = poseidon.batch.build_initial_batch_record(
+            starter,
+            git_info,
+            "bundle",
+            waves,
+            2,
+            4,
+        )
+
+        assert rec.batch_id.starts_with("bt_")
+        assert rec.name == "release-wave"
+        assert rec.base_commit == "0123456789abcdef0123456789abcdef01234567"
+        assert rec.base_ref == "main"
+        assert rec.source_mode == "bundle"
+        assert rec.max_concurrency == 2
+        assert rec.status == "planned"
+        assert rec.estimated_max_cents == 24
+        assert rec.tasks.len() == 3
+        assert rec.tasks[0].task_id == "auth" && rec.tasks[0].wave == 0 && rec.tasks[0].state == "queued"
+        assert rec.tasks[1].task_id == "db-schema" && rec.tasks[1].wave == 0 && rec.tasks[1].state == "queued"
+        assert rec.tasks[2].task_id == "integration-tests" && rec.tasks[2].wave == 1 && rec.tasks[2].state == "queued"
+
+        // find_task_spec finds existing tasks and returns None for unknown IDs
+        let found = poseidon.batch.find_task_spec(starter, "integration-tests")
+        assert found is .Some(spec) && spec.depends_on == ["auth", "db-schema"]
+        assert poseidon.batch.find_task_spec(starter, "missing").is_none()
+
+        // Progress tasks through running -> completed while preserving session/vm IDs
+        poseidon.batch.update_task_status(mut rec, "auth", "running", "ps_auth", "vm_auth", "", "")
+        assert rec.status == "running"
+        assert poseidon.batch.summarize_batch_status(rec) == "running"
+
+        poseidon.batch.update_task_status(mut rec, "auth", "completed", "", "", "refs/poseidon/auth", "")
+        assert rec.tasks[0].state == "completed"
+        assert rec.tasks[0].session_id == "ps_auth"
+        assert rec.tasks[0].vm_id == "vm_auth"
+        assert rec.tasks[0].exported_ref == "refs/poseidon/auth"
+        assert rec.status == "running"
+
+        // Complete all tasks -> status becomes completed
+        let ok_rec = rec.clone()
+        poseidon.batch.update_task_status(mut ok_rec, "db-schema", "completed", "ps_db", "vm_db", "refs/poseidon/db", "")
+        poseidon.batch.update_task_status(mut ok_rec, "integration-tests", "completed", "ps_e2e", "vm_e2e", "refs/poseidon/e2e", "")
+        assert ok_rec.status == "completed"
+        assert poseidon.batch.summarize_batch_status(ok_rec) == "completed"
+
+        // Failure + downstream blocked -> stays running while queued remains, becomes failed once none queued/running
+        let fail_rec = rec.clone()
+        poseidon.batch.update_task_status(mut fail_rec, "db-schema", "failed", "ps_db", "vm_db", "", "schema migration exited 1")
+        assert fail_rec.status == "running"
+
+        let e2e_spec = poseidon.batch.find_task_spec(starter, "integration-tests")
+        assert e2e_spec is .Some(sp) && poseidon.batch.has_failed_dependency(sp, fail_rec.tasks) == .Some("db-schema")
+
+        poseidon.batch.update_task_status(mut fail_rec, "integration-tests", "blocked", "", "", "", "blocked by failed dependency 'db-schema'")
+        assert fail_rec.status == "failed"
+        assert poseidon.batch.summarize_batch_status(fail_rec) == "failed"
+
+        // Empty record summarizes as planned
+        let empty_rec = poseidon.types.BatchRunRecord {
+            batch_id: "bt_empty",
+            name: "empty",
+            repo_root: "/repo",
+            base_ref: "HEAD",
+            base_commit: "abc",
+            source_mode: "bundle",
+            max_concurrency: 2,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+        }
+        assert poseidon.batch.summarize_batch_status(empty_rec) == "planned"
+    }
+}

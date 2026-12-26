@@ -65,6 +65,8 @@ pub struct MockState {
     }
     pub vms: Vec<poseidon.types.RemoteVm> = []
     pub next_vm_seq: u64 = 1
+    pub snapshots: Vec<poseidon.types.SnapshotRecord> = []
+    pub next_snapshot_seq: u64 = 1
     pub fail_next_create_after_insert: bool = false
     pub exec_responses: Map<str, poseidon.types.ExecResult> = Map.new()
     pub default_exec_result: poseidon.types.ExecResult = poseidon.types.ExecResult {
@@ -231,6 +233,20 @@ priv fn find_vm_index(vms: Vec<poseidon.types.RemoteVm>, vm_id: str) -> Option<u
     .None
 }
 
+priv fn find_snapshot_index(snaps: Vec<poseidon.types.SnapshotRecord>, snap_name: str) -> Option<u64> {
+    for i in 0..snaps.len() {
+        if snaps[i].name == snap_name {
+            return .Some(i)
+        }
+    }
+    for i in 0..snaps.len() {
+        if snaps[i].snapshot_id == snap_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn match_exec_response(
     responses: Map<str, poseidon.types.ExecResult>,
     command: str,
@@ -320,8 +336,18 @@ pub layer MockProvider(move state: std.sync.Shared<std.sync.Mutex<MockState>>): 
 
     fn create_vm(req: poseidon.types.CreateVmRequest) -> poseidon.types.RemoteVm fails { poseidon.types.PoseidonError } {
         let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.RemoteVm, poseidon.types.PoseidonError>>(state, { mut st =>
-            st.call_log.push("create_vm:${req.name}:${req.session_id}")
-            if !st.limits.can_start {
+            if req.from_snapshot.is_empty() {
+                st.call_log.push("create_vm:${req.name}:${req.session_id}")
+            } else {
+                st.call_log.push("create_vm:${req.name}:${req.session_id}:from=${req.from_snapshot}")
+            }
+            if !req.from_snapshot.is_empty() && !st.capabilities.supports_snapshots {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support snapshot restores (supportsSnapshots=false)",
+                    "switch to a provider with supportsSnapshots or omit --from",
+                ))
+            } else if !st.limits.can_start {
                 let reason = if st.limits.blocked_reason.is_empty() {
                     "account start blocked"
                 } else {
@@ -344,6 +370,9 @@ pub layer MockProvider(move state: std.sync.Shared<std.sync.Mutex<MockState>>): 
                 labels.insert(poseidon.types.LABEL_MANAGED.clone(), "true")
                 if !req.session_id.is_empty() {
                     labels.insert(poseidon.types.LABEL_SESSION_ID.clone(), req.session_id.clone())
+                }
+                if !req.from_snapshot.is_empty() && !labels.contains("poseidon.from_snapshot") {
+                    labels.insert("poseidon.from_snapshot", req.from_snapshot.clone())
                 }
 
                 let ttl_opt: Option<u64> = if st.capabilities.supports_ttl {
@@ -578,5 +607,97 @@ pub layer MockProvider(move state: std.sync.Shared<std.sync.Mutex<MockState>>): 
                 "$remote_port",
             ]
         })
+    }
+
+    fn save_snapshot(
+        vm_id: str,
+        snap_name: str,
+        exact: bool,
+    ) -> poseidon.types.SnapshotRecord fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<poseidon.types.SnapshotRecord, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("save_snapshot:${vm_id}:${snap_name}")
+            if !st.capabilities.supports_snapshots {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support managed snapshots",
+                    "switch to a provider with supportsSnapshots",
+                ))
+            } else if find_vm_index(st.vms, vm_id).is_none() {
+                .Err(poseidon.types.err_fail("vm_not_found", "mock VM not found: $vm_id"))
+            } else {
+                let seq = st.next_snapshot_seq
+                st.next_snapshot_seq = seq + 1
+                let rec = poseidon.types.SnapshotRecord {
+                    snapshot_id: "snap_$seq",
+                    name: snap_name.clone(),
+                    provider: st.provider.clone(),
+                    source_vm_id: vm_id.clone(),
+                    source_session_id: "",
+                    share_code: "",
+                    created_at: "2026-01-01T00:00:00Z",
+                    exact,
+                    note: "",
+                }
+                let existing_idx: Option<u64> = .None
+                for i in 0..st.snapshots.len() {
+                    if st.snapshots[i].name == snap_name {
+                        existing_idx = .Some(i)
+                        break
+                    }
+                }
+                if existing_idx is .Some(idx) {
+                    st.snapshots[idx] = rec.clone()
+                } else {
+                    st.snapshots.push(rec.clone())
+                }
+                .Ok(rec)
+            }
+        })
+        res?
+    }
+
+    fn share_snapshot(snap_name: str) -> str fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<str, poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("share_snapshot:$snap_name")
+            if !st.capabilities.supports_snapshots {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support managed snapshots",
+                    "switch to a provider with supportsSnapshots",
+                ))
+            } else if find_snapshot_index(st.snapshots, snap_name) is .Some(idx) {
+                let code = "bsh_mock_${st.snapshots[idx].name}"
+                st.snapshots[idx].share_code = code.clone()
+                .Ok(code)
+            } else {
+                .Err(poseidon.types.err_fail("snapshot_not_found", "mock snapshot not found: $snap_name"))
+            }
+        })
+        res?
+    }
+
+    fn delete_snapshot(snap_name: str) fails { poseidon.types.PoseidonError } {
+        let res = std.sync.Shared.with_mutex<MockState, Result<(), poseidon.types.PoseidonError>>(state, { mut st =>
+            st.call_log.push("delete_snapshot:$snap_name")
+            if !st.capabilities.supports_snapshots {
+                .Err(poseidon.types.err_conflict(
+                    "capability_missing",
+                    "provider '${st.provider}' does not support managed snapshots",
+                    "switch to a provider with supportsSnapshots",
+                ))
+            } else if find_snapshot_index(st.snapshots, snap_name) is .Some(idx) {
+                let kept: Vec<poseidon.types.SnapshotRecord> = []
+                for i in 0..st.snapshots.len() {
+                    if i != idx {
+                        kept.push(st.snapshots[i].clone())
+                    }
+                }
+                st.snapshots = kept
+                .Ok(())
+            } else {
+                .Err(poseidon.types.err_fail("snapshot_not_found", "mock snapshot not found: $snap_name"))
+            }
+        })
+        res?
     }
 }
