@@ -1,6 +1,6 @@
 [package]
 name = "poseidon-desktop"
-version = "0.5.1"
+version = "0.1.0"
 edition = "2021"
 description = "Native lightweight Win32/WebView2 desktop app shell for Poseidon (pure Blood backend)"
 

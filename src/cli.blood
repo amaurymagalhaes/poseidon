@@ -3,7 +3,7 @@
 /// and renders Aquatic-Olympian styled output for human terminals.
 namespace poseidon.cli
 
-pub const VERSION: str = "0.5.1"
+pub const VERSION: str = "0.1.0"
 
 /// Parsed CLI invocation structure.
 @derive(Eq, Show)

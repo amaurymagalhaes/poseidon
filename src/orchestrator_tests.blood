@@ -657,7 +657,7 @@ test "cli --json contract emits single valid json object with zero ANSI escapes"
     }
 }
 
-test "v0.2.0 snapshot lifecycle: save, list, share, warm-start --from, delete, and capability gate" {
+test "snapshot lifecycle: save, list, share, warm-start --from, delete, and capability gate" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("poseidon_snap_")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -804,7 +804,7 @@ test "v0.2.0 snapshot lifecycle: save, list, share, warm-start --from, delete, a
     }
 }
 
-test "v0.2.0 batch DAG lifecycle: init, plan, multi-wave run with auto-export & auto-stop, cycle guard, and failure blocking" {
+test "batch DAG lifecycle: init, plan, multi-wave run with auto-export & auto-stop, cycle guard, and failure blocking" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("poseidon_batch_")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -916,7 +916,7 @@ test "v0.2.0 batch DAG lifecycle: init, plan, multi-wave run with auto-export & 
     }
 }
 
-test "v0.2.0 fleet watch daemon runs bounded ticks and dashboard embeds snapshots & batches" {
+test "fleet watch daemon runs bounded ticks and dashboard embeds snapshots & batches" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("poseidon_watch_")?
         defer std.r#test.TempDir.close_quiet(move td)

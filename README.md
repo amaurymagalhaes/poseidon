@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml"><img src="https://github.com/amaurymagalhaes/poseidon/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/github/v/tag/amaurymagalhaes/poseidon?label=version&color=163643" alt="Latest version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Famaurymagalhaes%2Fposeidon%2Fmain%2Fdesktop%2FCargo.toml&query=%24.package.version&label=version&color=163643" alt="Version"></a>
   <img src="https://img.shields.io/badge/lang-Blood%20v0.0.23-22D3EE" alt="Blood v0.0.23">
 </p>
 
