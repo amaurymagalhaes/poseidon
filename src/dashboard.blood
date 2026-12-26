@@ -144,7 +144,7 @@ priv fn html_shell_markup() -> str {
       Poseidon
     </div>
     <button type="button" class="searchBox find" data-act="palette"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10.500a6.500 6.500 0 1 1-13 0 6.500 6.500 0 1 1 13 0ZM15.500 15.500 21 21"/></svg><span class="grow">Buscar</span><kbd>Ctrl K</kbd></button>
-    <nav aria-label="Navegação principal"></nav>
+    <nav aria-label="Navegação principal"><i class="pill" aria-hidden="true"></i><div></div></nav>
     <svg class="engraving" viewBox="0 0 454 466" fill="currentColor" aria-hidden="true">
       <path d="M52 28 80 0v309H61V28ZM0 81l28-28v160L9 160V81ZM104 81l28-28v107l-19 53V81Z"/>
       <path d="M47 317h50l7 19H61l-3 9h39l7 19H51l-3 9h49l7 19H40v74H21v-74Zm65 20 17 17-17 17Zm-51 65h19v64H61Z"/>

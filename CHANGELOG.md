@@ -19,6 +19,11 @@ The version lives in `src/cli.blood` (`VERSION`), `package.blood` and `desktop/C
 - The fleet page is a harbor: each boat is a real VM. Orange sails were created by Poseidon, white ones came from elsewhere, stopped VMs are moored.
 - New VM dialog that starts from the task, names the VM, previews size, shutdown time and cost, and lists what stays on your machine.
 - Visual batch composer, command palette (`Ctrl+K`), and redesigned snapshots, activity and preferences pages.
+- A living harbor: waves, clouds, gulls and boats that rock. A new VM leaves the port, a paused one sails back to the quay, a destroyed one leaves over the horizon.
+- The sky follows the clock, with dawn, day, dusk and night. At night the windows light up and the lighthouse turns.
+- Motion across the app: page entrances, dialogs, figures that count up, and ships that change with the VM size.
+- Preferences to turn motion off or keep it always day. Motion follows the Windows animation setting by default.
+- Scenery is drawn at 24 frames a second whatever the monitor, and stops when the window is minimized or has been out of focus for 30 seconds.
 - Native folder picker and recent repositories.
 - Sizes the account cannot start are shown as unavailable.
 - The wallet figure shows how long the balance lasts at the current spend.

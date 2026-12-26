@@ -184,6 +184,15 @@ test "render_dashboard_html emits Olympian-Aquatic HTML5 with safely embedded sn
     assert html.contains("data:font/woff2;base64,")
     assert !html.contains("fonts.googleapis.com")
 
+    // Motion can be switched off, and follows the system setting until the user chooses
+    assert html.contains("prefers-reduced-motion: reduce")
+    assert html.contains(".calm *,.calm *::before,.calm *::after")
+    assert html.contains("ui_motion")
+
+    // Scenery stops drawing when nobody is looking at it
+    assert html.contains("document.hidden || !moving.size")
+    assert html.contains("document.hasFocus()")
+
     // Aegean theme tokens (alabaster, limestone, Aegean petrol, sea-emerald, terracotta)
     assert html.contains("#F6F5F1")
     assert html.contains("#EFECE6")

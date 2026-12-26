@@ -410,6 +410,7 @@ fn main() {
     });
 
     let sidecar_exit = Arc::clone(&sidecar);
+    let mut minimized = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -433,6 +434,16 @@ fn main() {
                         "window.poseidonPickedFolder({:?})",
                         path.to_string_lossy()
                     ));
+                }
+            }
+            // WebView2 keeps drawing (and the page keeps polling) behind a minimized window unless told to stop.
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => {
+                if window.is_minimized() != minimized {
+                    minimized = !minimized;
+                    let _ = webview.set_visible(!minimized);
                 }
             }
             Event::WindowEvent {

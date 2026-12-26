@@ -18,7 +18,29 @@ pub fn script() -> str {
   const I = (k, cls = '') => raw(`<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[k] || ''}"/></svg>`);
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
-  const paint = (el, h) => { el.innerHTML = put(h); };
+  const root = document.documentElement, calm = () => root.classList.contains('calm');
+
+  /* Scenery runs on one clock at 24 frames a second. Left alone it redraws at the monitor's rate, and at 144 Hz that
+     keeps a third of a CPU core busy. The clock stops while the window is hidden or has been out of focus for 30 s. */
+  const moving = new Set(), tide = { now: 0, last: 0, seen: 0, timer: 0 };
+  const enlist = (list) => {
+    list.forEach((a) => {
+      if (moving.has(a) || !a.effect || a.effect.getTiming().iterations !== Infinity || a.animationName === 'run' || a.animationName === 'spin') return;
+      a.pause(); a.currentTime = tide.now; moving.add(a);
+    });
+    wake();
+  };
+  function wake() { if (!tide.timer) { tide.last = performance.now(); tide.timer = setInterval(advance, 1000 / 24); } }
+  function advance() {
+    const t = performance.now();
+    if (document.hasFocus()) tide.seen = t;
+    if (document.hidden || !moving.size || t - tide.seen > 30000) { clearInterval(tide.timer); tide.timer = 0; return; }
+    tide.now += Math.min(t - tide.last, 100); tide.last = t;
+    moving.forEach((a) => { if (a.playState === 'idle') moving.delete(a); else a.currentTime = tide.now; });
+  }
+  const notice = () => { tide.seen = performance.now(); wake(); };
+  /** Replaces the content of `el`. New scenery joins the clock at once, so a repaint never jumps. */
+  const paint = (el, h) => { el.innerHTML = put(h); if (!calm() && el.getAnimations) enlist(el.getAnimations({ subtree: true })); };
 
   const btn = (label, act, o = {}) => html`<button type="${o.submit ? 'submit' : 'button'}" class="btn ${o.cls}" data-act="${act}" data-id="${o.id}" title="${o.title}" ${o.off ? raw('disabled') : ''}>${o.icon && I(o.icon)}${label}</button>`;
   const ico = (icon, label, act, o = {}) => html`<button type="button" class="ico ${o.cls}" data-act="${act}" data-id="${o.id}" aria-label="${label}" title="${label}">${I(icon)}</button>`;
@@ -36,6 +58,21 @@ pub fn script() -> str {
   const list = (k) => Array.isArray(S()[k]) ? S()[k] : [];
   const policy = () => S().budgetPolicy || {};
   const providerName = () => ({ boat: 'Boat', docker: 'Docker', ssh: 'SSH', mock: 'Mock' })[S().provider] || S().provider || 'Boat';
+
+  /* ---------- Look: motion and sky. Cookies, because the port changes on every launch and storage is per port. ---------- */
+  const saved = (k) => { const m = document.cookie.match(new RegExp('(?:^|; )poseidon_' + k + '=(\\w+)')); return m ? m[1] : ''; };
+  const save = (k, v) => { document.cookie = `poseidon_${k}=${v}; max-age=31536000; path=/; samesite=strict`; };
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const motionOn = () => saved('motion') ? saved('motion') === 'on' : !reduced.matches;
+  const skyFollows = () => saved('sky') !== 'day';
+  function skyAt(d) {
+    const h = d.getHours() + d.getMinutes() / 60;
+    return h < 5 || h >= 19 ? 'night' : h < 7.5 ? 'dawn' : h < 17 ? 'day' : 'dusk';
+  }
+  function applyLook() {
+    root.classList.toggle('calm', !motionOn());
+    root.dataset.sky = skyFollows() ? skyAt(new Date()) : 'day';
+  }
 
   /* ---------- Formatting ---------- */
   const num = (v) => Number(v) || 0;
@@ -193,7 +230,8 @@ pub fn script() -> str {
   /* ---------- Shell ---------- */
   function chrome() {
     const counts = { fleet: fleetItems().length, snaps: list('snapshots').length, batches: list('batches').length };
-    paint($('nav'), PAGES.map(([id, label, icon]) => html`<button type="button" data-act="page" data-id="${id}" ${id === state.page ? raw('aria-current="page"') : ''}>${I(icon)}${label}${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</button>`));
+    paint($('nav div'), PAGES.map(([id, label, icon]) => html`<button type="button" data-act="page" data-id="${id}" ${id === state.page ? raw('aria-current="page"') : ''}>${I(icon)}${label}${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</button>`));
+    $('nav .pill').style.translate = `0 ${PAGES.findIndex(([id]) => id === state.page) * 42}px`;
     const cls = !live() ? 'off' : state.online ? '' : 'warn';
     paint($('.conn'), html`<span class="state ${cls}">${!live() ? 'Somente leitura' : state.online ? providerName() + ' conectado' : 'Reconectando'}</span>`);
   }
@@ -210,16 +248,56 @@ pub fn script() -> str {
         <div class="row">${btn('Nova VM', 'new', { cls: 'main', icon: 'plus', off: !live() || !freeSlots, title: freeSlots ? 'Atalho: N' : 'Todas as vagas estão em uso' })}${items.length ? btn('Medir uso', 'sample', { icon: 'pulse', off: !live(), title: 'Lê CPU, memória e disco de todas as VMs ativas' }) : ''}</div></div>
       <div class="boats"></div></section>`;
   }
+  /* Where each boat was on the last paint. Null means the page was just opened, so the whole fleet sails in. */
+  let berths = null;
+  const spread = (key) => Array.from(key).reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 997, 7);
+  /** Moves boats from where they were to where they are now. Bows point left, so a trip back to port turns the ship around. */
+  function sail(box, before, now) {
+    if (calm()) return;
+    const W = main.clientWidth, port = W - Math.min(476, W * .46);
+    const trip = (el, dx, dy, ms, delay = 0, fade) => {
+      el.animate([{ translate: `${dx}px ${dy}px`, opacity: fade ? 0 : 1 }, { opacity: 1, offset: .25 }, { translate: '0 0', opacity: 1 }], { duration: ms, delay, easing: 'cubic-bezier(.3,.1,.2,1)', fill: 'backwards' });
+      if (dx < -30) $('.ship', el).animate([{ transform: 'scaleX(-1)' }, { transform: 'scaleX(-1)', offset: .86 }, { transform: 'scaleX(1)' }], { duration: ms, delay });
+    };
+    let i = 0;
+    now.forEach((n, key) => {
+      const was = before && before.get(key);
+      if (!before) trip(n.el, 90, 0, 1300, i++ * 55, true);
+      else if (!was) trip(n.el, Math.max(140, port - n.x), n.y < 200 ? 0 : -14, 2600, 0, true);
+      else if (Math.abs(was.x - n.x) > 3 || Math.abs(was.y - n.y) > 3) trip(n.el, was.x - n.x, was.y - n.y, Math.min(3000, 900 + Math.abs(was.x - n.x) * 3));
+    });
+    if (before) before.forEach((was, key) => {
+      if (now.has(key) || !was.on) return;
+      const ghost = was.el.cloneNode(true);
+      ghost.inert = true;
+      ghost.removeAttribute('data-act');
+      box.append(ghost);
+      ghost.animate([{ translate: '0 0', opacity: 1 }, { opacity: 1, offset: .5 }, { translate: `${-was.x - 140}px 6px`, opacity: 0 }], { duration: 3200, easing: 'cubic-bezier(.5,0,.8,.6)', fill: 'forwards' }).finished.then(() => ghost.remove(), () => ghost.remove());
+    });
+  }
+  /** A VM that was just created leaves the port, and its card says hello. */
+  function launch(name) {
+    const it = fleetItems().find((x) => x.kind === 'managed' && x.name === name), box = $('.boats');
+    if (!it || !box || calm()) return;
+    const before = new Map(berths);
+    before.delete(it.key);
+    $$('.berth', box).forEach((el) => el.getAnimations().forEach((a) => a.finish()));
+    sail(box, before, berths);
+    const card = $$('.vm').find((el) => el.dataset.id === it.key);
+    if (card) card.classList.add('fresh');
+  }
   /** Places one boat per VM: live ones at sea, stopped ones along the quay, CI runners as a convoy. */
-  function placeBoats() {
+  function placeBoats(still) {
     const box = $('.boats');
     if (!box) return;
     const W = main.clientWidth, items = fleetItems(), H = { small: 46, default: 58, large: 72, xlarge: 80 };
     const ci = items.filter((x) => x.on && x.kind === 'ci'), sea = items.filter((x) => x.on && x.kind !== 'ci'), port = items.filter((x) => !x.on);
-    const out = [];
+    const out = [], now = new Map();
     const put1 = (it, x, base, scale, label, max) => {
       const h = Math.round((H[it.size] || 58) * scale), w = Math.round(h * SHIPS[shipClass(it.size)].w / 104);
-      out.push(html`<button type="button" class="berth" data-act="inspect" data-id="${it.key}" title="${it.name} · ${it.on ? 'ativa' : 'parada'}" aria-label="${it.name}" style="left:${Math.round(x - w / 2)}px;top:${Math.round(base - h * .89)}px;width:${w}px">${shipOf(it)}${label ? html`<span class="tag" style="max-width:${Math.round(max)}px">${label}</span>` : ''}</button>`);
+      const left = Math.round(x - w / 2), top = Math.round(base - h * .89), n = spread(it.key);
+      now.set(it.key, { x: left, y: top, on: it.on });
+      out.push(html`<button type="button" class="berth ${it.on ? '' : 'in'}" data-act="inspect" data-id="${it.key}" title="${it.name} · ${it.on ? 'ativa' : 'parada'}" aria-label="${it.name}" style="left:${left}px;top:${top}px;width:${w}px"><span class="bob" style="--d:${(3.6 + n % 17 / 10).toFixed(1)}s;--p:-${(n % 53 / 10).toFixed(1)}s">${shipOf(it)}</span>${label ? html`<span class="tag" style="max-width:${Math.round(max)}px">${label}</span>` : ''}</button>`);
     };
     const quay = Math.min(476, W * .46), end = port.length ? W - quay - 20 : W - 60;
     let x0 = 44;
@@ -233,7 +311,26 @@ pub fn script() -> str {
     const nPort = Math.min(port.length, Math.max(1, Math.floor(quay / 84))), pStep = Math.min(128, quay / Math.max(1, nPort));
     port.slice(0, nPort).forEach((it, i) => put1(it, W - quay + 24 + pStep * (i + .42), 238, .84, shortName(it.name) + (i === nPort - 1 && port.length > nPort ? ` +${port.length - nPort}` : ''), pStep - 10));
     paint(box, out);
+    $$('.berth', box).forEach((el) => { now.get(el.dataset.id).el = el; });
+    if (!still) sail(box, berths, now);
+    berths = now;
   }
+
+  /* Figures count from their previous value to the new one. The final text is already in the markup. */
+  const tallies = {};
+  function tally(el) {
+    const key = el.dataset.k, to = num(el.dataset.n), from = num(tallies[key]);
+    tallies[key] = to;
+    if (calm() || from === to) return;
+    const show = el.dataset.f === 'money' ? money : (v) => Math.round(v) + (el.dataset.f || ''), t0 = performance.now();
+    const step = (t) => {
+      const p = Math.min(1, Math.max(0, (t - t0) / 900));
+      el.textContent = show(from + (to - from) * (1 - Math.pow(1 - p, 3)));
+      if (p < 1 && el.isConnected) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  const count = (key, n, f, text) => html`<span data-k="${key}" data-n="${n}" data-f="${f}">${text}</span>`;
 
   function figures(items) {
     const on = items.filter((x) => x.on), used = on.filter((x) => x.use), lim = S().accountLimits, cap = num(policy().maxConcurrentVms) || 2;
@@ -243,11 +340,11 @@ pub fn script() -> str {
     const hours = lim ? num(lim.creditBalanceHoursTenths) / 10 : 0, lasts = lim && burn ? num(lim.creditBalanceCents) / burn * 3600 : null, low = lasts != null && lasts < 7200;
     const wallet = !lim ? 'Definido nas preferências' : lasts != null ? html`<span class="${low ? 'warnT' : ''}">${lasts < 60 ? 'Acabou' : `Dura cerca de ${dur(lasts)} nesse ritmo`}</span>` : hours ? `Cerca de ${gb(hours)} h de VM padrão` : 'Só compute de VM';
     return html`<div class="figs">
-      <div><small>Gasto agora</small><span class="fig">${money(burn)}<small>por hora</small></span><small>${on.length ? `${plural(on.length, 'VM ativa', 'VMs ativas')}, sem contar modelos` : 'Nada ligado'}</small></div>
-      <div><small>${lim ? `Saldo no ${providerName()}` : 'Limite por dia'}</small><span class="fig ${low ? 'warnT' : ''}">${money(lim ? lim.creditBalanceCents : policy().maxDailySpendCents)}</span><small>${wallet}</small></div>
+      <div><small>Gasto agora</small><span class="fig">${count('burn', burn, 'money', money(burn))}<small>por hora</small></span><small>${on.length ? `${plural(on.length, 'VM ativa', 'VMs ativas')}, sem contar modelos` : 'Nada ligado'}</small></div>
+      <div><small>${lim ? `Saldo no ${providerName()}` : 'Limite por dia'}</small><span class="fig ${low ? 'warnT' : ''}">${count('wallet', lim ? lim.creditBalanceCents : policy().maxDailySpendCents, 'money', money(lim ? lim.creditBalanceCents : policy().maxDailySpendCents))}</span><small>${wallet}</small></div>
       <div><small>Vagas do Poseidon</small><span class="fig">${mineOn}<small>de ${cap}</small></span><span class="pips" aria-hidden="true">${Array.from({ length: Math.min(cap, 12) }, (_, i) => html`<i class="${i < mineOn ? 'on' : ''}"></i>`)}</span></div>
       <div><small>Uso médio</small>${used.length
-        ? html`<span class="fig">${avg('cpuPct')}%<small>CPU</small>&ensp;${avg('memPct')}%<small>RAM</small></span><small>${used.length === on.length ? 'Todas as ativas medidas' : `${used.length} de ${on.length} medidas`}</small>`
+        ? html`<span class="fig">${count('cpu', avg('cpuPct'), '%', avg('cpuPct') + '%')}<small>CPU</small>&ensp;${count('mem', avg('memPct'), '%', avg('memPct') + '%')}<small>RAM</small></span><small>${used.length === on.length ? 'Todas as ativas medidas' : `${used.length} de ${on.length} medidas`}</small>`
         : html`<span class="fig faint">Sem medição</span><small>${on.length && live() ? html`<button type="button" class="link" data-act="sample">Medir agora</button>` : 'Nenhuma VM ativa'}</small>`}</div></div>`;
   }
 
@@ -319,6 +416,7 @@ pub fn script() -> str {
     paint(main, html`${harbor(items)}${figures(items)}<div class="wrap">${slots(items)}${others(items)}</div>`);
     placeBoats();
     paintOthers();
+    $$('[data-n]', main).forEach(tally);
   }
 
   /* ---------- Inspector ---------- */
@@ -372,7 +470,8 @@ pub fn script() -> str {
     if (back) { back.focus({ preventScroll: true }); if (at.typing) back.setSelectionRange(at.from, at.to); }
     drawer.inert = false;
     drawer.classList.add('open');
-    if (!keep) { drawer.scrollTop = 0; $('.x', drawer).focus({ preventScroll: true }); }
+    if (keep) drawer.classList.remove('enter');
+    else { arrive(drawer); drawer.scrollTop = 0; $('.x', drawer).focus({ preventScroll: true }); }
   }
   function closeInspector() {
     const last = state.sel;
@@ -461,6 +560,7 @@ pub fn script() -> str {
           <div class="field"><label for="maxUsd">Gasto máximo por VM</label><div class="money"><input class="input" id="maxUsd" name="maxUsd" inputmode="decimal" value="${(num(bp.maxSessionSpendCents) / 100).toFixed(2).replace('.', ',')}" ${off}></div></div></div>
         <div class="field"><label for="defTtl">Prazo padrão para desligar</label><input class="input" id="defTtl" name="defTtl" style="max-width:180px" value="${ttlText(ttl)}" placeholder="2h ou 90m" ${off}><small>Você ainda escolhe o prazo em cada VM. O máximo é ${dur(num(bp.maxTtlSeconds) || 28800)}.</small></div>
         <div>${btn('Salvar limites', 'none', { submit: true, cls: 'main', off: !live() })}</div></div></form>
+      <div class="pref"><div><h2>Aparência</h2><p>Vale só para este computador.</p></div><div class="fields">${html`<div class="setting"><div><b>Animações</b><br><small>Barcos, mar e transições. O mar descansa quando você minimiza ou troca de janela.</small></div>${sw('ui_motion', 'Animações', motionOn())}</div><div class="setting"><div><b>Céu acompanha a hora</b><br><small>Amanhecer, dia, entardecer e noite no porto. Desligado, é sempre dia.</small></div>${sw('ui_sky', 'Céu acompanha a hora', skyFollows())}</div>`}</div></div>
       <div class="pref"><div><h2>Avisos</h2><p>Quando o agente termina, trava ou uma VM está perto de desligar.</p></div><div class="fields">
         ${toggle('n_enabled', 'Receber avisos', 'Desligue para silenciar todos os canais.', snap.notifyEnabled !== false)}${toggle('n_desktop', 'Notificação do sistema', 'Aparece no canto da tela.', snap.notifyDesktop !== false)}${toggle('n_bell', 'Som no terminal', 'Um bipe quando você usa pela linha de comando.', snap.notifyBell !== false)}
         <form class="field" id="webhook-form"><label for="webhook">Webhook ${snap.notifyWebhookConfigured ? html`<span class="chip ok">Configurado</span>` : ''}</label><div class="withBtn"><input class="input" id="webhook" name="webhook" type="url" required placeholder="${snap.notifyWebhookConfigured ? 'Cole outro endereço para trocar' : 'https://'}" ${off}>${btn('Salvar', 'none', { submit: true, off: !live() })}</div><small>Recebe cada aviso em JSON. Serve para Slack, Discord ou o seu servidor.</small></form>
@@ -478,6 +578,7 @@ pub fn script() -> str {
     if (typing && ae.id === 'q') paintOthers();
     else if (!typing) {
       const back = ae && main.contains(ae) ? [ae.dataset.act, ae.dataset.id] : null;
+      main.classList.remove('enter');
       RENDER[state.page]();
       if (back) { const el = $$('[data-act]', main).find((x) => x.dataset.act === back[0] && x.dataset.id === back[1]); if (el) el.focus({ preventScroll: true }); }
     }
@@ -487,7 +588,9 @@ pub fn script() -> str {
       else openInspector(it, true);
     }
   }
-  function go(page) { closeInspector(); state.page = page; state.query = ''; state.filter = 'all'; chrome(); RENDER[page](); scroller.scrollTop = 0; }
+  function go(page) { closeInspector(); state.page = page; state.query = ''; state.filter = 'all'; berths = null; chrome(); RENDER[page](); arrive(main); scroller.scrollTop = 0; }
+  /** Plays the entrance of a freshly opened surface once. Data repaints never replay it. */
+  function arrive(el) { clearTimeout(el.arriving); el.classList.add('enter'); el.arriving = setTimeout(() => el.classList.remove('enter'), 1300); }
 
   /* ---------- Dialogs ---------- */
   function modal(content, cls = '') { dlg.className = cls; paint(dlg, content); if (!dlg.open) dlg.showModal(); }
@@ -503,7 +606,7 @@ pub fn script() -> str {
     if (!live()) return toast('Este é um arquivo somente leitura. Abra o app do Poseidon para criar VMs.', true);
     const profiles = list('profiles'), snaps = list('snapshots'), maxTtl = num(policy().maxTtlSeconds) || 28800, defTtl = num(policy().defaultTtlSeconds) || 7200;
     const ttls = Array.from(new Set([3600, defTtl, 14400, maxTtl])).filter((t) => t <= maxTtl).sort((a, b) => a - b);
-    let plan = null, running = false, named = false, errors = [], started = 0;
+    let plan = null, running = false, named = false, errors = [], started = 0, moored = '';
     modal(html`<form class="compose" id="vm-form" autocomplete="off"><div class="form"><h2>Nova VM</h2>
       <div class="field"><label for="message">O que o agente vai fazer?</label><textarea class="area" id="message" name="message" rows="3" autofocus placeholder="Ex.: implementar login com Google e cobrir com testes"></textarea><small>Vai como primeiro prompt no T3 da VM. Deixe vazio se quiser só a máquina.</small></div>
       <div class="two">${repoField(list('recentRepos')[0] || '')}<div class="field"><label for="name">Nome</label><input class="input" id="name" name="name" spellcheck="false" maxlength="40" placeholder="login-google"></div></div>
@@ -532,10 +635,12 @@ pub fn script() -> str {
         (plan && plan.warnings || []).filter((w) => !/uncommitted|untracked|bundle mode|auto-destroy|low provider wallet/.test(w)).forEach((w) => msgs.push(['warn', w]));
       }
       const label = running ? html`<span class="spin"></span>${plan ? 'Criando a VM' : 'Conferindo'}` : plan ? 'Criar VM' : 'Conferir';
-      paint(side, html`${seaStrip(ship(size.id, { kind: 'managed' }))}${ico('close', 'Fechar', 'close', { cls: 'x' })}<div class="txt"><div><h3>${r.name || 'Sem nome ainda'}</h3><span class="mono cut">${plan ? plan.targetBranch : r.branch || 'poseidon/' + (slugify(r.name) || '…')}</span></div>
+      const change = moored && moored !== size.id;
+      paint(side, html`${seaStrip(html`${change ? ship(moored, { kind: 'managed', cls: 'leave' }) : ''}${ship(size.id, { kind: 'managed', cls: change ? 'arrive' : '' })}`, running ? 'rush' : '')}${ico('close', 'Fechar', 'close', { cls: 'x' })}<div class="txt"><div><h3>${r.name || 'Sem nome ainda'}</h3><span class="mono cut">${plan ? plan.targetBranch : r.branch || 'poseidon/' + (slugify(r.name) || '…')}</span></div>
         <dl><div><dt>Máquina</dt><dd>${size.cpu} vCPU, ${size.ram} GB</dd></div>${plan ? html`<div><dt>Código</dt><dd>${plan.repoName}, ${plan.baseRef} <span class="mono">${String(plan.baseCommit).slice(0, 7)}</span></dd></div>` : ''}<div><dt>Desliga</dt><dd>${secs ? `às ${clock(Date.now() + secs * 1000)}` : 'só quando você mandar'}</dd></div><div><dt>Custo por hora</dt><dd>${money(rate)}</dd></div><div><dt>Custo máximo</dt><dd>${money(max)}</dd></div></dl>
         ${msgs.length ? html`<ul class="msgs">${msgs.slice(0, 4).map(([c, m]) => html`<li class="${c}">${m}</li>`)}</ul>` : ''}
         <div class="go"><button type="submit" class="btn lg ${plan ? 'set' : ''}" ${running ? raw('disabled') : ''}>${label}</button><small>${running && plan ? html`Não feche o app. Já se passaram <span id="elapsed">0 s</span>.` : plan ? 'A cobrança começa quando você criar.' : 'Nada é criado ainda.'}</small></div></div>`);
+      moored = size.id;
     }
     const profileOf = () => profiles.find((p) => p.name === read().profile);
     form.addEventListener('input', (ev) => {
@@ -574,7 +679,15 @@ pub fn script() -> str {
       clearInterval(timer);
       running = false;
       if (!form.isConnected) return;
-      if (res.ok && plan) { dlg.close(); go('fleet'); toast(`${r.name} está no ar`); return; }
+      if (res.ok && plan) {
+        const boat = $('.sea .ship', side);
+        if (boat && !calm()) { boat.classList.add('leave'); await new Promise((done) => setTimeout(done, 620)); }
+        dlg.close();
+        go('fleet');
+        launch(r.name);
+        toast(`${r.name} está no ar`);
+        return;
+      }
       if (res.ok) plan = res.data; else { errors = [explain(res)]; }
       side1();
       const b = $('.btn.lg', side);
@@ -611,7 +724,8 @@ pub fn script() -> str {
     const text = res.message || '';
     if (res.errorCode === 'provider_quota_blocked') return `O ${providerName()} não deixou criar: ${text}`;
     if (REFUSALS[res.errorCode]) return REFUSALS[res.errorCode];
-    if (/not a (valid )?git/i.test(text)) return 'Essa pasta não é um repositório Git. Escolha a pasta que tem o .git.';
+    if (/cannot change to|no such file/i.test(text)) return 'Não achei essa pasta. Confira o caminho.';
+    if (/not a (valid )?git|locate git repository/i.test(text)) return 'Essa pasta não é um repositório Git. Escolha a pasta que tem o .git.';
     return text || 'Não deu certo. Tente de novo.';
   }
 
@@ -760,6 +874,7 @@ pub fn script() -> str {
     refresh: async () => { await poll(true); toast(state.online ? 'Atualizado' : 'O motor do Poseidon não respondeu.', !state.online); },
     doctor: async () => { const r = await api('/api/doctor', {}, null); if (r.data && Array.isArray(r.data.checks)) { state.doctor = r.data.checks; if (state.page === 'prefs') renderSettings(); } else toast(r.message || 'O diagnóstico não rodou.', true); },
     quit: async () => { await api('/api/app/shutdown', {}, 'Poseidon encerrado'); try { window.close(); } catch (e) { /* browser tab */ } },
+    ui_motion: () => { save('motion', motionOn() ? 'off' : 'on'); applyLook(); renderSettings(); }, ui_sky: () => { save('sky', skyFollows() ? 'day' : 'auto'); applyLook(); renderSettings(); },
     new: () => openNewVmModal(''), batch: openBatchModal, palette: openPalette, close: () => dlg.close(), dismiss: closeInspector,
     clear: () => { state.filter = 'all'; state.query = ''; renderFleet(); }, copyjson: () => copyText(JSON.stringify(state.snap, null, 2)), pickdir: () => window.ipc.postMessage('pick-folder')
   };
@@ -838,13 +953,19 @@ pub fn script() -> str {
   let press = null;
   dlg.addEventListener('mousedown', (ev) => { press = ev.target; });
   dlg.addEventListener('click', (ev) => { if (ev.target === dlg && press === dlg && dlg.className !== 'wide') dlg.close(); });
-  window.addEventListener('resize', () => { clearTimeout(placeBoats.t); placeBoats.t = setTimeout(placeBoats, 60); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+  window.addEventListener('resize', () => { clearTimeout(placeBoats.t); placeBoats.t = setTimeout(() => placeBoats(true), 60); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { notice(); poll(); } });
+  document.addEventListener('animationstart', (e) => enlist(e.target.getAnimations()));
+  window.addEventListener('focus', notice);
+  document.addEventListener('pointermove', notice, { passive: true });
 
   try { state.snap = JSON.parse($('#poseidon-data').textContent || '{}'); } catch (e) { state.snap = { sessions: [], discovered: [], metrics: [] }; }
   state.print = fingerprint(state.snap);
+  applyLook();
   draw();
-  setInterval(tick, 20000);
+  arrive(main);
+  reduced.addEventListener('change', applyLook);
+  setInterval(() => { tick(); applyLook(); }, 20000);
   if (isHttp) setInterval(poll, 5000);
 "##
 }

@@ -102,10 +102,12 @@ select.input{appearance:none;padding-right:34px;background:var(--paper) url("dat
 #app{display:grid;grid-template-columns:216px minmax(0,1fr);height:100%}
 aside{background:var(--stone);display:flex;flex-direction:column;border-right:1px solid var(--edge);overflow:hidden}
 .brand{display:flex;align-items:center;gap:13px;padding:24px 24px 24px;font:500 25px/1 var(--display);letter-spacing:-.01em}
-nav{padding:0 12px;display:grid;gap:2px}
+nav{padding:0 12px;position:relative}
+nav div{display:grid;gap:2px;position:relative}
 nav button{display:flex;align-items:center;gap:12px;height:40px;padding:0 12px;border-radius:9px;font-size:14px;font-weight:530;color:var(--ink)}
 nav button:hover{background:#E4E0D6}
-nav button[aria-current]{background:var(--ink);color:#FFF;font-weight:600}
+nav button[aria-current],nav button[aria-current]:hover{background:none;color:#FFF;font-weight:600}
+nav .pill{position:absolute;left:12px;right:12px;top:0;height:40px;border-radius:9px;background:var(--ink);transition:translate .34s cubic-bezier(.2,.85,.3,1.15)}
 nav .i{width:18px;height:18px}
 nav .n{margin-left:auto;font-size:12.500px;opacity:.75}
 .engraving{width:134px;margin:auto auto 18px;color:var(--ink)}
@@ -126,17 +128,70 @@ aside .find:hover{background:var(--paper);color:var(--ink)}
 .pageHead p{color:var(--sub);max-width:62ch}
 .pageHead .row{margin-top:10px}
 
+/* Sky: the harbor follows the clock. Only illustrated surfaces change, the interface stays put. */
+:is(.harbor,.sea,.voyage){
+  --sky-1:#BFDEE6; --sky-2:#FAF0DD; --sun:#FCD393; --glow:rgba(252,211,147,.55); --cloud:rgba(255,255,255,.82);
+  --win:#2A7083; --lamp:#D8603C; --on-sky:#163643; --on-sky-2:#38525C; --orb-y:138px; --stars:0; --night:0; --glint:#F8E3B8;
+}
+[data-sky=dawn] :is(.harbor,.sea,.voyage){
+  --sky-1:#BFCDE2; --sky-2:#FBD9C3; --sun:#FFB98C; --glow:rgba(255,185,140,.6); --cloud:rgba(255,240,235,.8);
+  --isle-far:#C3BED0; --isle:#93A3BD; --sea-1:#5B8FA8; --sea-2:#3A6F8C; --sea-3:#25526D; --foam:#E3CFD6;
+  --rock:#DBC1AE; --rock-dim:#B99E92; --rock-lit:#F0D7C2; --rock-far:#C6BFC6; --wall:#FFF5EE; --wall-dim:#D8CEDA; --dome:#3A6F8C; --dome-dim:#25526D;
+  --quay:#F0DFD2; --quay-dim:#C7B2A8; --win:#F7C878; --lamp:#FFD27A; --orb-y:160px; --stars:.25; --glint:#FFD3B4;
+}
+[data-sky=dusk] :is(.harbor,.sea,.voyage){
+  --sky-1:#86A9BD; --sky-2:#FBC79A; --sun:#F4895A; --glow:rgba(244,137,90,.6); --cloud:rgba(255,214,186,.75);
+  --isle-far:#C29D9C; --isle:#80809A; --sea-1:#4A7C90; --sea-2:#2A5D75; --sea-3:#1B455B; --foam:#F3BE9A;
+  --rock:#C9A285; --rock-dim:#A07F70; --rock-lit:#EDC7A4; --rock-far:#B79C98; --wall:#FFE8D3; --wall-dim:#CDB2B1; --dome:#2F6076; --dome-dim:#1B455B; --tree:#3B6458; --tree-dim:#294B43;
+  --quay:#EBD0B4; --quay-dim:#B4947D; --win:#FFD27A; --lamp:#FFD27A; --on-sky-2:#24424E; --orb-y:154px; --glint:#FBB183;
+}
+[data-sky=night] :is(.harbor,.sea,.voyage){
+  --sky-1:#0C2030; --sky-2:#2F566B; --sun:#F3E9CF; --glow:rgba(214,226,220,.3); --cloud:rgba(92,130,148,.34);
+  --isle-far:#294C5F; --isle:#1D3D50; --sea-1:#1E5266; --sea-2:#174459; --sea-3:#103447; --foam:#6FA0AE;
+  --rock:#4C5E68; --rock-dim:#394A55; --rock-lit:#64757C; --rock-far:#2D4A5B; --wall:#B7C6CB; --wall-dim:#7C929C; --dome:#22586C; --dome-dim:#17404F; --tree:#1F443F; --tree-dim:#16332F;
+  --quay:#76858A; --quay-dim:#4C5C64; --win:#FFD27A; --lamp:#FFDF9A; --hull:#0A1D29; --cloth:#E4ECEC; --cloth-dim:#A9BDC3;
+  --on-sky:#F5F1E7; --on-sky-2:#BBD0D6; --orb-y:76px; --stars:1; --night:1; --glint:#D9E4DA;
+}
+
 /* Harbor */
-.harbor{position:relative;height:300px;overflow:hidden;background:var(--sea-3)}
-.scene{position:absolute;inset:0;width:100%;height:300px}
+.harbor{position:relative;height:338px;overflow:hidden;background:var(--sea-3);isolation:isolate}
+.scene,.scene>*{position:absolute}
+.scene{inset:0;background:linear-gradient(var(--sky-1),var(--sky-2) 172px)}
+.stars{inset:0;width:100%;height:172px;fill:#F5F1E7;opacity:var(--stars)}
+.orb{right:388px;top:-46px;width:92px;height:92px;translate:0 var(--orb-y)}
+.orb svg{position:relative}
+.halo{position:absolute;inset:-74px;border-radius:50%;background:radial-gradient(closest-side,var(--glow),transparent)}
+.craters{fill:#DDD2B6;opacity:calc(var(--night)*.7)}
+.cloud{left:0;top:0;width:180px;fill:var(--cloud)}
+.c1{top:26px}.c2{top:78px;width:120px}.c3{top:8px;width:96px}
+.isles{inset:0;width:100%;height:172px}
+.gulls{left:0;top:62px;width:90px;height:40px}
+.gull{position:absolute;width:22px;fill:none;stroke:var(--on-sky);stroke-opacity:.6;stroke-width:1.600;stroke-linecap:round;stroke-linejoin:round}
+.g1{left:0;top:10px}.g2{left:28px;top:0;width:16px}.g3{left:50px;top:18px;width:14px}
+.water{left:0;right:0;top:172px;bottom:0;background:var(--sea-1)}
+.port{right:0;top:0;width:520px;height:300px}
+.beam{right:49px;top:85px;width:420px;height:126px;clip-path:polygon(0 48%,100% 0,100% 100%,0 52%);background:linear-gradient(90deg,rgba(255,223,154,.5),rgba(255,223,154,0) 88%);transform-origin:0 50%;opacity:var(--night)}
+.lift .tile{position:absolute;inset:0;width:100%;height:100%}
+.lift .body{fill:var(--sea-2)} .swell2 .body{fill:var(--sea-3)}
+.swell{left:-260px;width:calc(100% + 520px);top:214px;height:124px}
+.swell2{left:-340px;width:calc(100% + 680px);top:262px;height:76px}
+.crest{left:-210px;width:calc(100% + 420px);top:176px;height:162px;opacity:.55}
+.glint{right:374px;top:228px;width:120px;height:64px;fill:none;stroke:var(--glint);stroke-width:1.800;stroke-linecap:round;opacity:.6}
 .harborText{position:absolute;left:32px;top:26px;z-index:2;display:grid;gap:6px;max-width:480px}
-.harborText p{color:#38525C;font-size:14.500px}
+.harborText h1{color:var(--on-sky);font-size:38px}
+.harborText p{color:var(--on-sky-2);font-size:14.500px}
 .harborText .row{margin-top:10px}
-.berth{position:absolute;z-index:1;display:grid;justify-items:center;border-radius:8px;transition:transform .16s ease-out;transform-origin:50% 90%}
-.berth:hover,.berth:focus-visible{transform:translateY(-4px)}
+[data-sky=night] .harborText .btn{background:rgba(255,255,255,.13);color:#FFF;box-shadow:inset 0 0 0 1px rgba(255,255,255,.22)}
+[data-sky=night] .harborText .btn:hover:not(:disabled){background:rgba(255,255,255,.22)}
+[data-sky=night] .harborText .btn.main{background:#C24E2B;box-shadow:none}
+[data-sky=night] .harborText .btn.main:hover:not(:disabled){background:#D05A35}
+.boats{position:absolute;inset:0;z-index:1}
+.berth{position:absolute;display:grid;justify-items:center;border-radius:8px;transition:transform .22s cubic-bezier(.2,.8,.3,1.4);transform-origin:50% 90%}
+.berth:hover,.berth:focus-visible{transform:translateY(-5px) scale(1.06);z-index:2}
 .berth:focus-visible{outline-color:#FFF}
+.bob{display:block;width:100%;transform-origin:50% 88%}
 .berth .ship{width:100%}
-.berth .tag{position:absolute;top:100%;margin-top:1px;font-size:12px;font-weight:570;color:#FFF;white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
+.berth .tag{position:absolute;top:100%;margin-top:1px;font-size:12px;font-weight:600;color:#FFF;text-shadow:0 1px 3px rgba(8,34,46,.55);white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
 .ship{overflow:visible}
 .ship .hull{fill:var(--hull)} .ship .trim{fill:var(--trim)} .ship .mast{fill:#5B4632} .ship .eye{fill:var(--trim)}
 .ship .wake{fill:var(--sea-3);opacity:.55}
@@ -144,11 +199,14 @@ aside .find:hover{background:var(--paper);color:var(--ink)}
 .ship .sail{fill:var(--cloth)} .ship .shade{fill:var(--cloth-dim)} .ship .furl{fill:var(--cloth-dim)}
 .ship.managed .sail{fill:var(--sail)} .ship.managed .shade{fill:var(--sail-dim)} .ship.managed .furl{fill:var(--sail)}
 .ship.managed .emblem{fill:#FFF}
+.lantern{display:none;fill:#FFD98C}
+.lantern circle:first-child{opacity:.28}
+[data-sky=night] :is(.berth,.sea) .lantern{display:block}
 
-/* Key figures */
-.figs{display:grid;grid-template-columns:repeat(4,1fr);background:var(--paper);border-bottom:1px solid var(--edge)}
-.figs>div{padding:17px 22px 18px 32px;display:grid;gap:1px;align-content:start}
-.figs>div+div{border-left:1px solid var(--rule);padding-left:24px}
+/* Key figures: a card resting on the shore */
+.figs{display:grid;grid-template-columns:repeat(4,1fr);background:var(--paper);position:relative;z-index:3;margin:-34px 32px 0;max-width:1456px;border-radius:16px;box-shadow:0 0 0 1px rgba(22,54,67,.06),0 10px 30px rgba(16,44,55,.12)}
+.figs>div{padding:17px 20px 18px 24px;display:grid;gap:1px;align-content:start}
+.figs>div+div{border-left:1px solid var(--rule)}
 .fig{font-size:27px;font-weight:500;line-height:1.25;white-space:nowrap}
 .fig small{font:400 14px var(--display);color:var(--sub);letter-spacing:0;margin-left:3px}
 .pips{display:flex;gap:4px;align-items:center}
@@ -163,12 +221,19 @@ aside .find:hover{background:var(--paper);color:var(--ink)}
 .card{background:var(--paper);border-radius:14px;box-shadow:0 0 0 1px var(--rule),0 1px 2px rgba(22,54,67,.05);overflow:hidden;display:flex;flex-direction:column}
 .vm{cursor:pointer;transition:box-shadow .15s}
 .vm:hover,.vm.sel{box-shadow:0 0 0 1px #A9B8BC,0 6px 18px rgba(22,54,67,.1)}
-.vm .sea{height:104px}
+.vm .sea{height:112px;--hz:66%;--fore:.5}
 .vm .body{padding:15px 18px 16px;display:grid;gap:13px;flex:1;align-content:start}
-.sea{position:relative;overflow:hidden;background:linear-gradient(var(--sky-1),var(--sky-2) 62%)}
-.seaBack{position:absolute;inset:0;width:100%;height:100%}
-.sea .ship{position:absolute;left:28px;bottom:9px;height:78px}
-.sea .state{position:absolute;right:12px;top:12px;height:27px;padding:0 11px;border-radius:14px;background:#FFF}
+.sea{--hz:54%;--fore:.46;position:relative;overflow:hidden;background:linear-gradient(var(--sky-1),var(--sky-2) var(--hz))}
+.sea>*{position:absolute}
+.disc{width:64px;height:64px;left:70%;top:calc(var(--hz) - 50px);border-radius:50%;background:var(--sun);box-shadow:0 0 34px 10px var(--glow)}
+.isle{left:0;width:100%;bottom:calc(100% - var(--hz))}
+.deep{left:0;right:0;top:calc(var(--hz) - 1px);bottom:0;background:var(--sea-1)}
+.wv{left:0;width:200%;bottom:-1px}
+.wv.back{height:calc((100% - var(--hz))*.7)}
+.wv.fore{height:calc((100% - var(--hz))*var(--fore))}
+.foam{fill:none;stroke:var(--foam);stroke-opacity:.6;stroke-width:1.300;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.sea .ship{left:28px;bottom:9px;height:78px;transform-origin:50% 88%}
+.sea .state{right:12px;top:12px;height:27px;padding:0 11px;border-radius:14px;background:#FFF;z-index:1}
 .life{display:grid;gap:7px}
 .uses{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
 .uses div{display:grid;gap:6px;font-size:12.500px;color:var(--sub)}
@@ -214,7 +279,7 @@ button.gHead:hover{background:var(--stone)}
 /* Inspector */
 #inspector{position:fixed;z-index:8;right:0;top:0;bottom:0;width:428px;background:var(--paper);box-shadow:-1px 0 0 var(--edge),-14px 0 40px rgba(22,54,67,.13);transform:translateX(104%);visibility:hidden;transition:transform .2s cubic-bezier(.2,.75,.25,1),visibility .2s;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#C4C5BD transparent}
 #inspector.open{transform:none;visibility:visible}
-#inspector .sea{height:150px}
+#inspector .sea{height:164px;--hz:52%}
 #inspector .sea .ship{height:104px;bottom:20px;left:34px}
 #inspector .x{position:absolute;right:12px;top:12px;background:#FFF;color:var(--ink);z-index:2}
 #inspector section{padding:18px 24px;border-top:1px solid var(--rule);display:grid;gap:12px}
@@ -263,7 +328,7 @@ details[open] summary .i{transform:rotate(180deg)}
 details .inside{display:grid;gap:16px;padding-top:14px}
 .voyage{background:var(--sea-3);color:#FFF;display:flex;flex-direction:column;position:relative;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#4B8292 transparent}
 .voyage .sea{flex:0 1 226px;min-height:140px}
-.voyage .sea .seaBack{height:100%}
+
 .voyage .sea .ship{left:0;right:0;margin:auto;height:60%;bottom:15%}
 .voyage .x{position:absolute;right:14px;top:14px;z-index:2;background:#FFF;color:var(--ink)}
 .voyage .txt{padding:16px 26px 24px;display:flex;flex-direction:column;gap:14px;flex:1 0 auto}
@@ -374,6 +439,90 @@ dialog.palette{width:580px;margin-top:13vh}
   .figs>div{padding-right:14px}
   .fig{font-size:24px}
 }
-@media(prefers-reduced-motion:reduce){*{transition:none!important}#busy::after,.spin{animation-duration:2.500s!important}}
+
+/* Motion: everything here animates transform, translate, scale or opacity only.
+   .calm (the preference, or the system setting) switches all of it off. */
+@keyframes drift{to{transform:translateX(var(--by))}}
+@keyframes heave{from{translate:0 -1.500px}to{translate:0 2.500px}}
+@keyframes bob{from{transform:translateY(calc(var(--lift,3px)*-.5)) rotate(calc(var(--roll,1.4deg)*-1))}to{transform:translateY(calc(var(--lift,3px)*.5)) rotate(var(--roll,1.4deg))}}
+@keyframes cross{0%{transform:translateX(40vw);opacity:0}10%,88%{opacity:1}100%{transform:translateX(calc(100vw - 340px));opacity:0}}
+@keyframes glide{0%{transform:translate(38vw,20px);opacity:0}8%{opacity:1}50%{transform:translate(60vw,-26px)}94%{opacity:1}100%{transform:translate(96vw,4px);opacity:0}}
+@keyframes flap{from{transform:scaleY(1)}to{transform:scaleY(.35)}}
+@keyframes twinkle{from{opacity:var(--stars)}to{opacity:calc(var(--stars)*.35)}}
+@keyframes breathe{from{transform:scale(.94)}to{transform:scale(1.08)}}
+@keyframes glimmer{from{opacity:.6}to{opacity:.08}}
+@keyframes sweep{from{transform:rotate(150deg)}to{transform:rotate(204deg)}}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}}
+@keyframes grow{from{transform:scaleX(0)}}
+@keyframes sailIn{from{translate:130% 0;opacity:0}40%{opacity:1}}
+@keyframes sailOut{to{translate:-190% 0;opacity:0}}
+@keyframes ring{0%{outline-color:var(--sail);outline-offset:0}100%{outline-color:transparent;outline-offset:10px}}
+.swell{--by:260px;animation:heave 5s ease-in-out infinite alternate}.swell .tile{animation:drift 19s linear infinite}
+.swell2{--by:-340px;animation:heave 3.800s ease-in-out infinite alternate-reverse}.swell2 .tile{animation:drift 15s linear infinite}
+.crest{--by:210px;animation:drift 34s linear infinite}
+.halo{animation:breathe 6s ease-in-out infinite alternate}
+.c1{animation:cross 150s linear -52s infinite}.c2{animation:cross 210s linear -148s infinite}.c3{animation:cross 260s linear -20s infinite}
+.gulls{animation:glide 46s linear -9s infinite}
+.gull{animation:flap .55s ease-in-out infinite alternate}.g2{animation-duration:.47s}.g3{animation-duration:.62s}
+.stars.one{animation:twinkle 3.400s ease-in-out infinite alternate}.stars.two{animation:twinkle 4.700s ease-in-out infinite alternate-reverse}
+.glint.one{animation:glimmer 2.300s ease-in-out infinite alternate}.glint.two{animation:glimmer 2.900s ease-in-out infinite alternate-reverse}
+:root:not([data-sky=night]) .beam,[data-sky=night] .gulls,:root:not([data-sky=night],[data-sky=dawn]) .stars{display:none}
+.beam{animation:sweep 11s ease-in-out infinite alternate}
+.bob{animation:bob var(--d,4.600s) ease-in-out var(--p,0s) infinite alternate}
+.berth.in .bob{--lift:1.500px;--roll:.5deg}
+.sea .ship{animation:bob 3.600s ease-in-out infinite alternate}
+.sea .ship.moored{--lift:1.500px;--roll:.5deg}
+.sea .ship.b{animation-duration:4.400s}.sea .ship.c{animation-duration:3.900s}
+.sea .ship.arrive{animation:bob 3.600s ease-in-out infinite alternate,sailIn .9s cubic-bezier(.16,.8,.3,1) backwards}
+.sea .ship.leave{animation:sailOut .7s cubic-bezier(.5,0,.8,.5) forwards}
+.wv.back{animation:slide 9s linear infinite}
+.wv.fore{animation:slide 6.500s linear infinite reverse}
+.sea.rush .wv.back{animation-duration:3.600s}.sea.rush .wv.fore{animation-duration:2.200s}
+.sea.rush .ship{animation-duration:1.500s}
+@keyframes slide{to{transform:translateX(-25%)}}
+
+.enter :is(.harborText>*,.pageHead,.figs,.secHead,.card,.free,.list,.day,.pref),#inspector.enter section{animation:rise .5s cubic-bezier(.2,.8,.3,1) backwards}
+.enter .harborText>:nth-child(2){animation-delay:.05s}.enter .harborText>:nth-child(3){animation-delay:.1s}
+.enter .figs{animation-delay:.14s}
+.enter .wrap>:nth-child(2),#inspector.enter section:nth-of-type(2){animation-delay:.07s}
+.enter .wrap>:nth-child(3),#inspector.enter section:nth-of-type(3){animation-delay:.13s}
+.enter .wrap>:nth-child(n+4),#inspector.enter section:nth-of-type(n+4){animation-delay:.19s}
+.enter :is(.card,.free,.pref):nth-child(2){animation-delay:.12s}.enter :is(.card,.free,.pref):nth-child(3){animation-delay:.18s}.enter :is(.card,.free,.pref):nth-child(n+4){animation-delay:.24s}
+.enter .meter i,#inspector.enter .meter i{transform-origin:0 50%;animation:grow .9s cubic-bezier(.2,.8,.3,1) .25s backwards}
+.vm.fresh{outline:3px solid transparent;animation:ring 1.400s ease-out .5s 2}
+
+.btn{transition:background .12s,box-shadow .12s,transform .16s cubic-bezier(.2,.8,.3,1.6)}
+.btn:active:not(:disabled),.ico:active{transform:scale(.96)}
+.btn .i{transition:transform .2s cubic-bezier(.2,.8,.3,1.6)}
+.btn:hover:not(:disabled) .i{transform:scale(1.14)}
+.pick>span{transition:box-shadow .12s,background .12s,transform .2s cubic-bezier(.2,.8,.3,1.5)}
+.pick:hover input:not(:disabled)+span{transform:translateY(-2px)}
+.pick .ship{transition:transform .35s cubic-bezier(.2,.8,.3,1.5);transform-origin:50% 90%}
+.pick input:checked+span .ship{transform:scale(1.12)}
+.vm{transition:box-shadow .2s,transform .25s cubic-bezier(.2,.8,.3,1)}
+.vm:hover{transform:translateY(-3px)}
+.free .ship{transition:transform .4s cubic-bezier(.2,.8,.3,1.4)}
+.free .ship .hull{transition:fill .3s}
+.free:hover:not(:disabled) .ship{transform:translateY(-4px) rotate(-2deg)}
+.free:hover:not(:disabled) .ship .hull{fill:#DCE7E8}
+.line{transition:background .12s}
+.line .ship{transition:transform .3s cubic-bezier(.2,.8,.3,1.5)}
+.line:hover .ship{transform:translateX(-4px)}
+.line .btn{transition:opacity .15s,background .12s,transform .16s}
+
+dialog{opacity:0;transform:translateY(16px) scale(.975);transition:opacity .18s,transform .3s cubic-bezier(.2,.85,.3,1.12),overlay .18s allow-discrete,display .18s allow-discrete}
+dialog[open]{opacity:1;transform:none}
+dialog::backdrop{opacity:0;transition:opacity .22s,overlay .22s allow-discrete,display .22s allow-discrete}
+dialog[open]::backdrop{opacity:1}
+#toast{opacity:0;translate:0 16px;transition:opacity .2s,translate .32s cubic-bezier(.2,.85,.3,1.3),overlay .2s allow-discrete,display .2s allow-discrete}
+#toast:popover-open{opacity:1;translate:0 0}
+@starting-style{
+  dialog[open]{opacity:0;transform:translateY(22px) scale(.965)}
+  dialog[open]::backdrop{opacity:0}
+  #toast:popover-open{opacity:0;translate:0 22px}
+}
+.calm *,.calm *::before,.calm *::after,.calm dialog::backdrop{animation:none!important;transition:none!important}
+.calm #busy.on::after,.calm .spin{animation:run 2.500s linear infinite!important}
+.calm .spin{animation-name:spin!important}
 "##
 }
